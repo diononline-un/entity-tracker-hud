@@ -24,7 +24,9 @@ class KeyDecodeTests(unittest.TestCase):
 
     def test_extra_keys(self):
         for code, name in (
+            (ecodes.KEY_Q, "Q"),
             (ecodes.KEY_E, "E"),
+            (ecodes.KEY_R, "R"),
             (ecodes.KEY_F, "F"),
             (ecodes.KEY_SPACE, "SPACE"),
             (ecodes.KEY_LEFTSHIFT, "SHIFT_L"),
@@ -49,9 +51,9 @@ class KeyDecodeTests(unittest.TestCase):
         self.assertEqual(decode_event(key_event(ecodes.KEY_KPDOT, 1)), ("numpad", "KPDOT"))
         self.assertEqual(decode_event(key_event(ecodes.KEY_KPENTER, 1)), ("numpad", "KPENTER"))
 
-        self.assertEqual(decode_event(key_event(ecodes.KEY_Q, 1)), ("picker_key", "Q"))
-        self.assertIsNone(decode_event(key_event(ecodes.KEY_Q, 2)))
-        self.assertIsNone(decode_event(key_event(ecodes.KEY_Q, 0)))
+        self.assertEqual(decode_event(key_event(ecodes.KEY_B, 1)), ("picker_key", "B"))
+        self.assertIsNone(decode_event(key_event(ecodes.KEY_B, 2)))
+        self.assertIsNone(decode_event(key_event(ecodes.KEY_B, 0)))
         self.assertEqual(decode_event(key_event(ecodes.KEY_BACKSPACE, 1)), ("picker_key", "BACKSPACE"))
         self.assertEqual(decode_event(key_event(ecodes.KEY_ENTER, 1)), ("picker_key", "ENTER"))
         self.assertEqual(decode_event(key_event(ecodes.KEY_ESC, 1)), ("picker_key", "ESC"))

@@ -21,6 +21,7 @@ accent = "#ff334b"
 font = "Sans"
 
 show_numbers = true
+show_extra_keys = true # Q, R, CTRL, ALT for full DbD Killer + Survivor bindings
 show_mouse = true
 show_m4 = true
 show_m5 = true
@@ -64,9 +65,21 @@ show_map = false
 map_anchor = "bottom-right"
 map_scale = 1.0
 map_margin = 16
+map_alpha = 0.52 # 0.0 = fully transparent backdrop, 1.0 = solid dark panel
+map_display_mode = "box" # box, clock (frameless map + 1-12 clock), minimal (schematic only)
 map_picker_key = "F5"
+map_mode_cycle_key = "F6"
 map_auto_detect = true
 map_custom_variants = true
+
+# Optional 1v1 Chase Duel sync (Shack-start -> Downed-stop, F7 start/stop, F8 cancel, Shift+F7 swap role)
+duel_enabled = false
+duel_sync_code = ""
+duel_api_url = "https://api.entity-tracker.com"
+duel_toggle_key = "F7"
+duel_cancel_key = "F8"
+duel_role = "survivor" # survivor, killer
+duel_auto_detect = true
 
 # Optional device filters, matched against the evdev device name
 # keyboard_device = "Keychron"

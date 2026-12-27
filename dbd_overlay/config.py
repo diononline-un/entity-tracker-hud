@@ -51,6 +51,10 @@ def resolve_default_config_path(
     return new_cfg
 
 
+MAP_DISPLAY_MODES = ("box", "clock", "minimal")
+DUEL_ROLES = ("survivor", "killer")
+
+
 @dataclass
 class Config:
     output: str = ""
@@ -64,6 +68,7 @@ class Config:
     accent: str = "#ff334b"
     font: str = "Sans"
     show_numbers: bool = True
+    show_extra_keys: bool = True
     show_mouse: bool = True
     show_m4: bool = True
     show_m5: bool = True
@@ -109,9 +114,19 @@ class Config:
     map_margin: int = 16
     map_pos_x: float | None = None
     map_pos_y: float | None = None
+    map_alpha: float = 0.52
+    map_display_mode: str = "box"
     map_picker_key: str = "F5"
+    map_mode_cycle_key: str = "F6"
     map_auto_detect: bool = True
     map_custom_variants: bool = True
+    duel_enabled: bool = False
+    duel_sync_code: str = ""
+    duel_api_url: str = DEFAULT_API_URL
+    duel_toggle_key: str = "F7"
+    duel_cancel_key: str = "F8"
+    duel_role: str = "survivor"
+    duel_auto_detect: bool = True
 
     def effective_scale(self, item_scale: float) -> float:
         return max(0.5, min(2.5, round(item_scale * self.master_scale, 3)))
@@ -153,6 +168,8 @@ def load_config(path: Path) -> Config:
         cfg.font = str(data["font"])
     if "show_numbers" in data:
         cfg.show_numbers = bool(data["show_numbers"])
+    if "show_extra_keys" in data:
+        cfg.show_extra_keys = bool(data["show_extra_keys"])
     if "show_mouse" in data:
         cfg.show_mouse = bool(data["show_mouse"])
     if "show_m4" in data:
@@ -257,13 +274,40 @@ def load_config(path: Path) -> Config:
     if "map_pos_x" in data and "map_pos_y" in data:
         cfg.map_pos_x = _clamp(float(data["map_pos_x"]), 0.0, 1.0)
         cfg.map_pos_y = _clamp(float(data["map_pos_y"]), 0.0, 1.0)
+    if "map_alpha" in data:
+        cfg.map_alpha = _clamp(float(data["map_alpha"]), 0.0, 1.0)
+    if "map_display_mode" in data:
+        md = str(data["map_display_mode"]).lower()
+        cfg.map_display_mode = md if md in MAP_DISPLAY_MODES else "box"
     if "map_picker_key" in data:
         key = str(data["map_picker_key"]).upper()
         cfg.map_picker_key = key if key in F_KEYS else "F5"
+    if "map_mode_cycle_key" in data:
+        key = str(data["map_mode_cycle_key"]).upper()
+        cfg.map_mode_cycle_key = key if key in F_KEYS else "F6"
     if "map_auto_detect" in data:
         cfg.map_auto_detect = bool(data["map_auto_detect"])
     if "map_custom_variants" in data:
         cfg.map_custom_variants = bool(data["map_custom_variants"])
+    if "duel_enabled" in data:
+        cfg.duel_enabled = bool(data["duel_enabled"])
+    if "duel_sync_code" in data:
+        cfg.duel_sync_code = str(data["duel_sync_code"]).strip().upper()[:16]
+    if "duel_api_url" in data:
+        duel_url = str(data["duel_api_url"]).strip()
+        if duel_url:
+            cfg.duel_api_url = duel_url
+    if "duel_toggle_key" in data:
+        key = str(data["duel_toggle_key"]).upper()
+        cfg.duel_toggle_key = key if key in F_KEYS else "F7"
+    if "duel_cancel_key" in data:
+        key = str(data["duel_cancel_key"]).upper()
+        cfg.duel_cancel_key = key if key in F_KEYS else "F8"
+    if "duel_role" in data:
+        role = str(data["duel_role"]).lower()
+        cfg.duel_role = role if role in DUEL_ROLES else "survivor"
+    if "duel_auto_detect" in data:
+        cfg.duel_auto_detect = bool(data["duel_auto_detect"])
     return cfg
 
 
@@ -285,6 +329,7 @@ def save_config(path: Path, cfg: Config) -> None:
             f"accent = {json.dumps(cfg.accent)}",
             f"font = {json.dumps(cfg.font)}",
             f"show_numbers = {str(cfg.show_numbers).lower()}",
+            f"show_extra_keys = {str(cfg.show_extra_keys).lower()}",
             f"show_mouse = {str(cfg.show_mouse).lower()}",
             f"show_m4 = {str(cfg.show_m4).lower()}",
             f"show_m5 = {str(cfg.show_m5).lower()}",
@@ -350,9 +395,19 @@ def save_config(path: Path, cfg: Config) -> None:
         lines.append(f"map_pos_y = {cfg.map_pos_y:.4f}")
     lines.extend(
         [
+            f"map_alpha = {cfg.map_alpha:g}",
+            f"map_display_mode = {json.dumps(cfg.map_display_mode)}",
             f"map_picker_key = {json.dumps(cfg.map_picker_key)}",
+            f"map_mode_cycle_key = {json.dumps(cfg.map_mode_cycle_key)}",
             f"map_auto_detect = {str(cfg.map_auto_detect).lower()}",
             f"map_custom_variants = {str(cfg.map_custom_variants).lower()}",
+            f"duel_enabled = {str(cfg.duel_enabled).lower()}",
+            f"duel_sync_code = {json.dumps(cfg.duel_sync_code)}",
+            f"duel_api_url = {json.dumps(cfg.duel_api_url)}",
+            f"duel_toggle_key = {json.dumps(cfg.duel_toggle_key)}",
+            f"duel_cancel_key = {json.dumps(cfg.duel_cancel_key)}",
+            f"duel_role = {json.dumps(cfg.duel_role)}",
+            f"duel_auto_detect = {str(cfg.duel_auto_detect).lower()}",
         ]
     )
     temporary = path.with_name(path.name + ".tmp")

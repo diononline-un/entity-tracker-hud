@@ -25,7 +25,7 @@ except (ValueError, ImportError):
 
 from .chase import F_KEYS  # noqa: E402
 from .colors import parse_hex_color  # noqa: E402
-from .config import Config  # noqa: E402
+from .config import Config, MAP_DISPLAY_MODES  # noqa: E402
 from .history import PALETTES  # noqa: E402
 from .map_callout import MapCalloutState, MapCatalog  # noqa: E402
 from .position import ANCHORS, anchor_origin, origin_to_ratios, resolve_origin  # noqa: E402
@@ -930,6 +930,7 @@ class SettingsWindow:
         for idx, (title_txt, field) in enumerate(
             (
                 ("Number row 1–5", "show_numbers"),
+                ("Killer & extra keys (Q · R · CTRL · ALT)", "show_extra_keys"),
                 ("Mouse cluster", "show_mouse"),
                 ("Side button M4", "show_m4"),
                 ("Side button M5", "show_m5"),
@@ -1046,16 +1047,41 @@ class SettingsWindow:
             self._switch_row("Include Custom / Comp map variants", "map_custom_variants")
         )
 
-        picker_hk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        picker_hk_lbl = Gtk.Label(label="Type-to-filter picker hotkey", xalign=0)
-        picker_hk_lbl.add_css_class("et-body")
-        picker_hk_lbl.set_hexpand(True)
-        picker_dropdown = Gtk.DropDown.new_from_strings(list(F_KEYS))
-        picker_dropdown.connect("notify::selected", self._on_hotkey_changed, "map_picker_key")
-        picker_hk_row.append(picker_hk_lbl)
-        picker_hk_row.append(picker_dropdown)
-        self._hotkey_dropdowns["map_picker_key"] = picker_dropdown
-        cfg_card.append(picker_hk_row)
+        map_mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        map_mode_lbl = Gtk.Label(label="Display style", xalign=0)
+        map_mode_lbl.add_css_class("et-body")
+        map_mode_lbl.set_hexpand(True)
+        self.map_display_dropdown = Gtk.DropDown.new_from_strings(
+            ["Box (Full card & legend)", "Map + Clock (Frameless)", "Minimal (Schematic only)"]
+        )
+        self.map_display_dropdown.connect("notify::selected", self._on_map_display_mode_changed)
+        map_mode_row.append(map_mode_lbl)
+        map_mode_row.append(self.map_display_dropdown)
+        cfg_card.append(map_mode_row)
+
+        map_alpha_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        map_alpha_lbl = Gtk.Label(label="Map backdrop opacity (%)", xalign=0)
+        map_alpha_lbl.add_css_class("et-body")
+        map_alpha_lbl.set_hexpand(True)
+        self.map_alpha_scale = self._make_scale(0, 100, 1, 0, self._on_map_alpha_changed, scroll)
+        map_alpha_row.append(map_alpha_lbl)
+        map_alpha_row.append(self.map_alpha_scale)
+        cfg_card.append(map_alpha_row)
+
+        for lbl_text, field in (
+            ("Type-to-filter picker hotkey", "map_picker_key"),
+            ("Cycle display mode hotkey", "map_mode_cycle_key"),
+        ):
+            picker_hk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            picker_hk_lbl = Gtk.Label(label=lbl_text, xalign=0)
+            picker_hk_lbl.add_css_class("et-body")
+            picker_hk_lbl.set_hexpand(True)
+            picker_dropdown = Gtk.DropDown.new_from_strings(list(F_KEYS))
+            picker_dropdown.connect("notify::selected", self._on_hotkey_changed, field)
+            picker_hk_row.append(picker_hk_lbl)
+            picker_hk_row.append(picker_dropdown)
+            self._hotkey_dropdowns[field] = picker_dropdown
+            cfg_card.append(picker_hk_row)
         box.append(cfg_space)
 
         prev_space, prev_card = self._space("Live map preview & override")
@@ -1590,6 +1616,13 @@ class SettingsWindow:
             self.master_scale_widget.set_value(self.config.master_scale)
             self.item_scale_widget.set_value(self._get_item_scale(self._selected_item))
             self.alpha_scale.set_value(round(self.config.panel_alpha * 100))
+            self.map_alpha_scale.set_value(round(self.config.map_alpha * 100))
+            map_mode_idx = (
+                MAP_DISPLAY_MODES.index(self.config.map_display_mode)
+                if self.config.map_display_mode in MAP_DISPLAY_MODES
+                else 0
+            )
+            self.map_display_dropdown.set_selected(map_mode_idx)
             self.history_limit_scale.set_value(self.config.history_limit)
             self.chase_limit_scale.set_value(self.config.chase_limit)
             self.record_warn_scale.set_value(self.config.record_warn_minutes)
@@ -1689,6 +1722,21 @@ class SettingsWindow:
             return
         self.config.panel_alpha = round(scale.get_value() / 100.0, 2)
         self.on_change("panel_alpha")
+
+    def _on_map_alpha_changed(self, scale: Gtk.Scale) -> None:
+        if self._updating:
+            return
+        self.config.map_alpha = round(scale.get_value() / 100.0, 2)
+        self.on_change("map_alpha")
+
+    def _on_map_display_mode_changed(self, dropdown: Gtk.DropDown, _param) -> None:
+        if self._updating:
+            return
+        selected = dropdown.get_selected()
+        if 0 <= selected < len(MAP_DISPLAY_MODES):
+            self.config.map_display_mode = MAP_DISPLAY_MODES[selected]
+            self.on_change("map_display_mode")
+            self.canvas.queue_draw()
 
     def _on_switch_changed(
         self, _switch: Gtk.Switch, _param, field: str, widget: Gtk.Switch
@@ -1981,6 +2029,7 @@ class SettingsWindow:
             "accent",
             "font",
             "show_numbers",
+            "show_extra_keys",
             "show_mouse",
             "show_m4",
             "show_m5",
@@ -2024,7 +2073,10 @@ class SettingsWindow:
             "map_margin",
             "map_pos_x",
             "map_pos_y",
+            "map_alpha",
+            "map_display_mode",
             "map_picker_key",
+            "map_mode_cycle_key",
             "map_auto_detect",
             "map_custom_variants",
         ):
