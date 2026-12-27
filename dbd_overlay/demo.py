@@ -14,7 +14,25 @@ class DemoSource:
 
     def tick(self, dt: float, state: OverlayState) -> None:
         self.time += dt
-        cycle = ("W", "A", "S", "D", "E", "F", "SPACE", "SHIFT_L", "1", "2", "3", "4", "5")
+        cycle = (
+            "Q",
+            "W",
+            "E",
+            "R",
+            "A",
+            "S",
+            "D",
+            "F",
+            "SPACE",
+            "SHIFT_L",
+            "CTRL_L",
+            "ALT_L",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+        )
         active = {cycle[int(self.time / 0.55) % len(cycle)]}
         if int(self.time / 2.1) % 2 == 0:
             active.add("W")

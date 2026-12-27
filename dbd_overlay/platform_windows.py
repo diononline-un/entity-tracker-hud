@@ -73,11 +73,13 @@ _VK_NUMPAD: dict[int, str] = {
 }
 
 _VK_KEY_ACTIONS: dict[int, str] = {
+    ord("Q"): "Q",
     ord("W"): "W",
+    ord("E"): "E",
+    ord("R"): "R",
     ord("A"): "A",
     ord("S"): "S",
     ord("D"): "D",
-    ord("E"): "E",
     ord("F"): "F",
     0x20: "SPACE",    # VK_SPACE
     0xA0: "SHIFT_L",  # VK_LSHIFT
@@ -103,10 +105,17 @@ _VK_MODIFIERS: dict[int, str] = {
 }
 
 _VK_PICKER_KEYS: dict[int, str] = {
-    **{ord(ch): ch for ch in "BCGHIJKLMNOPQRTUVXYZ"},
+    **{ord(ch): ch for ch in "BCGHIJKLMNOPTVXYZU"},
     0x08: "BACKSPACE",  # VK_BACK
     0x0D: "ENTER",      # VK_RETURN (non-E0)
     0x1B: "ESC",        # VK_ESCAPE
+}
+
+_VK_EXTRA_KEY_ACTIONS: dict[int, str] = {
+    **{ord(ch): ch for ch in "BCGHIJKLMNOPTVXYZU"},
+    **{ord(d): d for d in "06789"},
+    0x09: "TAB",        # VK_TAB
+    0x14: "CAPS",       # VK_CAPITAL
 }
 
 
@@ -126,7 +135,12 @@ def peak_to_dbfs(peak: float) -> float:
     return max(-96.0, 20.0 * math.log10(min(1.0, float(peak))))
 
 
-def decode_win_raw_key(vkey: int, makecode: int, flags: int) -> tuple | None:
+def decode_win_raw_key(
+    vkey: int,
+    makecode: int,
+    flags: int,
+    extra_keys: frozenset[str] | None = None,
+) -> tuple | None:
     """Decode Win32 RAWKEYBOARD fields into the same event tuples as Linux evdev."""
     pressed = not bool(flags & RI_KEY_BREAK)
     is_e0 = bool(flags & RI_KEY_E0)
@@ -149,6 +163,11 @@ def decode_win_raw_key(vkey: int, makecode: int, flags: int) -> tuple | None:
 
     if vkey in _VK_KEY_ACTIONS:
         return ("key", _VK_KEY_ACTIONS[vkey], pressed)
+
+    if extra_keys:
+        extra_name = _VK_EXTRA_KEY_ACTIONS.get(vkey)
+        if extra_name is not None and extra_name in extra_keys:
+            return ("key", extra_name, pressed)
 
     if vkey in _VK_HOTKEYS:
         return ("hotkey", _VK_HOTKEYS[vkey], pressed)

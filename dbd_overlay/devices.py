@@ -113,11 +113,13 @@ class InputReader(threading.Thread):
         events: queue.Queue,
         keyboard_hint: str = "",
         mouse_hint: str = "",
+        extra_keys_getter=None,
     ) -> None:
         super().__init__(name="evdev-reader", daemon=True)
         self.events = events
         self.keyboard_hint = keyboard_hint
         self.mouse_hint = mouse_hint
+        self._extra_keys_getter = extra_keys_getter
         self._stop = threading.Event()
         self._selector: selectors.BaseSelector | None = None
         self._selection: DeviceSelection | None = None
@@ -138,11 +140,12 @@ class InputReader(threading.Thread):
                 self._rebuild()
                 continue
 
+            extra_keys = self._extra_keys_getter() if self._extra_keys_getter is not None else None
             for key, _ in ready:
                 device = key.data
                 try:
                     for event in device.read():
-                        action = decode_event(event)
+                        action = decode_event(event, extra_keys=extra_keys)
                         if action is not None:
                             self.events.put((device.path, action))
                 except (BlockingIOError, OSError):
