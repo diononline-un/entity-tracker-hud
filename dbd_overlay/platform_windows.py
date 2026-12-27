@@ -73,11 +73,13 @@ _VK_NUMPAD: dict[int, str] = {
 }
 
 _VK_KEY_ACTIONS: dict[int, str] = {
+    ord("Q"): "Q",
     ord("W"): "W",
+    ord("E"): "E",
+    ord("R"): "R",
     ord("A"): "A",
     ord("S"): "S",
     ord("D"): "D",
-    ord("E"): "E",
     ord("F"): "F",
     0x20: "SPACE",    # VK_SPACE
     0xA0: "SHIFT_L",  # VK_LSHIFT
@@ -103,7 +105,7 @@ _VK_MODIFIERS: dict[int, str] = {
 }
 
 _VK_PICKER_KEYS: dict[int, str] = {
-    **{ord(ch): ch for ch in "BCGHIJKLMNOPQRTUVXYZ"},
+    **{ord(ch): ch for ch in "BCGHIJKLMNOPTVXYZU"},
     0x08: "BACKSPACE",  # VK_BACK
     0x0D: "ENTER",      # VK_RETURN (non-E0)
     0x1B: "ESC",        # VK_ESCAPE

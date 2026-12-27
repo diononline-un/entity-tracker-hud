@@ -1,0 +1,195 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import cairo
+
+from dbd_overlay.config import Config, load_config, save_config
+from dbd_overlay.duel import (
+    DuelState,
+    HealthStateDetector,
+    format_duel_ms,
+    hash_proof_file,
+)
+from dbd_overlay.layout import build_layout, build_map_layout
+from dbd_overlay.map_callout import MapCalloutState, load_map_catalog
+from dbd_overlay.render import MapCalloutRenderer, OverlayRenderer
+from dbd_overlay.state import OverlayState
+
+
+def _surface_alpha_sum(renderer, width: float, height: float) -> int:
+    w = max(4, int(round(width)))
+    h = max(4, int(round(height)))
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surface)
+    renderer.draw(None, cr, w, h)
+    surface.flush()
+    data = bytes(surface.get_data())
+    # Alpha byte is every 4th byte in ARGB32 (little-endian BGRA)
+    return sum(data[3::4])
+
+
+class DuelAndHudUpgradeTests(unittest.TestCase):
+    def test_extra_dbd_keys_state_and_layout(self):
+        st = OverlayState()
+        for raw, logical in (
+            ("Q", "Q"),
+            ("R", "R"),
+            ("CTRL_L", "CTRL"),
+            ("ALT_L", "ALT"),
+            ("SHIFT_L", "SHIFT"),
+            ("SPACE", "SPACE"),
+        ):
+            st.press_key(raw, "kb")
+            self.assertTrue(st.is_active(logical))
+            st.release_key(raw, "kb")
+            self.assertFalse(st.is_active(logical))
+
+        full = build_layout(scale=1.0, show_extra_keys=True)
+        compact = build_layout(scale=1.0, show_extra_keys=False)
+        for k in ("Q", "W", "E", "R", "A", "S", "D", "F", "SHIFT", "CTRL", "ALT", "SPACE"):
+            self.assertIn(k, full.keycaps)
+        self.assertIn("CTRL", compact.keycaps)
+        self.assertNotIn("Q", compact.keycaps)
+        self.assertNotIn("ALT", compact.keycaps)
+
+        # Render full layout including active CTRL + ALT
+        st.press_key("CTRL_L", "kb")
+        st.press_key("ALT_L", "kb")
+        st.press_key("Q", "kb")
+        rend = OverlayRenderer(st, Config(), full, 1.0)
+        rend.tick(0.2)
+        self.assertGreater(_surface_alpha_sum(rend, full.window_width, full.window_height), 1000)
+
+    def test_map_transparency_and_frameless_modes(self):
+        cat = load_map_catalog()
+        ms = MapCalloutState(cat)
+        ms.select_by_slug("coal-tower", 0)
+        snap = ms.snapshot(now=1.0)
+
+        # Lower map_alpha genuinely lowers rendered opacity (no 0.72 floor!)
+        cfg_opaque = Config(show_map=True, map_display_mode="box", map_alpha=0.95)
+        cfg_clear = Config(show_map=True, map_display_mode="box", map_alpha=0.10)
+        lay_box = build_map_layout("active", 1, False, 1.0, display_mode="box")
+        alpha_opaque = _surface_alpha_sum(
+            MapCalloutRenderer(snap, cfg_opaque, lay_box, 1.0),
+            lay_box.window_width,
+            lay_box.window_height,
+        )
+        alpha_clear = _surface_alpha_sum(
+            MapCalloutRenderer(snap, cfg_clear, lay_box, 1.0),
+            lay_box.window_width,
+            lay_box.window_height,
+        )
+        self.assertLess(alpha_clear, alpha_opaque * 0.5)
+
+        # Frameless clock & minimal modes are smaller and more transparent than box mode
+        lay_clock = build_map_layout("active", 1, False, 1.0, display_mode="clock")
+        lay_min = build_map_layout("active", 1, False, 1.0, display_mode="minimal")
+        self.assertLess(lay_clock.card_height, lay_box.card_height)
+        self.assertLess(lay_min.card_height, lay_clock.card_height)
+        self.assertIsNone(lay_min.header_rect)
+
+        for mode, lay in (("clock", lay_clock), ("minimal", lay_min)):
+            cfg = Config(show_map=True, map_display_mode=mode, map_alpha=0.45)
+            total = _surface_alpha_sum(
+                MapCalloutRenderer(snap, cfg, lay, 1.0), lay.window_width, lay.window_height
+            )
+            self.assertGreater(total, 500)
+
+    def test_config_roundtrip_new_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            orig = Config(
+                show_extra_keys=False,
+                map_alpha=0.35,
+                map_display_mode="clock",
+                map_mode_cycle_key="F9",
+                duel_enabled=True,
+                duel_sync_code="DUEL-7K9P",
+                duel_role="killer",
+                duel_auto_detect=False,
+            )
+            save_config(path, orig)
+            loaded = load_config(path)
+            self.assertFalse(loaded.show_extra_keys)
+            self.assertAlmostEqual(loaded.map_alpha, 0.35, places=2)
+            self.assertEqual(loaded.map_display_mode, "clock")
+            self.assertEqual(loaded.map_mode_cycle_key, "F9")
+            self.assertTrue(loaded.duel_enabled)
+            self.assertEqual(loaded.duel_sync_code, "DUEL-7K9P")
+            self.assertEqual(loaded.duel_role, "killer")
+            self.assertFalse(loaded.duel_auto_detect)
+
+    def test_duel_hotkey_and_passive_health_auto_detection(self):
+        duel = DuelState(role="survivor", sync_code="DUEL-ABCD", auto_detect=True)
+        duel.killer_name = "The Blight"
+        duel.map_slug = "coal-tower"
+
+        # 1. Hotkey start -> stop with recording offsets
+        ev1 = duel.handle_hotkey("F7", True, now=10.0, recording_elapsed_s=45.0)
+        self.assertEqual(ev1, ("start", None))
+        duel.handle_hotkey("F7", False, now=10.1)
+        self.assertEqual(duel.snapshot(now=25.5).elapsed_ms, 15500)
+
+        ev2 = duel.handle_hotkey("F7", True, now=72.4, recording_elapsed_s=107.4)
+        self.assertIsNotNone(ev2)
+        assert ev2 is not None
+        self.assertEqual(ev2[0], "downed")
+        rec = ev2[1]
+        assert rec is not None
+        self.assertEqual(rec.chase_ms, 62400)
+        self.assertEqual(rec.start_trigger, "hotkey")
+        self.assertEqual(rec.end_trigger, "hotkey")
+        self.assertAlmostEqual(rec.clip_offset_start_s or 0.0, 45.0)
+        self.assertAlmostEqual(rec.clip_offset_end_s or 0.0, 107.4)
+        self.assertEqual(format_duel_ms(rec.chase_ms), "01:02.4")
+
+        # 2. Shift+F7 swaps sides cleanly
+        duel.handle_hotkey("F7", False, now=72.5)
+        duel.handle_modifier("SHIFT_L", True)
+        swap = duel.handle_hotkey("F7", True, now=73.0)
+        self.assertEqual(swap, ("swap_role", None))
+        self.assertEqual(duel.role, "killer")
+        duel.handle_hotkey("F7", False, now=73.1)
+        duel.handle_modifier("SHIFT_L", False)
+
+        # 3. Passive HealthStateDetector debounce: healthy -> injured (start) -> dying (downed)
+        duel.arm()
+        self.assertIsNone(duel.observe_health_state("injured", now=100.0))
+        started = duel.observe_health_state("injured", now=100.22, recording_elapsed_s=12.0)
+        self.assertEqual(started, ("start", None))
+
+        # Transient single-frame dying flash (< 180ms) must NOT falsely stop chase
+        self.assertIsNone(duel.observe_health_state("dying", now=115.0))
+        self.assertIsNone(duel.observe_health_state("injured", now=115.05))
+        self.assertEqual(duel.snapshot(now=115.1).phase, "chasing")
+
+        # Sustained dying state stops chase accurately
+        self.assertIsNone(duel.observe_health_state("dying", now=140.0))
+        ended = duel.observe_health_state("dying", now=140.22, recording_elapsed_s=52.22)
+        self.assertIsNotNone(ended)
+        assert ended is not None and ended[1] is not None
+        self.assertEqual(ended[0], "downed")
+        self.assertEqual(ended[1].start_trigger, "auto_hit")
+        self.assertEqual(ended[1].end_trigger, "auto_down")
+        self.assertEqual(ended[1].chase_ms, 40000)
+
+        # RGB classifier sanity
+        self.assertEqual(HealthStateDetector.classify_rgb((0.45, 0.44, 0.42), red_ratio=0.04), "healthy")
+        self.assertEqual(HealthStateDetector.classify_rgb((0.72, 0.22, 0.20), red_ratio=0.35), "injured")
+        self.assertEqual(
+            HealthStateDetector.classify_rgb((0.68, 0.18, 0.18), red_ratio=0.30, dying_bar_ratio=0.45),
+            "dying",
+        )
+
+    def test_hash_proof_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(b"entity-tracker-1v1-proof")
+            digest = hash_proof_file(clip)
+            self.assertEqual(len(digest), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

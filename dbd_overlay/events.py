@@ -3,11 +3,13 @@ from __future__ import annotations
 from evdev import ecodes
 
 KEY_ACTIONS = {
+    ecodes.KEY_Q: "Q",
     ecodes.KEY_W: "W",
+    ecodes.KEY_E: "E",
+    ecodes.KEY_R: "R",
     ecodes.KEY_A: "A",
     ecodes.KEY_S: "S",
     ecodes.KEY_D: "D",
-    ecodes.KEY_E: "E",
     ecodes.KEY_F: "F",
     ecodes.KEY_SPACE: "SPACE",
     ecodes.KEY_LEFTSHIFT: "SHIFT_L",
@@ -84,8 +86,6 @@ PICKER_KEY_ACTIONS = {
     ecodes.KEY_N: "N",
     ecodes.KEY_O: "O",
     ecodes.KEY_P: "P",
-    ecodes.KEY_Q: "Q",
-    ecodes.KEY_R: "R",
     ecodes.KEY_T: "T",
     ecodes.KEY_U: "U",
     ecodes.KEY_V: "V",

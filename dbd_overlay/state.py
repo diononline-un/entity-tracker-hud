@@ -4,7 +4,28 @@ import math
 from dataclasses import dataclass
 
 KEY_NAMES = frozenset(
-    {"W", "A", "S", "D", "E", "F", "SPACE", "SHIFT_L", "SHIFT_R", "1", "2", "3", "4", "5"}
+    {
+        "Q",
+        "W",
+        "E",
+        "R",
+        "A",
+        "S",
+        "D",
+        "F",
+        "SPACE",
+        "SHIFT_L",
+        "SHIFT_R",
+        "CTRL_L",
+        "CTRL_R",
+        "ALT_L",
+        "ALT_R",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+    }
 )
 BUTTON_NAMES = frozenset({"M1", "M2", "M3", "M4", "M5", "M6"})
 
@@ -102,6 +123,10 @@ class OverlayState:
     def is_active(self, name: str) -> bool:
         if name == "SHIFT":
             return "SHIFT_L" in self._key_sources or "SHIFT_R" in self._key_sources
+        if name == "CTRL":
+            return "CTRL_L" in self._key_sources or "CTRL_R" in self._key_sources
+        if name == "ALT":
+            return "ALT_L" in self._key_sources or "ALT_R" in self._key_sources
         return name in self._key_sources or name in self._button_sources
 
     def toggle_visible(self) -> None:
