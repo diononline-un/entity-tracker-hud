@@ -78,6 +78,15 @@ map_mode_cycle_key = "F6"
 map_auto_detect = true
 map_custom_variants = true
 
+# Optional 1v1 Chase Duel live timer HUD & sync (Shack-start -> Downed-stop, F7 start/stop, F8 cancel, Shift+F7 swap role)
+duel_enabled = false
+duel_sync_code = ""
+duel_api_url = "https://api.entity-tracker.com"
+duel_toggle_key = "F7"
+duel_cancel_key = "F8"
+duel_role = "survivor" # survivor, killer
+duel_auto_detect = true
+
 # Optional device filters, matched against the evdev device name
 # keyboard_device = "Keychron"
 # mouse_device = "YJX"

@@ -525,3 +525,53 @@ def build_map_layout(
         picker_input_rect=picker_input_rect,
         picker_row_rects=tuple(picker_rects),
     )
+
+
+@dataclass(frozen=True)
+class DuelLayout:
+    scale: float
+    card_width: float
+    card_height: float
+    window_width: float
+    window_height: float
+    header_rect: Rect
+    timer_rect: Rect
+    delta_rect: Rect
+    footer_rect: Rect
+
+
+DUEL_CARD_W = 228.0
+DUEL_CARD_H = 74.0
+
+
+def build_duel_layout(scale: float = 1.0) -> DuelLayout:
+    """Build a compact 0 px live in-game 1v1 chase timer pill."""
+    header_rect = Rect(0.0, 0.0, DUEL_CARD_W, 18.0)
+    timer_rect = Rect(8.0, 21.0, 118.0, 30.0)
+    delta_rect = Rect(130.0, 24.0, DUEL_CARD_W - 138.0, 24.0)
+    footer_rect = Rect(0.0, 54.0, DUEL_CARD_W, 20.0)
+    card_w = DUEL_CARD_W
+    card_h = DUEL_CARD_H
+
+    if scale != 1.0:
+        def scaled(rect: Rect) -> Rect:
+            return Rect(rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale)
+
+        header_rect = scaled(header_rect)
+        timer_rect = scaled(timer_rect)
+        delta_rect = scaled(delta_rect)
+        footer_rect = scaled(footer_rect)
+        card_w *= scale
+        card_h *= scale
+
+    return DuelLayout(
+        scale=scale,
+        card_width=card_w,
+        card_height=card_h,
+        window_width=card_w + SHADOW * 2 * scale,
+        window_height=card_h + SHADOW * 2 * scale,
+        header_rect=header_rect,
+        timer_rect=timer_rect,
+        delta_rect=delta_rect,
+        footer_rect=footer_rect,
+    )

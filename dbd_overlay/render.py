@@ -2201,3 +2201,166 @@ class MapCalloutRenderer:
                 align="left",
                 max_width=r_rect.w - 12.0,
             )
+
+
+class DuelOverlayRenderer:
+    """In-game 1v1 Chase Arena HUD: SHACK READY / CHASE LIVE / DOWNED + Best-Time Delta."""
+
+    def __init__(
+        self,
+        snapshot,
+        config: Config,
+        layout,
+        scale: float,
+    ) -> None:
+        self.snapshot = snapshot
+        self.config = config
+        self.layout = layout
+        self.scale = scale
+        self.accent = parse_hex_color(config.accent)
+
+    def draw(self, _area, cr: cairo.Context, _width: int, _height: int) -> None:
+        from .duel import format_duel_ms
+
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        snap = self.snapshot
+        lay = self.layout
+        cr.save()
+        cr.scale(self.scale, self.scale)
+        cr.translate(SHADOW, SHADOW)
+
+        panel_alpha = max(0.45, self.config.panel_alpha)
+        _draw_glass_panel(cr, lay.card_width, lay.card_height, panel_alpha)
+
+        # Phase colour + label strictly bound to DESIGN.md semantic palette
+        phase_map = {
+            "armed": ("SHACK READY", (0.941, 0.698, 0.263)),   # --corrected #f0b243
+            "chasing": ("CHASE LIVE", (1.000, 0.200, 0.294)),  # --blood #ff334b
+            "downed": ("DOWNED", (0.310, 0.816, 0.541)),       # --good #4fd08a
+            "idle": ("1V1 ARENA", (0.616, 0.616, 0.663)),      # --text-dim #9d9da9
+        }
+        phase_label, phase_rgb = phase_map.get(snap.phase, phase_map["idle"])
+
+        # Top header band (--panel-2 #18181c + 2 px phase indicator left rail)
+        hdr = lay.header_rect
+        cr.rectangle(hdr.x + 1.0, hdr.y + 1.0, hdr.w - 2.0, hdr.h - 1.0)
+        cr.set_source_rgba(0.094, 0.094, 0.110, min(0.95, panel_alpha + 0.35))
+        cr.fill()
+        cr.rectangle(hdr.x + 1.0, hdr.y + 1.0, 2.5, hdr.h - 1.0)
+        cr.set_source_rgba(*phase_rgb, 0.98)
+        cr.fill()
+
+        _draw_layout_text(
+            cr,
+            phase_label,
+            hdr.x + 8.0,
+            hdr.y + hdr.h / 2.0 + 0.2,
+            7.0,
+            (*phase_rgb, 0.98),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+        )
+        role_tag = "SURV" if snap.role == "survivor" else "KILLER"
+        code_tag = f"{role_tag} · {snap.sync_code}" if snap.sync_code else role_tag
+        _draw_layout_text(
+            cr,
+            code_tag,
+            hdr.x + hdr.w - 7.0,
+            hdr.y + hdr.h / 2.0 + 0.2,
+            6.8,
+            (0.871, 0.871, 0.890, 0.85),
+            font_family=self.config.font,
+            bold=True,
+            tabular=True,
+            align="right",
+        )
+
+        # Main live stopwatch + Best-Time delta
+        active_ms = snap.elapsed_ms if snap.phase == "chasing" else snap.last_chase_ms
+        timer_text = format_duel_ms(active_ms)
+        t_rect = lay.timer_rect
+        timer_color = (1.0, 1.0, 1.0, 0.98) if snap.phase == "chasing" else (0.969, 0.969, 0.976, 0.92)
+        _draw_layout_text(
+            cr,
+            timer_text,
+            t_rect.x,
+            t_rect.y + t_rect.h / 2.0 + 0.5,
+            18.5,
+            timer_color,
+            font_family=self.config.font,
+            bold=True,
+            tabular=True,
+            align="left",
+        )
+
+        # Best-time delta box (compares active chase against previous best round)
+        d_rect = lay.delta_rect
+        prev_best = max((r.chase_ms for r in snap.rounds), default=0)
+        if snap.phase == "chasing" and prev_best > 0:
+            diff_ms = active_ms - prev_best
+            sign = "+" if diff_ms >= 0 else "−"
+            delta_lbl = f"{sign}{format_duel_ms(abs(diff_ms))}"
+            delta_rgb = (0.310, 0.816, 0.541) if diff_ms >= 0 else (0.616, 0.616, 0.663)
+        elif prev_best > 0:
+            delta_lbl = f"BEST {format_duel_ms(prev_best)}"
+            delta_rgb = (0.498, 0.698, 1.000)
+        else:
+            delta_lbl = f"R{len(snap.rounds) + 1}"
+            delta_rgb = (0.616, 0.616, 0.663)
+
+        cr.rectangle(d_rect.x, d_rect.y, d_rect.w, d_rect.h)
+        cr.set_source_rgba(0.094, 0.094, 0.110, 0.82)
+        cr.fill_preserve()
+        cr.set_source_rgba(*delta_rgb, 0.55)
+        cr.set_line_width(0.8)
+        cr.stroke()
+        _draw_layout_text(
+            cr,
+            delta_lbl,
+            d_rect.x + d_rect.w / 2.0,
+            d_rect.y + d_rect.h / 2.0 + 0.2,
+            7.4,
+            (*delta_rgb, 0.96),
+            font_family=self.config.font,
+            bold=True,
+            tabular=True,
+            align="center",
+            max_width=d_rect.w - 6.0,
+        )
+
+        # Footer strip: sync/SHA-256 status or hotkey legend
+        ftr = lay.footer_rect
+        cr.move_to(1.0, ftr.y)
+        cr.line_to(lay.card_width - 1.0, ftr.y)
+        cr.set_source_rgba(0.149, 0.149, 0.173, 0.92)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        latest = snap.rounds[-1] if snap.rounds else None
+        if snap.phase == "downed" and latest is not None:
+            sync_tag = "SYNCED · SHA-256" if latest.synced else "LOCAL · READY TO SYNC"
+            ftr_text = f"{latest.killer_name or '1v1'} · {sync_tag}"
+            ftr_col = (0.310, 0.816, 0.541, 0.95) if latest.synced else (0.941, 0.698, 0.263, 0.92)
+        else:
+            ftr_text = snap.status_text or f"{self.config.duel_toggle_key} Start/Stop · {self.config.duel_cancel_key} Cancel"
+            ftr_col = (0.616, 0.616, 0.663, 0.88)
+
+        _draw_layout_text(
+            cr,
+            ftr_text,
+            8.0,
+            ftr.y + ftr.h / 2.0 + 0.2,
+            6.8,
+            ftr_col,
+            font_family=self.config.font,
+            bold=False,
+            tabular=True,
+            align="left",
+            max_width=lay.card_width - 16.0,
+        )
+        cr.restore()
