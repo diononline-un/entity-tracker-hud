@@ -21,9 +21,16 @@ accent = "#ff334b"
 font = "Sans"
 
 show_numbers = true
+show_extra_keys = true # Q, R, CTRL, ALT for full DbD Killer + Survivor bindings
 show_mouse = true
 show_m4 = true
 show_m5 = true
+show_scroll = true
+
+# Optional custom keybind overrides (only list slots you rebound in-game)
+# [key_bindings]
+# CTRL = "C"
+# E = "M4"
 
 # Optional Entity Tracker match-history overlay (API token is stored in the system keyring)
 show_history = false
@@ -64,7 +71,10 @@ show_map = false
 map_anchor = "bottom-right"
 map_scale = 1.0
 map_margin = 16
+map_alpha = 0.52 # 0.0 = fully transparent backdrop, 1.0 = solid dark panel
+map_display_mode = "box" # box, clock (frameless map + 1-12 clock), minimal (schematic only)
 map_picker_key = "F5"
+map_mode_cycle_key = "F6"
 map_auto_detect = true
 map_custom_variants = true
 

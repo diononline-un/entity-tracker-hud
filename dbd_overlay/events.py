@@ -3,11 +3,13 @@ from __future__ import annotations
 from evdev import ecodes
 
 KEY_ACTIONS = {
+    ecodes.KEY_Q: "Q",
     ecodes.KEY_W: "W",
+    ecodes.KEY_E: "E",
+    ecodes.KEY_R: "R",
     ecodes.KEY_A: "A",
     ecodes.KEY_S: "S",
     ecodes.KEY_D: "D",
-    ecodes.KEY_E: "E",
     ecodes.KEY_F: "F",
     ecodes.KEY_SPACE: "SPACE",
     ecodes.KEY_LEFTSHIFT: "SHIFT_L",
@@ -84,8 +86,6 @@ PICKER_KEY_ACTIONS = {
     ecodes.KEY_N: "N",
     ecodes.KEY_O: "O",
     ecodes.KEY_P: "P",
-    ecodes.KEY_Q: "Q",
-    ecodes.KEY_R: "R",
     ecodes.KEY_T: "T",
     ecodes.KEY_U: "U",
     ecodes.KEY_V: "V",
@@ -98,12 +98,45 @@ PICKER_KEY_ACTIONS = {
 }
 
 
-def decode_event(event) -> tuple | None:
+EXTRA_KEY_ACTIONS = {
+    ecodes.KEY_B: "B",
+    ecodes.KEY_C: "C",
+    ecodes.KEY_G: "G",
+    ecodes.KEY_H: "H",
+    ecodes.KEY_I: "I",
+    ecodes.KEY_J: "J",
+    ecodes.KEY_K: "K",
+    ecodes.KEY_L: "L",
+    ecodes.KEY_M: "M",
+    ecodes.KEY_N: "N",
+    ecodes.KEY_O: "O",
+    ecodes.KEY_P: "P",
+    ecodes.KEY_T: "T",
+    ecodes.KEY_U: "U",
+    ecodes.KEY_V: "V",
+    ecodes.KEY_X: "X",
+    ecodes.KEY_Y: "Y",
+    ecodes.KEY_Z: "Z",
+    ecodes.KEY_0: "0",
+    ecodes.KEY_6: "6",
+    ecodes.KEY_7: "7",
+    ecodes.KEY_8: "8",
+    ecodes.KEY_9: "9",
+    ecodes.KEY_TAB: "TAB",
+    ecodes.KEY_CAPSLOCK: "CAPS",
+}
+
+
+def decode_event(event, extra_keys: frozenset[str] | None = None) -> tuple | None:
     """Translate one evdev event into a small renderer-independent action."""
     if event.type == ecodes.EV_KEY:
         name = KEY_ACTIONS.get(event.code)
         if name is not None:
             return ("key", name, event.value != 0)
+        if extra_keys:
+            extra_name = EXTRA_KEY_ACTIONS.get(event.code)
+            if extra_name is not None and extra_name in extra_keys:
+                return ("key", extra_name, event.value != 0)
         hotkey = HOTKEY_ACTIONS.get(event.code)
         if hotkey is not None:
             if event.value == 2:

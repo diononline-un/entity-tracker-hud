@@ -277,7 +277,8 @@ class OverlayRenderer:
 
     def tick(self, dt: float) -> None:
         for name in self._anim:
-            active = self.state.is_active(name)
+            target_input = self.config.bound_key(name) if name in self.layout.keycaps else name
+            active = self.state.is_active(target_input)
             target = 1.0 if active else 0.0
             self._anim[name] += (target - self._anim[name]) * min(1.0, dt * 30.0)
 
@@ -325,9 +326,10 @@ class OverlayRenderer:
     def _draw_panel(self, cr: cairo.Context) -> None:
         _draw_glass_panel(cr, self.layout.card_width, self.layout.card_height, self.config.panel_alpha)
 
-    def _draw_key(self, cr: cairo.Context, label: str, rect: Rect) -> None:
-        anim = self._anim.get(label, 0.0)
-        is_number = label.isdigit()
+    def _draw_key(self, cr: cairo.Context, slot: str, rect: Rect) -> None:
+        anim = self._anim.get(slot, 0.0)
+        display_label = self.config.bound_key(slot)
+        is_number = display_label.isdigit()
         base_text_alpha = 0.68 if is_number else 0.92
 
         fill = mix_rgba((0.094, 0.094, 0.110, 0.86), (*self.accent, 0.96), anim)
@@ -341,14 +343,16 @@ class OverlayRenderer:
         cr.set_line_width(0.9)
         cr.stroke()
 
-        if label in ("SHIFT", "SPACE"):
-            size = WORD_TEXT_SIZE
+        if len(display_label) >= 4:
+            size = WORD_TEXT_SIZE if rect.w >= 26.0 else 5.6
+        elif len(display_label) >= 2:
+            size = WORD_TEXT_SIZE if rect.w >= 24.0 else 6.4
         elif is_number:
             size = NUMBER_TEXT_SIZE
         else:
             size = KEY_TEXT_SIZE + anim * 0.2
 
-        self._draw_text(cr, label, rect.x + rect.w / 2, rect.y + rect.h / 2 + 0.4, size, text)
+        self._draw_text(cr, display_label, rect.x + rect.w / 2, rect.y + rect.h / 2 + 0.4, size, text)
 
     def _draw_mouse(self, cr: cairo.Context) -> None:
         body = self.layout.mouse_body
@@ -368,8 +372,8 @@ class OverlayRenderer:
         # 12-o'clock north tick in --blood (#ff334b), E/S/W ticks in --border-strong (#666670)
         for angle in (0, 90, 180, 270):
             radians = math.radians(angle)
-            inner = radius - 3.4
-            outer = radius - 1.4
+            inner = radius - 3.2
+            outer = radius - 1.3
             cr.move_to(cx + math.cos(radians) * inner, cy + math.sin(radians) * inner)
             cr.line_to(cx + math.cos(radians) * outer, cy + math.sin(radians) * outer)
             if angle == 270:
@@ -404,6 +408,7 @@ class OverlayRenderer:
             cr.arc(cx, cy, 1.5, 0, 2 * math.pi)
             cr.fill()
 
+        # Mouse shell (0 px sharp DESIGN.md surface)
         cr.new_path()
         cr.rectangle(body.x, body.y, body.w, body.h)
         cr.set_source_rgba(0.094, 0.094, 0.110, 0.86)
@@ -412,35 +417,80 @@ class OverlayRenderer:
         cr.set_line_width(0.85)
         cr.stroke()
 
-        for name, x, w in (
-            ("M1", body.x, body.w / 2),
-            ("M2", body.x + body.w / 2, body.w / 2),
+        btn_h = 20.0
+        half_w = body.w / 2.0
+        for name, bx, short_lbl in (
+            ("M1", body.x, "LMB"),
+            ("M2", body.x + half_w, "RMB"),
         ):
             anim = self._anim.get(name, 0.0)
-            if anim <= 0.01:
-                continue
-            cr.save()
-            cr.rectangle(body.x, body.y, body.w, body.h)
-            cr.clip()
-            cr.rectangle(x, body.y, w, 12)
-            cr.set_source_rgba(*self.accent, 0.82 * anim)
-            cr.fill()
-            cr.restore()
+            if anim > 0.01:
+                cr.save()
+                cr.rectangle(body.x, body.y, body.w, body.h)
+                cr.clip()
+                cr.rectangle(bx, body.y, half_w, btn_h)
+                cr.set_source_rgba(*self.accent, 0.92 * anim)
+                cr.fill()
+                cr.restore()
+            lbl_color = mix_rgba((0.871, 0.871, 0.890, 0.76), _on_accent_fg(self.accent), anim)
+            self._draw_text(
+                cr,
+                short_lbl,
+                bx + half_w / 2.0 + (-1.5 if name == "M1" else 1.5),
+                body.y + btn_h / 2.0 + 0.5,
+                5.4,
+                lbl_color,
+            )
 
-        cr.set_source_rgba(0.149, 0.149, 0.173, 0.95)
-        cr.set_line_width(0.8)
-        cr.move_to(body.x + body.w / 2, body.y + 1.0)
-        cr.line_to(body.x + body.w / 2, body.y + 12.5)
-        cr.move_to(body.x + 1.0, body.y + 12.5)
-        cr.line_to(body.x + body.w - 1.0, body.y + 12.5)
+        # Crisp LMB/RMB split & palm divider
+        cr.set_source_rgba(0.149, 0.149, 0.173, 0.96)
+        cr.set_line_width(0.85)
+        cr.move_to(body.x + half_w, body.y + 1.0)
+        cr.line_to(body.x + half_w, body.y + btn_h)
+        cr.move_to(body.x + 1.0, body.y + btn_h)
+        cr.line_to(body.x + body.w - 1.0, body.y + btn_h)
         cr.stroke()
 
+        # Central scroll wheel & MMB indicator (with scroll up/down arrows inside palm section)
         wheel_anim = self._anim.get("M3", 0.0)
-        wheel_fill = mix_rgba((0.400, 0.400, 0.439, 0.72), (*self.accent, 0.96), wheel_anim)
-        cr.rectangle(body.x + body.w / 2 - 2, body.y + 3, 4, 8.0)
+        scroll = self.state.snapshot().scroll
+        wheel_w = 5.6
+        wheel_h = 11.0
+        wheel_x = body.x + half_w - wheel_w / 2.0
+        wheel_y = body.y + 4.5
+        wheel_fill = mix_rgba((0.220, 0.220, 0.250, 0.92), (*self.accent, 0.98), wheel_anim)
+        wheel_border = mix_rgba((0.480, 0.480, 0.520, 0.82), (*self.accent, 1.0), wheel_anim)
+        cr.rectangle(wheel_x, wheel_y, wheel_w, wheel_h)
         cr.set_source_rgba(*wheel_fill)
-        cr.fill()
+        cr.fill_preserve()
+        cr.set_source_rgba(*wheel_border)
+        cr.set_line_width(0.7)
+        cr.stroke()
 
+        if self.config.show_scroll:
+            palm_cx = body.x + half_w
+            palm_cy = body.y + btn_h + (body.h - btn_h) / 2.0
+            up_col = (*self.accent, 0.98) if scroll > 0 else (0.400, 0.400, 0.439, 0.58)
+            dn_col = (*self.accent, 0.98) if scroll < 0 else (0.400, 0.400, 0.439, 0.58)
+            m3_col = (*self.accent, 0.98) if wheel_anim > 0.25 else (0.616, 0.616, 0.663, 0.70)
+            cr.set_line_width(1.25)
+            cr.set_line_cap(cairo.LINE_CAP_SQUARE)
+            # Scroll up chevron
+            cr.set_source_rgba(*up_col)
+            cr.move_to(palm_cx - 3.6, palm_cy - 4.2)
+            cr.line_to(palm_cx, palm_cy - 7.4)
+            cr.line_to(palm_cx + 3.6, palm_cy - 4.2)
+            cr.stroke()
+            # Center M3 label
+            self._draw_text(cr, "M3", palm_cx, palm_cy + 0.3, 5.4, m3_col)
+            # Scroll down chevron
+            cr.set_source_rgba(*dn_col)
+            cr.move_to(palm_cx - 3.6, palm_cy + 4.4)
+            cr.line_to(palm_cx, palm_cy + 7.6)
+            cr.line_to(palm_cx + 3.6, palm_cy + 4.4)
+            cr.stroke()
+
+        # Left-flank thumb buttons (M5 forward / M4 back)
         for name, rect in self.layout.mouse_sides.items():
             anim = self._anim.get(name, 0.0)
             fill = mix_rgba((0.094, 0.094, 0.110, 0.86), (*self.accent, 0.96), anim)
@@ -449,32 +499,17 @@ class OverlayRenderer:
             cr.set_source_rgba(*fill)
             cr.fill_preserve()
             cr.set_source_rgba(*border)
-            cr.set_line_width(0.8)
+            cr.set_line_width(0.85)
             cr.stroke()
-            label = name[-1]
-            text = mix_rgba((0.871, 0.871, 0.890, 0.88), _on_accent_fg(self.accent), anim)
+            text = mix_rgba((0.871, 0.871, 0.890, 0.90), _on_accent_fg(self.accent), anim)
             self._draw_text(
                 cr,
-                label,
-                rect.x + rect.w / 2,
-                rect.y + rect.h / 2 + 0.3,
+                name,
+                rect.x + rect.w / 2.0,
+                rect.y + rect.h / 2.0 + 0.3,
                 BUTTON_TEXT_SIZE,
                 text,
             )
-
-        scroll = self.state.snapshot().scroll
-        if scroll:
-            x = body.x + body.w + 6
-            y = body.y + 10
-            tip = y - 2 if scroll > 0 else y + 2
-            tail = y + 2 if scroll > 0 else y - 2
-            cr.set_source_rgba(*self.accent, 0.92)
-            cr.set_line_width(1.4)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.move_to(x - 2.5, tail)
-            cr.line_to(x, tip)
-            cr.line_to(x + 2.5, tail)
-            cr.stroke()
 
     def _draw_text(
         self,
@@ -1206,6 +1241,14 @@ class MapCalloutRenderer:
         self.layout = layout
         self.scale = scale
 
+    def _display_mode(self) -> str:
+        mode = getattr(self.config, "map_display_mode", "box")
+        return mode if mode in ("box", "clock", "minimal") else "box"
+
+    def _map_alpha(self) -> float:
+        raw = getattr(self.config, "map_alpha", self.config.panel_alpha)
+        return max(0.0, min(1.0, float(raw)))
+
     def draw(self, area, cr: cairo.Context, width: int, height: int) -> None:
         cr.set_operator(cairo.OPERATOR_SOURCE)
         cr.set_source_rgba(0, 0, 0, 0)
@@ -1216,22 +1259,36 @@ class MapCalloutRenderer:
         if snap.mode == "hidden" and not snap.picker_open:
             return
 
+        display_mode = self._display_mode()
+        map_alpha = self._map_alpha()
+
         cr.save()
         cr.scale(self.scale, self.scale)
         cr.translate(SHADOW, SHADOW)
 
-        card_alpha = max(0.72, self.config.panel_alpha) if snap.mode == "active" else self.config.panel_alpha
-        _draw_glass_panel(cr, self.layout.card_width, self.layout.card_height, card_alpha)
-
         if snap.mode != "active":
+            _draw_glass_panel(cr, self.layout.card_width, self.layout.card_height, map_alpha)
             if self.layout.pill_rect is not None:
                 self._draw_idle_pill(cr, self.layout.pill_rect)
         else:
+            if display_mode == "box" or snap.picker_open:
+                panel_a = map_alpha if display_mode == "box" else max(0.35, map_alpha * 0.7)
+                _draw_glass_panel(cr, self.layout.card_width, self.layout.card_height, panel_a)
             if self.layout.header_rect is not None:
-                self._draw_header(cr, self.layout.header_rect)
+                if display_mode == "clock":
+                    self._draw_compact_header(cr, self.layout.header_rect, map_alpha)
+                elif display_mode == "box":
+                    self._draw_header(cr, self.layout.header_rect, map_alpha)
             dual = len(self.layout.floor_rects) >= 2
             for idx, (floor, rect) in enumerate(zip(snap.floors, self.layout.floor_rects)):
-                self._draw_floor_dial(cr, floor, rect, show_floor_tag=dual or idx > 0)
+                self._draw_floor_dial(
+                    cr,
+                    floor,
+                    rect,
+                    show_floor_tag=dual or idx > 0,
+                    display_mode=display_mode,
+                    map_alpha=map_alpha,
+                )
 
         if snap.picker_open and self.layout.picker_input_rect is not None:
             self._draw_picker(cr)
@@ -1240,7 +1297,7 @@ class MapCalloutRenderer:
 
     def _draw_idle_pill(self, cr: cairo.Context, rect: Rect) -> None:
         cr.rectangle(rect.x, rect.y, rect.w, rect.h)
-        cr.set_source_rgba(*_ET_PANEL_2, 0.90)
+        cr.set_source_rgba(*_ET_PANEL_2, max(0.30, self._map_alpha()))
         cr.fill_preserve()
         cr.set_source_rgba(*_ET_BORDER_STR, 0.68)
         cr.set_line_width(1.0)
@@ -1302,7 +1359,46 @@ class MapCalloutRenderer:
         )
         return bx - 4.0
 
-    def _draw_header(self, cr: cairo.Context, rect: Rect) -> None:
+    def _draw_compact_header(self, cr: cairo.Context, rect: Rect, map_alpha: float) -> None:
+        """Minimal floating title tag for frameless `clock` mode (no giant outer card)."""
+        snap = self.snapshot
+        variant = snap.variant
+        map_def = snap.map_def
+        if variant is None or map_def is None:
+            return
+        title_text = variant.title or map_def.name
+        if snap.flipped_180:
+            title_text = f"{title_text} · 180°"
+        tw, _ = _measure_layout_text(
+            cr, title_text, 7.6, font_family=self.config.font, bold=True, tabular=True
+        )
+        pill_w = min(rect.w, tw + 22.0)
+        pill_x = rect.x + (rect.w - pill_w) / 2.0
+        pill_a = max(0.28, min(0.82, map_alpha * 0.92))
+        cr.rectangle(pill_x, rect.y + 1.0, pill_w, rect.h - 2.0)
+        cr.set_source_rgba(*_ET_BG, pill_a)
+        cr.fill_preserve()
+        cr.set_source_rgba(*_ET_BORDER_STR, 0.55)
+        cr.set_line_width(0.85)
+        cr.stroke()
+        cr.rectangle(pill_x, rect.y + 1.0, 2.0, rect.h - 2.0)
+        cr.set_source_rgba(*_ET_BLOOD, 0.95)
+        cr.fill()
+        _draw_layout_text(
+            cr,
+            title_text,
+            pill_x + pill_w / 2.0 + 1.0,
+            rect.y + rect.h / 2.0 + 0.1,
+            7.6,
+            (*_ET_BRIGHT, 0.96),
+            font_family=self.config.font,
+            bold=True,
+            tabular=True,
+            drop_shadow=True,
+            max_width=max(32.0, pill_w - 10.0),
+        )
+
+    def _draw_header(self, cr: cairo.Context, rect: Rect, map_alpha: float = 0.88) -> None:
         snap = self.snapshot
         variant = snap.variant
         map_def = snap.map_def
@@ -1311,9 +1407,10 @@ class MapCalloutRenderer:
             return
 
         # Flush --panel-2 header band docked to the top of the card (DESIGN.md v1.21 §5)
-        cr.rectangle(0.5, 0.5, self.layout.card_width - 1.0, rect.y + rect.h - 0.5)
-        cr.set_source_rgba(*_ET_PANEL_2, 0.88)
-        cr.fill()
+        if map_alpha > 0.02:
+            cr.rectangle(0.5, 0.5, self.layout.card_width - 1.0, rect.y + rect.h - 0.5)
+            cr.set_source_rgba(*_ET_PANEL_2, min(0.92, max(0.12, map_alpha * 1.05)))
+            cr.fill()
 
         top_cy = rect.y + 8.5
         sub_cy = rect.y + 23.5
@@ -1363,6 +1460,7 @@ class MapCalloutRenderer:
             font_family=self.config.font,
             bold=True,
             align="left",
+            drop_shadow=map_alpha < 0.35,
             max_width=max_title_w,
         )
 
@@ -1405,15 +1503,17 @@ class MapCalloutRenderer:
             bold=False,
             tabular=True,
             align="left",
+            drop_shadow=map_alpha < 0.35,
             max_width=max(40.0, leg_x - (rect.x + 14.0)),
         )
 
         # Shared 1 px --border seam under header
-        cr.set_source_rgba(*_ET_BORDER, 0.95)
-        cr.set_line_width(1.0)
-        cr.move_to(0.5, rect.y + rect.h)
-        cr.line_to(self.layout.card_width - 0.5, rect.y + rect.h)
-        cr.stroke()
+        if map_alpha > 0.05:
+            cr.set_source_rgba(*_ET_BORDER, min(0.95, map_alpha + 0.25))
+            cr.set_line_width(1.0)
+            cr.move_to(0.5, rect.y + rect.h)
+            cr.line_to(self.layout.card_width - 0.5, rect.y + rect.h)
+            cr.stroke()
 
     @staticmethod
     def _take_nearest_callout(
@@ -1523,14 +1623,18 @@ class MapCalloutRenderer:
         box: Rect,
         *,
         show_floor_tag: bool,
+        display_mode: str = "box",
+        map_alpha: float = 0.52,
     ) -> None:
-        # Sharp 0 px --bg (#09090b) floor stage frame
-        cr.rectangle(box.x, box.y, box.w, box.h)
-        cr.set_source_rgba(*_ET_BG, 0.86)
-        cr.fill_preserve()
-        cr.set_source_rgba(*_ET_BORDER, 0.95)
-        cr.set_line_width(1.0)
-        cr.stroke()
+        frameless = display_mode in ("clock", "minimal")
+        # Box mode draws the framed obsidian floor stage; frameless modes draw directly over the game
+        if not frameless and map_alpha > 0.02:
+            cr.rectangle(box.x, box.y, box.w, box.h)
+            cr.set_source_rgba(*_ET_BG, min(0.88, map_alpha * 0.92))
+            cr.fill_preserve()
+            cr.set_source_rgba(*_ET_BORDER, min(0.95, map_alpha + 0.25))
+            cr.set_line_width(1.0)
+            cr.stroke()
 
         # Map [0..1, 0..1] onto a 1:1 square arena matching CalloutMapSvg.jsx boxS x boxS
         # (map aspect ratios are already baked into normalized outline coordinates in v1.0).
@@ -1547,7 +1651,8 @@ class MapCalloutRenderer:
         # 1. Clock dial ring around the map arena (12 fixed at top in --blood!)
         rx_ring = arena_w / 2.0 + 3.2
         ry_ring = arena_h / 2.0 + 3.2
-        for hour in range(1, 13):
+        hours_to_draw = (12, 3, 6, 9) if display_mode == "minimal" else tuple(range(1, 13))
+        for hour in hours_to_draw:
             theta = math.radians((hour % 12) * 30.0)
             dx = math.sin(theta)
             dy = -math.cos(theta)
@@ -1559,9 +1664,11 @@ class MapCalloutRenderer:
             hy = cy + dy * t
             if hour == 12:
                 cr.rectangle(hx - 8.5, hy - 5.5, 17.0, 11.0)
+                cr.set_source_rgba(*_ET_BG, 0.72 if frameless else 0.45)
+                cr.fill_preserve()
                 cr.set_source_rgba(*_ET_BLOOD, 0.24)
                 cr.fill_preserve()
-                cr.set_source_rgba(*_ET_BLOOD, 0.92)
+                cr.set_source_rgba(*_ET_BLOOD, 0.94)
                 cr.set_line_width(0.9)
                 cr.stroke()
                 _draw_layout_text(
@@ -1574,6 +1681,7 @@ class MapCalloutRenderer:
                     font_family=self.config.font,
                     bold=True,
                     tabular=True,
+                    drop_shadow=frameless,
                 )
             else:
                 _draw_layout_text(
@@ -1582,13 +1690,14 @@ class MapCalloutRenderer:
                     hx,
                     hy + 0.1,
                     6.8,
-                    (*_ET_DIM, 0.90),
+                    (*(_ET_BRIGHT if frameless else _ET_DIM), 0.92),
                     font_family=self.config.font,
                     bold=hour in (3, 6, 9),
                     tabular=True,
+                    drop_shadow=frameless or map_alpha < 0.35,
                 )
 
-        # 2. Playable floor perimeter (--panel #111114 fill + --border-strong sharp miter stroke)
+        # 2. Playable floor perimeter (--panel #111114 translucent fill + --border-strong sharp miter stroke)
         if len(floor.outline) >= 3:
             def _trace_outline() -> None:
                 cr.new_path()
@@ -1602,14 +1711,19 @@ class MapCalloutRenderer:
                 cr.close_path()
 
             _trace_outline()
-            cr.set_source_rgba(*_ET_PANEL, 0.94)
+            if display_mode == "minimal":
+                floor_fill_a = max(0.08, min(0.55, map_alpha * 0.50))
+            elif display_mode == "clock":
+                floor_fill_a = max(0.14, min(0.76, map_alpha * 0.72))
+            else:
+                floor_fill_a = max(0.16, min(0.94, map_alpha * 0.94))
+            cr.set_source_rgba(*_ET_PANEL, floor_fill_a)
             cr.fill_preserve()
 
             # Dashed internal 12-6 & 9-3 quadrant crosshairs clipped to floor outline
-            # (Note: Cairo save/restore does not preserve the current path across stroke())
             cr.save()
             cr.clip()
-            cr.set_source_rgba(*_ET_BORDER, 0.85)
+            cr.set_source_rgba(*_ET_BORDER_STR, 0.42 if frameless else 0.55)
             cr.set_line_width(0.8)
             cr.set_dash([2.5, 3.5])
             cr.move_to(cx, arena_y)
@@ -1622,8 +1736,8 @@ class MapCalloutRenderer:
             cr.save()
             cr.set_line_join(cairo.LINE_JOIN_MITER)
             _trace_outline()
-            cr.set_source_rgba(*_ET_BORDER_STR, 0.95)
-            cr.set_line_width(1.45)
+            cr.set_source_rgba(*(_ET_BRIGHT if frameless else _ET_BORDER_STR), 0.78 if frameless else 0.95)
+            cr.set_line_width(1.5 if frameless else 1.45)
             cr.stroke()
             cr.restore()
 
@@ -1635,7 +1749,7 @@ class MapCalloutRenderer:
             tag_x = box.x + 2.0
             tag_y = box.y + 2.0
             cr.rectangle(tag_x, tag_y, tag_w, 12.0)
-            cr.set_source_rgba(*_ET_PANEL_2, 0.95)
+            cr.set_source_rgba(*_ET_PANEL_2, max(0.55, map_alpha))
             cr.fill_preserve()
             cr.set_source_rgba(*_ET_BORDER_STR, 0.80)
             cr.set_line_width(0.8)
@@ -1655,7 +1769,6 @@ class MapCalloutRenderer:
             )
 
         # 3. Color-coded POI structures (Main = --blood, Shack = --survivor + window/pallet, Gate = --good).
-        #    Match each role callout 1-to-1 by nearest distance (matching CalloutMapSvg.jsx takeNearestCallout).
         used_callouts: set[int] = set()
         placed_pills: list[tuple[float, float, float, float]] = []
         zones = [st for st in floor.structures if st.kind != "gate"]
@@ -1684,18 +1797,19 @@ class MapCalloutRenderer:
                 arena_h,
             )
 
-        # 4. Structureless Main/Shack callouts (e.g. indoor upper-floor Main rooms) render as compact
-        #    colored clock badges, while written "{clock} · {short}" pills are exclusively landmarks & stairs.
+        # 4. Structureless Main/Shack callouts render as compact colored clock badges;
+        #    text landmark pins render in `box` and `clock` modes (omitted in `minimal`).
         for idx, co in enumerate(floor.callouts):
             if co.role in ("main", "shack") and idx not in used_callouts:
                 self._draw_compact_role_pin(cr, co, arena_x, arena_y, arena_w, arena_h, placed_pills)
 
-        for co in floor.callouts:
-            if co.role not in ("landmark", "stairs"):
-                continue
-            self._draw_callout_pin(
-                cr, co, arena_x, arena_y, arena_w, arena_h, placed_pills
-            )
+        if display_mode != "minimal":
+            for co in floor.callouts:
+                if co.role not in ("landmark", "stairs"):
+                    continue
+                self._draw_callout_pin(
+                    cr, co, arena_x, arena_y, arena_w, arena_h, placed_pills
+                )
 
     def _draw_structure(
         self,

@@ -25,7 +25,13 @@ except (ValueError, ImportError):
 
 from .chase import F_KEYS  # noqa: E402
 from .colors import parse_hex_color  # noqa: E402
-from .config import Config  # noqa: E402
+from .config import (  # noqa: E402
+    BINDABLE_KEYS,
+    Config,
+    MAP_DISPLAY_MODES,
+    REBINDABLE_SLOTS,
+    normalize_key_bindings,
+)
 from .history import PALETTES  # noqa: E402
 from .map_callout import MapCalloutState, MapCatalog  # noqa: E402
 from .position import ANCHORS, anchor_origin, origin_to_ratios, resolve_origin  # noqa: E402
@@ -181,6 +187,7 @@ class SettingsWindow:
         self._switches: dict[str, list[Gtk.Switch]] = {}
         self._item_select_buttons: dict[str, Gtk.ToggleButton] = {}
         self._hotkey_dropdowns: dict[str, Gtk.DropDown] = {}
+        self._keybind_dropdowns: dict[str, Gtk.DropDown] = {}
         self._swatch_buttons: list[tuple[str, Gtk.Button]] = []
         self._tab_buttons: dict[str, Gtk.ToggleButton] = {}
 
@@ -930,9 +937,11 @@ class SettingsWindow:
         for idx, (title_txt, field) in enumerate(
             (
                 ("Number row 1–5", "show_numbers"),
+                ("Killer & extra keys (Q · R · CTRL · ALT)", "show_extra_keys"),
                 ("Mouse cluster", "show_mouse"),
-                ("Side button M4", "show_m4"),
-                ("Side button M5", "show_m5"),
+                ("Scroll wheel & M3 indicator", "show_scroll"),
+                ("Thumb button M4 (Back)", "show_m4"),
+                ("Thumb button M5 (Forward)", "show_m5"),
             )
         ):
             row = self._switch_row(title_txt, field)
@@ -940,6 +949,40 @@ class SettingsWindow:
             toggles_grid.attach(row, idx % 2, idx // 2, 1, 1)
         style_card.append(toggles_grid)
         box.append(style_space)
+
+        reset_binds_btn = Gtk.Button(label="Reset binds")
+        reset_binds_btn.add_css_class("et-pill")
+        reset_binds_btn.connect("clicked", self._on_reset_keybinds_clicked)
+        binds_space, binds_card = self._space(
+            "Custom keybinds · remap displayed keycaps",
+            reset_binds_btn,
+            rubric=True,
+        )
+        binds_grid = Gtk.Grid(row_spacing=8, column_spacing=18)
+        binds_grid.set_column_homogeneous(True)
+        slot_labels = {
+            "Q": "Q · Power / Drop",
+            "E": "E · Ability 1",
+            "R": "R · Reload / Drop",
+            "F": "F · Ability 2",
+            "SHIFT": "SHIFT · Run",
+            "CTRL": "CTRL · Crouch / Power",
+            "ALT": "ALT · Secondary",
+            "SPACE": "SPACE · Action / Vault",
+        }
+        for idx, slot in enumerate(REBINDABLE_SLOTS):
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=slot_labels.get(slot, slot), xalign=0)
+            lbl.add_css_class("et-body")
+            lbl.set_hexpand(True)
+            dd = Gtk.DropDown.new_from_strings(list(BINDABLE_KEYS))
+            dd.connect("notify::selected", self._on_keybind_changed, slot)
+            self._keybind_dropdowns[slot] = dd
+            row_box.append(lbl)
+            row_box.append(dd)
+            binds_grid.attach(row_box, idx % 2, idx // 2, 1, 1)
+        binds_card.append(binds_grid)
+        box.append(binds_space)
 
         chase_space, chase_card = self._space("Chase stopwatch")
         for title_text, field in (
@@ -1046,16 +1089,41 @@ class SettingsWindow:
             self._switch_row("Include Custom / Comp map variants", "map_custom_variants")
         )
 
-        picker_hk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        picker_hk_lbl = Gtk.Label(label="Type-to-filter picker hotkey", xalign=0)
-        picker_hk_lbl.add_css_class("et-body")
-        picker_hk_lbl.set_hexpand(True)
-        picker_dropdown = Gtk.DropDown.new_from_strings(list(F_KEYS))
-        picker_dropdown.connect("notify::selected", self._on_hotkey_changed, "map_picker_key")
-        picker_hk_row.append(picker_hk_lbl)
-        picker_hk_row.append(picker_dropdown)
-        self._hotkey_dropdowns["map_picker_key"] = picker_dropdown
-        cfg_card.append(picker_hk_row)
+        map_mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        map_mode_lbl = Gtk.Label(label="Display style", xalign=0)
+        map_mode_lbl.add_css_class("et-body")
+        map_mode_lbl.set_hexpand(True)
+        self.map_display_dropdown = Gtk.DropDown.new_from_strings(
+            ["Box (Full card & legend)", "Map + Clock (Frameless)", "Minimal (Schematic only)"]
+        )
+        self.map_display_dropdown.connect("notify::selected", self._on_map_display_mode_changed)
+        map_mode_row.append(map_mode_lbl)
+        map_mode_row.append(self.map_display_dropdown)
+        cfg_card.append(map_mode_row)
+
+        map_alpha_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        map_alpha_lbl = Gtk.Label(label="Map backdrop opacity (%)", xalign=0)
+        map_alpha_lbl.add_css_class("et-body")
+        map_alpha_lbl.set_hexpand(True)
+        self.map_alpha_scale = self._make_scale(0, 100, 1, 0, self._on_map_alpha_changed, scroll)
+        map_alpha_row.append(map_alpha_lbl)
+        map_alpha_row.append(self.map_alpha_scale)
+        cfg_card.append(map_alpha_row)
+
+        for lbl_text, field in (
+            ("Type-to-filter picker hotkey", "map_picker_key"),
+            ("Cycle display mode hotkey", "map_mode_cycle_key"),
+        ):
+            picker_hk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            picker_hk_lbl = Gtk.Label(label=lbl_text, xalign=0)
+            picker_hk_lbl.add_css_class("et-body")
+            picker_hk_lbl.set_hexpand(True)
+            picker_dropdown = Gtk.DropDown.new_from_strings(list(F_KEYS))
+            picker_dropdown.connect("notify::selected", self._on_hotkey_changed, field)
+            picker_hk_row.append(picker_hk_lbl)
+            picker_hk_row.append(picker_dropdown)
+            self._hotkey_dropdowns[field] = picker_dropdown
+            cfg_card.append(picker_hk_row)
         box.append(cfg_space)
 
         prev_space, prev_card = self._space("Live map preview & override")
@@ -1590,6 +1658,13 @@ class SettingsWindow:
             self.master_scale_widget.set_value(self.config.master_scale)
             self.item_scale_widget.set_value(self._get_item_scale(self._selected_item))
             self.alpha_scale.set_value(round(self.config.panel_alpha * 100))
+            self.map_alpha_scale.set_value(round(self.config.map_alpha * 100))
+            map_mode_idx = (
+                MAP_DISPLAY_MODES.index(self.config.map_display_mode)
+                if self.config.map_display_mode in MAP_DISPLAY_MODES
+                else 0
+            )
+            self.map_display_dropdown.set_selected(map_mode_idx)
             self.history_limit_scale.set_value(self.config.history_limit)
             self.chase_limit_scale.set_value(self.config.chase_limit)
             self.record_warn_scale.set_value(self.config.record_warn_minutes)
@@ -1606,6 +1681,9 @@ class SettingsWindow:
             for field, dropdown in self._hotkey_dropdowns.items():
                 val = getattr(self.config, field)
                 dropdown.set_selected(F_KEYS.index(val) if val in F_KEYS else 0)
+            for slot, dropdown in self._keybind_dropdowns.items():
+                bound = self.config.bound_key(slot)
+                dropdown.set_selected(BINDABLE_KEYS.index(bound) if bound in BINDABLE_KEYS else 0)
             palette_idx = (
                 PALETTES.index(self.config.history_palette)
                 if self.config.history_palette in PALETTES
@@ -1623,6 +1701,25 @@ class SettingsWindow:
         finally:
             self._updating = False
         self.canvas.queue_draw()
+
+    def _on_keybind_changed(self, dropdown: Gtk.DropDown, _param, slot: str) -> None:
+        if self._updating:
+            return
+        idx = dropdown.get_selected()
+        if 0 <= idx < len(BINDABLE_KEYS):
+            target = BINDABLE_KEYS[idx]
+            updated = dict(self.config.key_bindings)
+            if target == slot:
+                updated.pop(slot, None)
+            else:
+                updated[slot] = target
+            self.config.key_bindings = normalize_key_bindings(updated)
+            self.on_change("key_bindings")
+
+    def _on_reset_keybinds_clicked(self, _button: Gtk.Button) -> None:
+        self.config.key_bindings = {}
+        self._load_controls()
+        self.on_change("key_bindings")
 
     def _on_tab_toggled(self, button: Gtk.ToggleButton, tab_id: str) -> None:
         if button.get_active():
@@ -1689,6 +1786,21 @@ class SettingsWindow:
             return
         self.config.panel_alpha = round(scale.get_value() / 100.0, 2)
         self.on_change("panel_alpha")
+
+    def _on_map_alpha_changed(self, scale: Gtk.Scale) -> None:
+        if self._updating:
+            return
+        self.config.map_alpha = round(scale.get_value() / 100.0, 2)
+        self.on_change("map_alpha")
+
+    def _on_map_display_mode_changed(self, dropdown: Gtk.DropDown, _param) -> None:
+        if self._updating:
+            return
+        selected = dropdown.get_selected()
+        if 0 <= selected < len(MAP_DISPLAY_MODES):
+            self.config.map_display_mode = MAP_DISPLAY_MODES[selected]
+            self.on_change("map_display_mode")
+            self.canvas.queue_draw()
 
     def _on_switch_changed(
         self, _switch: Gtk.Switch, _param, field: str, widget: Gtk.Switch
@@ -1981,9 +2093,11 @@ class SettingsWindow:
             "accent",
             "font",
             "show_numbers",
+            "show_extra_keys",
             "show_mouse",
             "show_m4",
             "show_m5",
+            "show_scroll",
             "mouse_device",
             "keyboard_device",
             "show_history",
@@ -2024,10 +2138,14 @@ class SettingsWindow:
             "map_margin",
             "map_pos_x",
             "map_pos_y",
+            "map_alpha",
+            "map_display_mode",
             "map_picker_key",
+            "map_mode_cycle_key",
             "map_auto_detect",
             "map_custom_variants",
         ):
             setattr(self.config, field, getattr(defaults, field))
+        self.config.key_bindings = {}
         self._load_controls()
         self.on_change("reset")

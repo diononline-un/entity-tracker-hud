@@ -4,7 +4,7 @@ import json
 import os
 import shutil
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .chase import F_KEYS
@@ -51,6 +51,106 @@ def resolve_default_config_path(
     return new_cfg
 
 
+MAP_DISPLAY_MODES = ("box", "clock", "minimal")
+
+# Gameplay slots that players commonly rebind in Dead by Daylight
+REBINDABLE_SLOTS: tuple[str, ...] = (
+    "Q",
+    "E",
+    "R",
+    "F",
+    "SHIFT",
+    "CTRL",
+    "ALT",
+    "SPACE",
+)
+
+# All valid target keys/buttons a keycap slot can be rebound to
+BINDABLE_KEYS: tuple[str, ...] = (
+    "Q",
+    "W",
+    "E",
+    "R",
+    "T",
+    "Y",
+    "A",
+    "S",
+    "D",
+    "F",
+    "G",
+    "H",
+    "Z",
+    "X",
+    "C",
+    "V",
+    "B",
+    "N",
+    "M",
+    "TAB",
+    "CAPS",
+    "SHIFT",
+    "CTRL",
+    "ALT",
+    "SPACE",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "M1",
+    "M2",
+    "M3",
+    "M4",
+    "M5",
+)
+_VALID_BIND_TARGETS = frozenset(
+    set(BINDABLE_KEYS) | {chr(c) for c in range(ord("A"), ord("Z") + 1)} | {str(d) for d in range(10)}
+)
+_BASE_KEY_TARGETS = frozenset(
+    {
+        "Q",
+        "W",
+        "E",
+        "R",
+        "A",
+        "S",
+        "D",
+        "F",
+        "SPACE",
+        "SHIFT",
+        "CTRL",
+        "ALT",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "M1",
+        "M2",
+        "M3",
+        "M4",
+        "M5",
+    }
+)
+
+
+def normalize_key_bindings(raw: dict | None) -> dict[str, str]:
+    """Validate and prune custom keycap bindings so only non-default overrides remain."""
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, str] = {}
+    for slot, target in raw.items():
+        slot_norm = str(slot).strip().upper()
+        target_norm = str(target).strip().upper()
+        if slot_norm not in REBINDABLE_SLOTS:
+            continue
+        if target_norm not in _VALID_BIND_TARGETS:
+            continue
+        if target_norm != slot_norm:
+            clean[slot_norm] = target_norm
+    return clean
+
+
 @dataclass
 class Config:
     output: str = ""
@@ -64,9 +164,12 @@ class Config:
     accent: str = "#ff334b"
     font: str = "Sans"
     show_numbers: bool = True
+    show_extra_keys: bool = True
     show_mouse: bool = True
     show_m4: bool = True
     show_m5: bool = True
+    show_scroll: bool = True
+    key_bindings: dict[str, str] = field(default_factory=dict)
     mouse_device: str = ""
     keyboard_device: str = ""
     show_history: bool = False
@@ -109,12 +212,31 @@ class Config:
     map_margin: int = 16
     map_pos_x: float | None = None
     map_pos_y: float | None = None
+    map_alpha: float = 0.52
+    map_display_mode: str = "box"
     map_picker_key: str = "F5"
+    map_mode_cycle_key: str = "F6"
     map_auto_detect: bool = True
     map_custom_variants: bool = True
 
     def effective_scale(self, item_scale: float) -> float:
         return max(0.5, min(2.5, round(item_scale * self.master_scale, 3)))
+
+    def bound_key(self, slot: str) -> str:
+        """Return the active input name bound to a layout keycap slot."""
+        slot_norm = slot.upper()
+        target = self.key_bindings.get(slot_norm)
+        if target and target in _VALID_BIND_TARGETS:
+            return target
+        return slot_norm
+
+    def custom_extra_key_names(self) -> frozenset[str]:
+        """Return non-default key names that input readers should decode as active keys."""
+        return frozenset(
+            target
+            for target in self.key_bindings.values()
+            if target in _VALID_BIND_TARGETS and target not in _BASE_KEY_TARGETS
+        )
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -153,12 +275,18 @@ def load_config(path: Path) -> Config:
         cfg.font = str(data["font"])
     if "show_numbers" in data:
         cfg.show_numbers = bool(data["show_numbers"])
+    if "show_extra_keys" in data:
+        cfg.show_extra_keys = bool(data["show_extra_keys"])
     if "show_mouse" in data:
         cfg.show_mouse = bool(data["show_mouse"])
     if "show_m4" in data:
         cfg.show_m4 = bool(data["show_m4"])
     if "show_m5" in data:
         cfg.show_m5 = bool(data["show_m5"])
+    if "show_scroll" in data:
+        cfg.show_scroll = bool(data["show_scroll"])
+    if "key_bindings" in data:
+        cfg.key_bindings = normalize_key_bindings(data["key_bindings"])
     if "mouse_device" in data:
         cfg.mouse_device = str(data["mouse_device"])
     if "keyboard_device" in data:
@@ -257,9 +385,17 @@ def load_config(path: Path) -> Config:
     if "map_pos_x" in data and "map_pos_y" in data:
         cfg.map_pos_x = _clamp(float(data["map_pos_x"]), 0.0, 1.0)
         cfg.map_pos_y = _clamp(float(data["map_pos_y"]), 0.0, 1.0)
+    if "map_alpha" in data:
+        cfg.map_alpha = _clamp(float(data["map_alpha"]), 0.0, 1.0)
+    if "map_display_mode" in data:
+        md = str(data["map_display_mode"]).lower()
+        cfg.map_display_mode = md if md in MAP_DISPLAY_MODES else "box"
     if "map_picker_key" in data:
         key = str(data["map_picker_key"]).upper()
         cfg.map_picker_key = key if key in F_KEYS else "F5"
+    if "map_mode_cycle_key" in data:
+        key = str(data["map_mode_cycle_key"]).upper()
+        cfg.map_mode_cycle_key = key if key in F_KEYS else "F6"
     if "map_auto_detect" in data:
         cfg.map_auto_detect = bool(data["map_auto_detect"])
     if "map_custom_variants" in data:
@@ -285,9 +421,11 @@ def save_config(path: Path, cfg: Config) -> None:
             f"accent = {json.dumps(cfg.accent)}",
             f"font = {json.dumps(cfg.font)}",
             f"show_numbers = {str(cfg.show_numbers).lower()}",
+            f"show_extra_keys = {str(cfg.show_extra_keys).lower()}",
             f"show_mouse = {str(cfg.show_mouse).lower()}",
             f"show_m4 = {str(cfg.show_m4).lower()}",
             f"show_m5 = {str(cfg.show_m5).lower()}",
+            f"show_scroll = {str(cfg.show_scroll).lower()}",
             f"mouse_device = {json.dumps(cfg.mouse_device)}",
             f"keyboard_device = {json.dumps(cfg.keyboard_device)}",
             f"show_history = {str(cfg.show_history).lower()}",
@@ -350,11 +488,21 @@ def save_config(path: Path, cfg: Config) -> None:
         lines.append(f"map_pos_y = {cfg.map_pos_y:.4f}")
     lines.extend(
         [
+            f"map_alpha = {cfg.map_alpha:g}",
+            f"map_display_mode = {json.dumps(cfg.map_display_mode)}",
             f"map_picker_key = {json.dumps(cfg.map_picker_key)}",
+            f"map_mode_cycle_key = {json.dumps(cfg.map_mode_cycle_key)}",
             f"map_auto_detect = {str(cfg.map_auto_detect).lower()}",
             f"map_custom_variants = {str(cfg.map_custom_variants).lower()}",
         ]
     )
+    clean_binds = normalize_key_bindings(cfg.key_bindings)
+    if clean_binds:
+        lines.append("")
+        lines.append("[key_bindings]")
+        for slot in REBINDABLE_SLOTS:
+            if slot in clean_binds:
+                lines.append(f"{slot} = {json.dumps(clean_binds[slot])}")
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     temporary.replace(path)

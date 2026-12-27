@@ -88,9 +88,11 @@ NUM_W = 18.0
 NUM_H = 14.0
 NUM_GAP = 3.0
 NUM_ROW_GAP = 5.0
-SHIFT_W = 38.0
-SPACE_W = 54.0
-MOUSE_W = 48.0
+SHIFT_W = 32.0
+CTRL_W = 32.0
+ALT_W = 28.0
+SPACE_W = 60.0
+MOUSE_W = 62.0
 MOUSE_GAP = 10.0
 SHADOW = 6.0
 
@@ -126,6 +128,14 @@ MAP_SINGLE_W = 232.0
 MAP_SINGLE_H = 264.0
 MAP_DUAL_W = 388.0
 MAP_DUAL_H = 256.0
+MAP_CLOCK_SINGLE_W = 204.0
+MAP_CLOCK_SINGLE_H = 224.0
+MAP_CLOCK_DUAL_W = 372.0
+MAP_CLOCK_DUAL_H = 216.0
+MAP_MINIMAL_SINGLE_W = 196.0
+MAP_MINIMAL_SINGLE_H = 196.0
+MAP_MINIMAL_DUAL_W = 364.0
+MAP_MINIMAL_DUAL_H = 192.0
 MAP_PICKER_INPUT_H = 22.0
 MAP_PICKER_ROW_H = 17.0
 MAP_PICKER_ROW_GAP = 0.0
@@ -137,8 +147,14 @@ def build_layout(
     show_mouse: bool = True,
     show_m4: bool = True,
     show_m5: bool = True,
+    show_extra_keys: bool = True,
 ) -> Layout:
-    left_width = KEY + GAP + KEY + GAP + SHIFT_W + GAP + SPACE_W
+    # Ergonomic QWERTY left-hand cluster covering both Survivor and Killer default DbD binds:
+    #   [1] [2] [3] [4] [5]          (optional gesture / slot row)
+    #         [Q] [W] [E] [R]        (Q/R killer powers & drop item; W/E move & active ability 1)
+    # [SHIFT] [A] [S] [D] [F]        (sprint + strafe + active ability 2)
+    # [CTRL ] [ALT] [   SPACE   ]    (crouch / secondary killer power + alt + vault/pallet/action)
+    left_width = SHIFT_W + GAP + KEY * 4 + GAP * 3  # 32 + 4 + 80 + 12 = 128.0
     card_width = PAD * 2 + left_width
     if show_mouse:
         card_width += MOUSE_GAP + MOUSE_W
@@ -147,23 +163,36 @@ def build_layout(
     keycaps: dict[str, Rect] = {}
 
     if show_numbers:
+        num_w = (left_width - NUM_GAP * 4) / 5.0
         for index, label in enumerate(("1", "2", "3", "4", "5")):
-            x = PAD + index * (NUM_W + NUM_GAP)
-            keycaps[label] = Rect(x, y, NUM_W, NUM_H)
+            x = PAD + index * (num_w + NUM_GAP)
+            keycaps[label] = Rect(x, y, num_w, NUM_H)
         y += NUM_H + NUM_ROW_GAP
 
-    w_y = y
-    keycaps["W"] = Rect(PAD + (KEY * 3 + GAP * 2 - KEY) / 2, w_y, KEY, KEY)
+    alpha_x = PAD + SHIFT_W + GAP
+    if show_extra_keys:
+        for index, label in enumerate(("Q", "W", "E", "R")):
+            keycaps[label] = Rect(alpha_x + index * (KEY + GAP), y, KEY, KEY)
+    else:
+        keycaps["W"] = Rect(alpha_x + (KEY + GAP), y, KEY, KEY)
+        keycaps["E"] = Rect(alpha_x + (KEY + GAP) * 2, y, KEY, KEY)
     y += KEY + GAP
 
-    for index, label in enumerate(("A", "S", "D")):
-        keycaps[label] = Rect(PAD + index * (KEY + GAP), y, KEY, KEY)
+    keycaps["SHIFT"] = Rect(PAD, y, SHIFT_W, KEY)
+    for index, label in enumerate(("A", "S", "D", "F")):
+        keycaps[label] = Rect(alpha_x + index * (KEY + GAP), y, KEY, KEY)
     y += KEY + GAP
 
-    keycaps["E"] = Rect(PAD, y, KEY, KEY)
-    keycaps["F"] = Rect(PAD + KEY + GAP, y, KEY, KEY)
-    keycaps["SHIFT"] = Rect(PAD + (KEY + GAP) * 2, y, SHIFT_W, KEY)
-    keycaps["SPACE"] = Rect(PAD + (KEY + GAP) * 2 + SHIFT_W + GAP, y, SPACE_W, KEY)
+    keycaps["CTRL"] = Rect(PAD, y, CTRL_W, KEY)
+    if show_extra_keys:
+        keycaps["ALT"] = Rect(PAD + CTRL_W + GAP, y, ALT_W, KEY)
+        space_x = PAD + CTRL_W + GAP + ALT_W + GAP
+        space_w = left_width - (CTRL_W + GAP + ALT_W + GAP)
+        keycaps["SPACE"] = Rect(space_x, y, space_w, KEY)
+    else:
+        space_x = PAD + CTRL_W + GAP
+        space_w = left_width - (CTRL_W + GAP)
+        keycaps["SPACE"] = Rect(space_x, y, space_w, KEY)
     y += KEY
 
     card_height = y + PAD
@@ -175,18 +204,23 @@ def build_layout(
     compass_radius = 0.0
     if show_mouse:
         mouse_x = PAD + left_width + MOUSE_GAP
-        compass_radius = 13.0
-        compass_center = (mouse_x + MOUSE_W / 2, mouse_top + compass_radius + 2)
-        body_x = mouse_x + (MOUSE_W - 24) / 2
-        mouse_body = Rect(body_x, mouse_top + 34, 24, 32)
+        has_sides = show_m4 or show_m5
+        body_w = 38.0
+        body_h = 44.0
+        body_x = mouse_x + 22.0 if has_sides else mouse_x + (MOUSE_W - body_w) / 2.0
+        body_y = mouse_top + 30.0
+        compass_radius = 12.0
+        compass_center = (body_x + body_w / 2.0, mouse_top + compass_radius + 1.0)
+        mouse_body = Rect(body_x, body_y, body_w, body_h)
         mouse_sides = {}
-        if show_m4:
-            mouse_sides["M4"] = Rect(mouse_x + 1, mouse_top + 70, 18, 10)
         if show_m5:
-            mouse_sides["M5"] = Rect(mouse_x + MOUSE_W - 19, mouse_top + 70, 18, 10)
+            mouse_sides["M5"] = Rect(mouse_x, body_y + 4.0, 18.0, 16.0)
+        if show_m4:
+            mouse_sides["M4"] = Rect(mouse_x, body_y + 24.0, 18.0, 16.0)
+        mouse_bottom = body_y + body_h
         if mouse_sides:
-            side_bottom = max(rect.y + rect.h for rect in mouse_sides.values())
-            card_height = max(card_height, side_bottom + 4.0)
+            mouse_bottom = max(mouse_bottom, max(rect.y + rect.h for rect in mouse_sides.values()))
+        card_height = max(card_height, mouse_bottom + 6.0)
 
     close_button = Rect(card_width - 18.0, 6.0, 12.0, 12.0)
 
@@ -381,7 +415,9 @@ def build_map_layout(
     picker_open: bool = False,
     scale: float = 1.0,
     picker_rows: int = 5,
+    display_mode: str = "box",
 ) -> MapCalloutLayout:
+    dm = display_mode if display_mode in ("box", "clock", "minimal") else "box"
     if mode == "hidden" and not picker_open:
         card_w = 2.0
         card_h = 2.0
@@ -411,22 +447,46 @@ def build_map_layout(
         bottom = MAP_IDLE_H
     else:
         dual = int(floor_count) >= 2
-        card_w = MAP_DUAL_W if dual else MAP_SINGLE_W
-        header_rect = Rect(10.0, 8.0, card_w - 20.0, 32.0)
-        if dual:
-            floor_w = (card_w - 10.0 * 2 - 10.0) / 2.0
-            floor_h = 198.0
-            floors.append(Rect(10.0, 46.0, floor_w, floor_h))
-            floors.append(Rect(10.0 + floor_w + 10.0, 46.0, floor_w, floor_h))
-            bottom = MAP_DUAL_H
+        if dm == "minimal":
+            card_w = MAP_MINIMAL_DUAL_W if dual else MAP_MINIMAL_SINGLE_W
+            if dual:
+                floor_w = (card_w - 8.0) / 2.0
+                floor_h = MAP_MINIMAL_DUAL_H - 8.0
+                floors.append(Rect(2.0, 4.0, floor_w, floor_h))
+                floors.append(Rect(2.0 + floor_w + 4.0, 4.0, floor_w, floor_h))
+                bottom = MAP_MINIMAL_DUAL_H
+            else:
+                floors.append(Rect(2.0, 2.0, card_w - 4.0, MAP_MINIMAL_SINGLE_H - 4.0))
+                bottom = MAP_MINIMAL_SINGLE_H
+        elif dm == "clock":
+            card_w = MAP_CLOCK_DUAL_W if dual else MAP_CLOCK_SINGLE_W
+            header_rect = Rect(4.0, 4.0, card_w - 8.0, 18.0)
+            if dual:
+                floor_w = (card_w - 12.0) / 2.0
+                floor_h = MAP_CLOCK_DUAL_H - 28.0
+                floors.append(Rect(4.0, 24.0, floor_w, floor_h))
+                floors.append(Rect(4.0 + floor_w + 4.0, 24.0, floor_w, floor_h))
+                bottom = MAP_CLOCK_DUAL_H
+            else:
+                floors.append(Rect(4.0, 24.0, card_w - 8.0, MAP_CLOCK_SINGLE_H - 28.0))
+                bottom = MAP_CLOCK_SINGLE_H
         else:
-            floors.append(Rect(12.0, 46.0, card_w - 24.0, 206.0))
-            bottom = MAP_SINGLE_H
+            card_w = MAP_DUAL_W if dual else MAP_SINGLE_W
+            header_rect = Rect(10.0, 8.0, card_w - 20.0, 32.0)
+            if dual:
+                floor_w = (card_w - 10.0 * 2 - 10.0) / 2.0
+                floor_h = 198.0
+                floors.append(Rect(10.0, 46.0, floor_w, floor_h))
+                floors.append(Rect(10.0 + floor_w + 10.0, 46.0, floor_w, floor_h))
+                bottom = MAP_DUAL_H
+            else:
+                floors.append(Rect(12.0, 46.0, card_w - 24.0, 206.0))
+                bottom = MAP_SINGLE_H
 
     if picker_open:
         rows = max(1, min(5, int(picker_rows)))
-        px = 10.0
-        pw = card_w - 20.0
+        px = 10.0 if dm == "box" else 4.0
+        pw = card_w - px * 2.0
         py = bottom - 2.0
         picker_input_rect = Rect(px, py, pw, MAP_PICKER_INPUT_H)
         ry = py + MAP_PICKER_INPUT_H + 4.0

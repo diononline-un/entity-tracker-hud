@@ -14,7 +14,15 @@ import cairo
 from . import __version__
 from .chase import ChaseState, F_KEYS
 from .colors import parse_hex_color
-from .config import Config, load_config, resolve_default_config_path, save_config
+from .config import (
+    BINDABLE_KEYS,
+    Config,
+    REBINDABLE_SLOTS,
+    load_config,
+    normalize_key_bindings,
+    resolve_default_config_path,
+    save_config,
+)
 from .demo import DemoSource
 from .history import (
     HistoryPoller,
@@ -360,9 +368,10 @@ class LayeredOverlaySurface:
 class WinRawInputThread(threading.Thread):
     """Dedicated Win32 message-only window receiving global WM_INPUT keyboard & mouse."""
 
-    def __init__(self, out_queue: queue.Queue) -> None:
+    def __init__(self, out_queue: queue.Queue, extra_keys_getter=None) -> None:
         super().__init__(name="win-raw-input", daemon=True)
         self.events = out_queue
+        self._extra_keys_getter = extra_keys_getter
         self._hwnd = 0
         self._wndproc_ref = None
 
@@ -423,7 +432,8 @@ class WinRawInputThread(threading.Thread):
         src = f"win:{raw.header.hDevice or 0}"
         if raw.header.dwType == RIM_TYPEKEYBOARD:
             kb = raw.data.keyboard
-            action = decode_win_raw_key(kb.VKey, kb.MakeCode, kb.Flags)
+            extra_keys = self._extra_keys_getter() if self._extra_keys_getter is not None else None
+            action = decode_win_raw_key(kb.VKey, kb.MakeCode, kb.Flags, extra_keys=extra_keys)
             if action is not None:
                 self.events.put((src, action))
         elif raw.header.dwType == RIM_TYPEMOUSE:
@@ -533,7 +543,9 @@ class WinDbdOverlayApp:
             self.record_state.seed_demo()
             self.map_state.seed_demo()
         else:
-            self.raw_reader = WinRawInputThread(self.events)
+            self.raw_reader = WinRawInputThread(
+                self.events, extra_keys_getter=self.config.custom_extra_key_names
+            )
             self.raw_reader.start()
             if self._wants_audio():
                 self.audio_monitor.start()
@@ -597,10 +609,20 @@ class WinDbdOverlayApp:
         # 1. Input overlay
         eff_in = self.config.effective_scale(self.config.scale)
         base_in = build_layout(
-            1.0, self.config.show_numbers, self.config.show_mouse, self.config.show_m4, self.config.show_m5
+            1.0,
+            self.config.show_numbers,
+            self.config.show_mouse,
+            self.config.show_m4,
+            self.config.show_m5,
+            self.config.show_extra_keys,
         )
         scaled_in = build_layout(
-            eff_in, self.config.show_numbers, self.config.show_mouse, self.config.show_m4, self.config.show_m5
+            eff_in,
+            self.config.show_numbers,
+            self.config.show_mouse,
+            self.config.show_m4,
+            self.config.show_m5,
+            self.config.show_extra_keys,
         )
         if not hasattr(self, "_in_renderer") or self._in_renderer.scale != eff_in or self._dirty:
             self._in_renderer = OverlayRenderer(self.state, self.config, base_in, eff_in)
@@ -676,8 +698,14 @@ class WinDbdOverlayApp:
                 floors = max(1, len(m_snap.floors)) if m_snap.mode == "active" else 1
                 p_rows = max(1, len(m_snap.picker_items)) if m_snap.picker_open else 4
                 eff_m = self.config.effective_scale(self.config.map_scale)
-                base_m = build_map_layout(m_snap.mode, floors, m_snap.picker_open, 1.0, p_rows)
-                scaled_m = build_map_layout(m_snap.mode, floors, m_snap.picker_open, eff_m, p_rows)
+                base_m = build_map_layout(
+                    m_snap.mode, floors, m_snap.picker_open, 1.0, p_rows,
+                    display_mode=self.config.map_display_mode,
+                )
+                scaled_m = build_map_layout(
+                    m_snap.mode, floors, m_snap.picker_open, eff_m, p_rows,
+                    display_mode=self.config.map_display_mode,
+                )
                 mr = MapCalloutRenderer(m_snap, self.config, base_m, eff_m)
                 mw, mh = int(round(scaled_m.window_width)), int(round(scaled_m.window_height))
                 mx, my = resolve_origin(
@@ -706,7 +734,7 @@ class WinDbdOverlayApp:
                         and self.config.show_map
                         and not settings_open
                         and self.map_state.picker_open
-                        and name in ("W", "A", "S", "D", "E", "F", "SPACE", "1", "2", "3", "4", "5")
+                        and (name == "SPACE" or (len(name) == 1 and name.isalnum()))
                     ):
                         self.map_state.handle_picker_input(name, now)
                 else:
@@ -721,6 +749,10 @@ class WinDbdOverlayApp:
             elif kind == "scroll":
                 self.state.add_scroll(action[1])
             elif kind == "mod":
+                if action[2]:
+                    self.state.press_key(action[1], source)
+                else:
+                    self.state.release_key(action[1], source)
                 self.chase_state.handle_modifier(action[1], action[2], source)
                 self.record_state.handle_modifier(action[1], action[2], source)
                 self.map_state.handle_modifier(action[1], action[2], source)
@@ -742,9 +774,15 @@ class WinDbdOverlayApp:
                     if rec_act is not None:
                         self._toggle_recording(rec_act)
                 if not action[2] or (self.config.show_map and not settings_open):
-                    self.map_state.handle_hotkey(
-                        action[1], action[2], source, picker_key=self.config.map_picker_key, now=now
-                    )
+                    if action[2] and action[1] == self.config.map_mode_cycle_key:
+                        modes = ("box", "clock", "minimal")
+                        cur = modes.index(self.config.map_display_mode) if self.config.map_display_mode in modes else 0
+                        self.config.map_display_mode = modes[(cur + 1) % len(modes)]
+                        self._save_now()
+                    else:
+                        self.map_state.handle_hotkey(
+                            action[1], action[2], source, picker_key=self.config.map_picker_key, now=now
+                        )
             elif kind == "numpad":
                 if self.config.show_map and not settings_open:
                     out = self.map_state.handle_numpad(action[1], now)
@@ -860,7 +898,7 @@ class WinDbdOverlayApp:
         win = tk.Toplevel(self._root)
         win.title("Entity Tracker HUD")
         win.configure(bg="#09090b")
-        win.geometry("540x680")
+        win.geometry("560x760")
         self._settings_win = win
 
         style = ttk.Style(win)
@@ -876,10 +914,14 @@ class WinDbdOverlayApp:
         tk.Label(topbar, text="TRACKER", bg="#0a0a0c", fg="#ff334b", font=("Segoe UI", 11, "bold")).pack(side="left", padx=(4, 8))
         tk.Label(topbar, text=" HUD ", bg="#18181c", fg="#f7f7f9", font=("Segoe UI", 9, "bold"), highlightbackground="#666670", highlightthickness=1).pack(side="left")
 
-        card = tk.Frame(win, bg="#111114", padx=16, pady=12, highlightbackground="#26262c", highlightthickness=1)
+        card = tk.Frame(win, bg="#111114", padx=16, pady=10, highlightbackground="#26262c", highlightthickness=1)
         card.pack(fill="both", expand=True, padx=0, pady=0)
 
         toggles = [
+            ("Killer & extra keys (Q · R · CTRL · ALT)", "show_extra_keys"),
+            ("Mouse thumb buttons (M4 / M5) & Scroll wheel", "show_scroll"),
+            ("Show thumb button M4 (Back)", "show_m4"),
+            ("Show thumb button M5 (Forward)", "show_m5"),
             ("Show Recent Form strip (Entity Tracker API)", "show_history"),
             ("Show Chase Timer stopwatch", "show_chase"),
             ("Show Match Recording badge (OBS WebSocket v5)", "show_recording"),
@@ -907,10 +949,111 @@ class WinDbdOverlayApp:
                 activeforeground="#f7f7f9",
                 anchor="w",
             )
-            cb.pack(fill="x", pady=2)
+            cb.pack(fill="x", pady=1)
+
+        # Custom keybinds editor (compact 2-column grid)
+        binds_head = tk.Frame(card, bg="#111114")
+        binds_head.pack(fill="x", pady=(6, 2))
+        tk.Label(
+            binds_head,
+            text="Custom Keybinds",
+            bg="#111114",
+            fg="#f7f7f9",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        bind_vars: dict[str, tk.StringVar] = {}
+
+        def _reset_binds():
+            self.config.key_bindings = {}
+            for slot_key, var_ref in bind_vars.items():
+                var_ref.set(slot_key)
+            self._save_now()
+
+        tk.Button(
+            binds_head,
+            text="Reset binds",
+            command=_reset_binds,
+            bg="#18181c",
+            fg="#dedee3",
+            relief="flat",
+            padx=8,
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        binds_grid = tk.Frame(card, bg="#111114")
+        binds_grid.pack(fill="x", pady=(0, 4))
+        for idx, slot in enumerate(REBINDABLE_SLOTS):
+            cell = tk.Frame(binds_grid, bg="#111114")
+            cell.grid(row=idx // 4, column=idx % 4, sticky="ew", padx=(0, 6), pady=2)
+            binds_grid.columnconfigure(idx % 4, weight=1)
+            tk.Label(cell, text=f"{slot}:", bg="#111114", fg="#9d9da9", width=6, anchor="w").pack(side="left")
+            sv = tk.StringVar(value=self.config.bound_key(slot))
+            bind_vars[slot] = sv
+            combo = ttk.Combobox(cell, values=list(BINDABLE_KEYS), textvariable=sv, state="readonly", width=6)
+            combo.pack(side="left", fill="x", expand=True)
+
+            def _on_bind(_evt=None, s=slot, v=sv):
+                updated = dict(self.config.key_bindings)
+                target = v.get().strip().upper()
+                if target == s:
+                    updated.pop(s, None)
+                else:
+                    updated[s] = target
+                self.config.key_bindings = normalize_key_bindings(updated)
+                self._save_now()
+
+            combo.bind("<<ComboboxSelected>>", _on_bind)
+
+        # Map display mode selector
+        mode_row = tk.Frame(card, bg="#111114")
+        mode_row.pack(fill="x", pady=(8, 2))
+        tk.Label(mode_row, text="Map style:", bg="#111114", fg="#9d9da9").pack(side="left")
+        mode_var = tk.StringVar(value=self.config.map_display_mode)
+
+        def _on_map_mode(_=None):
+            val = mode_var.get()
+            if val in ("box", "clock", "minimal"):
+                self.config.map_display_mode = val
+                self._save_now()
+
+        for val, lbl in (("box", "Box"), ("clock", "Map + Clock"), ("minimal", "Minimal")):
+            tk.Radiobutton(
+                mode_row,
+                text=lbl,
+                value=val,
+                variable=mode_var,
+                command=_on_map_mode,
+                bg="#111114",
+                fg="#dedee3",
+                selectcolor="#18181c",
+                activebackground="#111114",
+                activeforeground="#f7f7f9",
+            ).pack(side="left", padx=(8, 0))
+
+        # Map backdrop opacity slider
+        tk.Label(card, text="Map backdrop opacity", bg="#111114", fg="#9d9da9", anchor="w").pack(fill="x", pady=(6, 0))
+        ma_var = tk.DoubleVar(value=self.config.map_alpha)
+
+        def _on_ma(val):
+            self.config.map_alpha = round(float(val), 2)
+            self._save_now()
+
+        tk.Scale(
+            card,
+            from_=0.0,
+            to=1.0,
+            resolution=0.02,
+            orient="horizontal",
+            variable=ma_var,
+            command=_on_ma,
+            bg="#111114",
+            fg="#f7f7f9",
+            troughcolor="#232328",
+            highlightthickness=0,
+        ).pack(fill="x")
 
         # Master scale slider
-        tk.Label(card, text="Master scale", bg="#111114", fg="#9d9da9", anchor="w").pack(fill="x", pady=(10, 0))
+        tk.Label(card, text="Master scale", bg="#111114", fg="#9d9da9", anchor="w").pack(fill="x", pady=(8, 0))
         sc_var = tk.DoubleVar(value=self.config.master_scale)
 
         def _on_sc(val):

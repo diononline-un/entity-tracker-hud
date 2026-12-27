@@ -236,6 +236,7 @@ class DbdOverlayApp:
                 self.events,
                 keyboard_hint=self.config.keyboard_device,
                 mouse_hint=self.config.mouse_device,
+                extra_keys_getter=self.config.custom_extra_key_names,
             )
             self.reader.start()
             if self._wants_audio_monitor():
@@ -260,7 +261,12 @@ class DbdOverlayApp:
         self._install_overlay_css(display)
         eff_scale = self.config.effective_scale(self.config.scale)
         base_layout = build_layout(
-            1.0, self.config.show_numbers, self.config.show_mouse, self.config.show_m4, self.config.show_m5
+            1.0,
+            self.config.show_numbers,
+            self.config.show_mouse,
+            self.config.show_m4,
+            self.config.show_m5,
+            self.config.show_extra_keys,
         )
         scaled_layout = build_layout(
             eff_scale,
@@ -268,6 +274,7 @@ class DbdOverlayApp:
             self.config.show_mouse,
             self.config.show_m4,
             self.config.show_m5,
+            self.config.show_extra_keys,
         )
         window_width = int(round(scaled_layout.window_width))
         window_height = int(round(scaled_layout.window_height))
@@ -791,8 +798,7 @@ class DbdOverlayApp:
             if self.record_area is not None:
                 self.record_area.queue_draw()
 
-    @staticmethod
-    def _map_layout_for_snapshot(snap: MapCalloutSnapshot, scale: float):
+    def _map_layout_for_snapshot(self, snap: MapCalloutSnapshot, scale: float):
         floor_count = len(snap.floors) if snap.mode == "active" else 1
         picker_rows = max(1, len(snap.picker_items)) if snap.picker_open else 4
         return build_map_layout(
@@ -801,6 +807,7 @@ class DbdOverlayApp:
             picker_open=snap.picker_open,
             scale=scale,
             picker_rows=picker_rows,
+            display_mode=self.config.map_display_mode,
         )
 
     def _create_map_overlay(self, app: Gtk.Application) -> bool:
@@ -1063,6 +1070,7 @@ class DbdOverlayApp:
             self.config.show_mouse,
             self.config.show_m4,
             self.config.show_m5,
+            self.config.show_extra_keys,
         )
         hist_cells = self.history_poller.snapshot().cells if self.history_poller else ()
         hist_layout = build_history_layout(
@@ -1087,6 +1095,7 @@ class DbdOverlayApp:
                 1,
                 False,
                 self.config.effective_scale(self.config.map_scale),
+                display_mode=self.config.map_display_mode,
             )
         else:
             map_layout = self._map_layout_for_snapshot(
@@ -1307,6 +1316,11 @@ class DbdOverlayApp:
                     renderer.config = self.config
                 if area is not None:
                     area.queue_draw()
+        elif field in ("show_scroll", "key_bindings"):
+            if self.renderer is not None:
+                self.renderer.config = self.config
+            if self.area is not None:
+                self.area.queue_draw()
         elif field == "history_palette":
             if self.history_renderer is not None:
                 self.history_renderer.config = self.config
@@ -1351,7 +1365,7 @@ class DbdOverlayApp:
             if field == "show_recording":
                 self._sync_audio_monitor_state()
             self._schedule_record_rebuild()
-        elif field == "map_picker_key":
+        elif field in ("map_picker_key", "map_mode_cycle_key", "map_alpha"):
             if self.map_renderer is not None:
                 self.map_renderer.config = self.config
             self._sync_map_overlay()
@@ -1365,6 +1379,7 @@ class DbdOverlayApp:
             "map_anchor",
             "map_scale",
             "map_margin",
+            "map_display_mode",
         ):
             if field == "show_map":
                 self._sync_audio_monitor_state()
@@ -1563,8 +1578,7 @@ class DbdOverlayApp:
                         and self.config.show_map
                         and not settings_open
                         and self.map_state.picker_open
-                        and key_name
-                        in ("W", "A", "S", "D", "E", "F", "SPACE", "1", "2", "3", "4", "5")
+                        and (key_name == "SPACE" or (len(key_name) == 1 and key_name.isalnum()))
                     ):
                         if self.map_state.handle_picker_input(key_name):
                             self._sync_map_overlay()
@@ -1582,6 +1596,10 @@ class DbdOverlayApp:
             elif kind == "scroll":
                 self.state.add_scroll(action[1])
             elif kind == "mod":
+                if action[2]:
+                    self.state.press_key(action[1], source)
+                else:
+                    self.state.release_key(action[1], source)
                 self.chase_state.handle_modifier(action[1], action[2], source)
                 self.record_state.handle_modifier(action[1], action[2], source)
                 self.map_state.handle_modifier(action[1], action[2], source)
@@ -1607,14 +1625,20 @@ class DbdOverlayApp:
                     if rec_action is not None:
                         self._toggle_recording(rec_action)
                 if not action[2] or (self.config.show_map and not settings_open):
-                    map_hk = self.map_state.handle_hotkey(
-                        action[1],
-                        action[2],
-                        source,
-                        picker_key=self.config.map_picker_key,
-                    )
-                    if map_hk is not None:
-                        self._sync_map_overlay()
+                    if action[2] and action[1] == self.config.map_mode_cycle_key:
+                        modes = ("box", "clock", "minimal")
+                        cur = modes.index(self.config.map_display_mode) if self.config.map_display_mode in modes else 0
+                        self.config.map_display_mode = modes[(cur + 1) % len(modes)]
+                        self._on_setting_changed("map_display_mode")
+                    else:
+                        map_hk = self.map_state.handle_hotkey(
+                            action[1],
+                            action[2],
+                            source,
+                            picker_key=self.config.map_picker_key,
+                        )
+                        if map_hk is not None:
+                            self._sync_map_overlay()
             elif kind == "numpad":
                 if self.config.show_map and not settings_open:
                     np_out = self.map_state.handle_numpad(action[1])
