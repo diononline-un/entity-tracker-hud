@@ -62,6 +62,12 @@ from .recorder import (
     count_queued_uploads,
     format_min_threshold_badge,
 )
+from .updater import (
+    UpdateInfo,
+    check_for_update,
+    download_and_apply_update,
+    relaunch_hud,
+)
 from .render import (
     ChaseRenderer,
     HistoryRenderer,
@@ -913,6 +919,104 @@ class WinDbdOverlayApp:
         tk.Label(topbar, text="ENTITY", bg="#0a0a0c", fg="#f7f7f9", font=("Segoe UI", 11, "bold")).pack(side="left")
         tk.Label(topbar, text="TRACKER", bg="#0a0a0c", fg="#ff334b", font=("Segoe UI", 11, "bold")).pack(side="left", padx=(4, 8))
         tk.Label(topbar, text=" HUD ", bg="#18181c", fg="#f7f7f9", font=("Segoe UI", 9, "bold"), highlightbackground="#666670", highlightthickness=1).pack(side="left")
+
+        upd_state: dict = {"info": None, "busy": False}
+        upd_btn_text = tk.StringVar(value=f"v{__version__} · Check updates")
+        upd_bar = tk.Frame(win, bg="#18181c", padx=16, pady=6, highlightbackground="#4fd08a", highlightthickness=1)
+        upd_lbl_var = tk.StringVar(value="")
+        tk.Label(upd_bar, textvariable=upd_lbl_var, bg="#18181c", fg="#f7f7f9", font=("Segoe UI", 9), anchor="w").pack(side="left", fill="x", expand=True)
+        upd_apply_btn = tk.Button(
+            upd_bar,
+            text="Update & Restart",
+            bg="#4fd08a",
+            fg="#0b0b0d",
+            relief="flat",
+            padx=10,
+            pady=2,
+            font=("Segoe UI", 9, "bold"),
+        )
+        upd_apply_btn.pack(side="right", padx=(8, 0))
+
+        def _do_apply_update():
+            info: UpdateInfo | None = upd_state["info"]
+            if upd_state["busy"] or info is None or not info.update_available:
+                return
+            upd_state["busy"] = True
+            upd_apply_btn.configure(state="disabled", text="Updating…")
+
+            def _prog(stage: str, _pct: float):
+                self.ui_calls.put(lambda s=stage: win.winfo_exists() and upd_lbl_var.set(s))
+
+            def _worker():
+                ok, msg = download_and_apply_update(info, on_progress=_prog)
+
+                def _finish():
+                    upd_state["busy"] = False
+                    if win.winfo_exists():
+                        upd_lbl_var.set(msg)
+                    if ok:
+                        if relaunch_hud():
+                            self.quit()
+                        elif win.winfo_exists():
+                            upd_apply_btn.configure(text="Restart HUD")
+                    elif win.winfo_exists():
+                        upd_apply_btn.configure(state="normal", text="Retry update")
+
+                self.ui_calls.put(_finish)
+
+            threading.Thread(target=_worker, name="win-hud-update-apply", daemon=True).start()
+
+        upd_apply_btn.configure(command=_do_apply_update)
+
+        def _do_check_update(manual: bool = False):
+            if upd_state["busy"]:
+                return
+            upd_state["busy"] = True
+            upd_btn_text.set(f"v{__version__} · Checking…")
+
+            def _worker():
+                info = check_for_update()
+
+                def _finish():
+                    upd_state["busy"] = False
+                    upd_state["info"] = info
+                    if not win.winfo_exists():
+                        return
+                    if info.error:
+                        upd_btn_text.set(f"v{__version__} · Check updates")
+                        if manual:
+                            upd_lbl_var.set(info.error)
+                            upd_apply_btn.pack_forget()
+                            upd_bar.pack(fill="x", after=topbar)
+                    elif info.update_available:
+                        upd_btn_text.set(f"v{__version__} → v{info.latest_version}")
+                        upd_lbl_var.set(f"GitHub Release v{info.latest_version} available (SHA-256 verified)")
+                        upd_apply_btn.configure(text=f"Update to v{info.latest_version}", state="normal")
+                        upd_apply_btn.pack(side="right", padx=(8, 0))
+                        upd_bar.pack(fill="x", after=topbar)
+                    else:
+                        upd_btn_text.set(f"v{__version__} · Up to date")
+                        if manual:
+                            upd_lbl_var.set(f"Up to date with GitHub Release v{info.latest_version}.")
+                            upd_apply_btn.pack_forget()
+                            upd_bar.pack(fill="x", after=topbar)
+
+                self.ui_calls.put(_finish)
+
+            threading.Thread(target=_worker, name="win-hud-update-check", daemon=True).start()
+
+        tk.Button(
+            topbar,
+            textvariable=upd_btn_text,
+            command=lambda: _do_check_update(manual=True),
+            bg="#18181c",
+            fg="#dedee3",
+            relief="flat",
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+        win.after(800, lambda: _do_check_update(manual=False))
 
         card = tk.Frame(win, bg="#111114", padx=16, pady=10, highlightbackground="#26262c", highlightthickness=1)
         card.pack(fill="both", expand=True, padx=0, pady=0)
