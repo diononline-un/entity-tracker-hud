@@ -41,17 +41,18 @@ entity-tracker-hud --install-desktop
 
 ---
 
-## Five Modular HUD Elements
+## Six Modular HUD Elements
 
-All five elements can be toggled independently, positioned freely on a live **16:9 drag-and-drop monitor canvas** (with 9 magnetic snap anchors; hold `Shift` for free placement), and scaled globally (`Master scale`) or individually.
+All six elements can be toggled independently, positioned freely on a live **16:9 drag-and-drop monitor canvas** (with 9 magnetic snap anchors; hold `Shift` for free placement), and scaled globally (`Master scale`) or individually. Press **`F8`** from anywhere (configurable across `F1–F12`) to show or hide the Settings window at any time.
 
 | HUD Element | Purpose | Controls / Data Source |
 |---|---|---|
 | **1. Input Overlay (KBM · Xbox · PlayStation)** | Keyboard + mouse compass (`1–5`, `WASD`, `Q/E/R/F`, `SHIFT/CTRL/ALT/SPACE`, `M1–M5`, scroll), or minimalistic **Xbox** / **PlayStation** controller layouts with analog sticks & triggers | Passive `evdev` (Linux) / Win32 Raw Input `WM_INPUT` + `XInput` / `winmm` (Windows) |
-| **2. Recent Form Strip** | Live match outcomes (`website`, `cvd` colour-blind, or `mono` palette) with Survivor/Killer role glyph, cut-corner losses, and day dividers | `GET /api/v1/matches` (`et_…` token stored in OS keyring via `libsecret` / Windows Credential Locker) |
-| **3. Chase Stopwatch** | Split-tenth chase timer with session summary (`# · avg · best`) and recent chase chips | Global `F1` Start/Stop · `F2` Cancel · `F3` Reset (rebindable across `F1–F12`) |
-| **4. Automatic Trial Recorder** | Silence-gated full-trial recording (`prelobby` or `loadscreen` start → post-scoreboard unload stop), `>10m` amber cue, idle reminder, and verified `rclone` cloud queue | `F4` manual override · PipeWire + `gpu-screen-recorder` (Linux) / WASAPI + OBS WebSocket v5 (Windows) |
-| **5. Comp Clock Callout Maps** | Vector `1–12` o'clock tactical schematics for **all 22 Realms, 46 Maps & 59 Comp/Custom Variants** (including 2-floor `LOWER \| UPPER` indoor maps, Main Building, and Killer Shack window/pallet orientation) | Automatic **3-Shot Spawn OCR** (`+0.7s / +1.8s / +3.0s`) + **Numpad Blind-Grid** + `F5` Type-to-Filter |
+| **2. Recent Form Strip** | Live match outcomes (`website`, `cvd` colour-blind, or `mono` palette) with **All / Survivor / Killer** role filter, cut-corner losses, and day dividers | `GET /api/v1/matches` (`et_…` token stored in OS keyring via `libsecret` / Windows Credential Locker) |
+| **3. Home Stats & Streaks Board** | Entity Tracker Home widgets in `0 px` Obsidian tiles: **Overall / Survivor / Killer** current streak + **`HIGH` / `LOW`** streak bounds, escape & kill winrates, optional **Today's Session**, and side-by-side **`RECENT SURVIVOR`** & **`RECENT KILLER`** form strips | `GET /api/v1/stats` (`read:stats`) + automatic match-derived fallback from `GET /api/v1/matches` (`read:matches`) |
+| **4. Chase Stopwatch** | Split-tenth chase timer with session summary (`# · avg · best`) and recent chase chips | Global `F1` Start/Stop · `F2` Cancel · `F3` Reset (rebindable across `F1–F12`) |
+| **5. Automatic Trial Recorder** | Silence-gated full-trial recording (`prelobby` or `loadscreen` start → post-scoreboard unload stop), `>10m` amber cue, idle reminder, and verified `rclone` cloud queue | `F4` manual override · PipeWire + `gpu-screen-recorder` (Linux) / WASAPI + OBS WebSocket v5 (Windows) |
+| **6. Comp Clock Callout Maps** | Vector `1–12` o'clock tactical schematics for **all 22 Realms, 46 Maps & 59 Comp/Custom Variants** (including 2-floor `LOWER \| UPPER` indoor maps, Main Building, and Killer Shack window/pallet orientation) | Automatic **3-Shot Spawn OCR** (`+0.7s / +1.8s / +3.0s`) + **Numpad Blind-Grid** + `F5` Type-to-Filter + `F6` Display Mode |
 
 ---
 
@@ -90,7 +91,7 @@ Domain logic, vector layout geometry, and Cairo rendering are shared across plat
 | **Window Surface** | `position.py` (9 anchors + normalized `0..1` canvas ratios) | `gtk4-layer-shell` (`OVERLAY`, empty `cairo.Region`) + X11 fallback | `WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` |
 | **Global Input** | `state.py`, `chase.py`, `map_callout.py` | `/dev/input/event*` (`evdev`, no grab) | Win32 Raw Input `WM_INPUT` (`RIDEV_INPUTSINK`, no `WH_KEYBOARD_LL` hook) |
 | **Audio Silence Gate** | `AutoRecordEngine` (`< -62 dBFS` / `> -55 dBFS` state machine) | PipeWire `parec --monitor-stream` | WASAPI `IAudioMeterInformation::GetPeakValue` (`pycaw`) |
-| **Spawn Banner OCR** | `match_ocr_banner()` + [`maps_callouts.json`](dbd_overlay/data/maps_callouts.json) | `grim` / KDE / X11 crop → `tesseract --psm 6` | `mss` crop → built-in `Windows.Media.Ocr` |
+| **Spawn Banner OCR** | `match_ocr_banner()` + [`maps_callouts.json`](dbd_overlay/data/maps_callouts.json) | `grim` / KDE / X11 crop → `tesseract --psm 6` | `mss` crop → built-in `Windows.Media.Ocr` (WinRT) |
 | **Trial Recording** | `RecordState` | `gpu-screen-recorder` (dual-track HEVC 10-bit) + `rclone` queue | `obs_recorder.py` (OBS WebSocket v5 `127.0.0.1:4455`) |
 
 ---
@@ -101,7 +102,7 @@ Dead by Daylight runs under **Easy Anti-Cheat (EAC)**. `entity-tracker-hud` is e
 
 - **No process or memory access:** Does not open handles to `DeadByDaylight`, read process memory, inject DLLs, hook DXGI/Vulkan swapchains, or attempt to decrypt DBD's encrypted `DeadByDaylight.log`.
 - **No synthetic input or device grabs:** Reads input events passively without `EVIOCGRAB` or low-level global hook chains (`WH_KEYBOARD_LL`).
-- **Secret hygiene:** Personal Entity Tracker tokens (`et_…`, scope `read:matches`) are stored exclusively in the OS keyring (`libsecret` / Windows Credential Manager) or read from `ENTITY_TRACKER_TOKEN` — never persisted in `config.toml`.
+- **Secret hygiene:** Personal Entity Tracker tokens (`et_…`, scopes `read:matches` + optional `read:stats`) are stored exclusively in the OS keyring (`libsecret` / Windows Credential Manager) or read from `ENTITY_TRACKER_TOKEN` — never persisted in `config.toml`.
 
 *(As with any third-party desktop utility, use at your own discretion; no software outside Behaviour Interactive can guarantee anti-cheat decisions.)*
 
@@ -110,19 +111,19 @@ Dead by Daylight runs under **Easy Anti-Cheat (EAC)**. `entity-tracker-hud` is e
 ## CLI & Development
 
 ```bash
-# Start normally (opens HUD + settings window; press Esc to hide settings)
+# Start normally (opens HUD + settings window; press F8 anytime to show/hide settings)
 ./run.sh
 
 # Start HUD only (headless / autostart)
 ./run.sh --no-settings
 
-# Preview all 5 overlays with scripted demo state (no game required)
-./run.sh --demo --map --chase --history --recording
+# Preview all 6 overlays with scripted demo state (no game required)
+./run.sh --demo --map --chase --history --stats --recording
 
 # List detected physical keyboards and pointers
 ./run.sh --list-devices
 
-# Run the full cross-platform unit & headless Cairo test suite (95 tests)
+# Run the full cross-platform unit & headless Cairo test suite (111 tests)
 python3 -m unittest discover -s tests -v
 ```
 

@@ -188,6 +188,38 @@ class LayoutTests(unittest.TestCase):
         self.assertIsInstance(build_input_layout(Config(input_mode="xbox")), GamepadLayout)
         self.assertIsInstance(build_input_layout(Config(input_mode="playstation")), GamepadLayout)
 
+    def test_stats_layout_cards_strips_scaling_and_fallback(self):
+        from dbd_overlay.layout import build_stats_layout
+
+        default = build_stats_layout()
+        self.assertEqual(default.card_keys, ("overall", "survivor", "killer"))
+        self.assertEqual(len(default.card_rects), 3)
+        self.assertIsNotNone(default.survivor_strip_rect)
+        self.assertIsNotNone(default.killer_strip_rect)
+
+        four = build_stats_layout(show_session=True, scale=1.25)
+        self.assertEqual(four.card_keys, ("overall", "survivor", "killer", "session"))
+        self.assertGreater(four.card_width, default.card_width * 1.25)
+        for rect in (*four.card_rects, four.survivor_strip_rect, four.killer_strip_rect):
+            assert rect is not None
+            self.assertGreaterEqual(rect.x, 0.0)
+            self.assertGreaterEqual(rect.y, 0.0)
+            self.assertLessEqual(rect.x + rect.w, four.card_width + 1e-6)
+            self.assertLessEqual(rect.y + rect.h, four.card_height + 1e-6)
+
+        strips_only = build_stats_layout(
+            show_overall=False, show_survivor=False, show_killer=False, show_session=False, show_recent_roles=True
+        )
+        self.assertEqual(strips_only.card_keys, ())
+        self.assertIsNotNone(strips_only.survivor_strip_rect)
+        self.assertLess(strips_only.card_height, default.card_height)
+
+        all_off = build_stats_layout(
+            show_overall=False, show_survivor=False, show_killer=False, show_session=False, show_recent_roles=False
+        )
+        self.assertEqual(all_off.card_keys, ("overall",))
+        self.assertIsNone(all_off.survivor_strip_rect)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ from .config import (
     REBINDABLE_SLOTS,
     normalize_key_bindings,
 )
-from .history import PALETTES
+from .history import HISTORY_ROLES, PALETTES, STATS_PERIODS
 from .map_callout import MapCalloutState, MapCatalog
 from .position import anchor_origin, origin_to_ratios
 from .recorder import AUTO_START_MODES
@@ -48,6 +48,7 @@ from .settings_canvas import (
     ET_TEXT_DIM,
     ET_TOPBAR,
     HEX_RE,
+    HISTORY_ROLE_LABELS,
     INPUT_MODE_LABELS,
     MAP_DISPLAY_LABELS,
     NUMPAD_BINDINGS,
@@ -56,6 +57,7 @@ from .settings_canvas import (
     PALETTE_LABELS,
     SLOT_LABELS,
     SNAP_EDGE_MARGIN_PX,
+    STATS_PERIOD_LABELS,
     SWATCHES,
     TAB_DEFS,
     WINDOW_HEIGHT,
@@ -479,7 +481,7 @@ class ETDropdown(tk.Frame):
         py = self.winfo_rooty() + self.winfo_height()
         pw = max(self.winfo_width(), 160)
         row_h = 28
-        max_visible = min(len(self._options), 10)
+        max_visible = min(len(self._items), 10)
         ph = max_visible * row_h + 2
 
         scr_h = top.winfo_screenheight()
@@ -490,7 +492,7 @@ class ETDropdown(tk.Frame):
         inner = tk.Frame(top, bg=ET_PANEL)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        if len(self._options) > 10:
+        if len(self._items) > 10:
             canvas = tk.Canvas(inner, bg=ET_PANEL, highlightthickness=0, bd=0)
             sb = tk.Scrollbar(inner, orient="vertical", command=canvas.yview, width=10)
             list_frame = tk.Frame(canvas, bg=ET_PANEL)
@@ -522,7 +524,7 @@ class ETDropdown(tk.Frame):
             if self._on_select is not None:
                 self._on_select(idx)
 
-        for idx, opt in enumerate(self._options):
+        for idx, opt in enumerate(self._items):
             is_sel = idx == self._selected
             row = tk.Frame(container, bg=ET_BLOOD_ACTIVE_BG if is_sel else ET_PANEL, cursor="hand2")
             row.pack(fill="x")
@@ -716,11 +718,36 @@ class WinSettingsWindow:
         except Exception:
             return False
 
+    def is_focused(self) -> bool:
+        if not self.is_visible():
+            return False
+        try:
+            return self.window.focus_displayof() is not None
+        except Exception:
+            return False
+
+    def is_text_entry_focused(self) -> bool:
+        if not self.is_focused():
+            return False
+        try:
+            w = self.window.focus_get()
+            return isinstance(w, tk.Entry)
+        except Exception:
+            return False
+
     def present(self) -> None:
         if not self.window.winfo_exists():
             return
         self.window.deiconify()
         self.window.lift()
+        try:
+            self.window.attributes("-topmost", True)
+            self.window.after(
+                140,
+                lambda: self.window.winfo_exists() and self.window.attributes("-topmost", False),
+            )
+        except Exception:
+            pass
         self.window.focus_force()
         _apply_win32_frameless_taskbar(self.window)
         self.refresh_map_preview()
@@ -948,7 +975,7 @@ class WinSettingsWindow:
 
         self.status_lbl = tk.Label(
             footer,
-            text="Changes apply live · runs in System Tray when closed",
+            text=f"Changes apply live · press {self.config.settings_hotkey} anywhere to show/hide Settings",
             bg=ET_PANEL,
             fg=ET_TEXT_DIM,
             font=(UI_FONT, 8),
@@ -1098,7 +1125,7 @@ class WinSettingsWindow:
         self.monitor_canvas.bind("<B1-Motion>", self._on_canvas_drag)
         self.monitor_canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
 
-        # Element selector tiles + live ON/OFF switches for ALL 5 HUD overlays (including Input!)
+        # Element selector tiles + live ON/OFF switches for ALL 6 HUD overlays
         sel_grid = tk.Frame(canvas_body, bg=ET_PANEL)
         sel_grid.pack(fill="x")
         for col in range(3):
@@ -1145,10 +1172,10 @@ class WinSettingsWindow:
             sw.pack(expand=True)
             self._switches.setdefault(field, []).append(sw)
 
-        # Unified Size Space: Master Scale + Selected Element Scale
+        # Unified Size & Global Shortcut Space
         size_body = self._space(
             box,
-            "Scale · all elements together or individual element",
+            "Scale & quick shortcut",
             rubric=True,
         )
 
@@ -1182,7 +1209,7 @@ class WinSettingsWindow:
         self.master_scale_slider.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         i_row = tk.Frame(size_body, bg=ET_PANEL)
-        i_row.pack(fill="x")
+        i_row.pack(fill="x", pady=(0, 8))
         self.item_scale_lbl = tk.Label(
             i_row,
             text="Element: Input",
@@ -1210,6 +1237,26 @@ class WinSettingsWindow:
             on_change=self._on_item_scale_changed,
         )
         self.item_scale_slider.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        hk_row = tk.Frame(size_body, bg=ET_PANEL)
+        hk_row.pack(fill="x")
+        tk.Label(
+            hk_row,
+            text="Show / hide Settings shortcut (global)",
+            bg=ET_PANEL,
+            fg=ET_TEXT,
+            font=(UI_FONT, 10),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        settings_hk_dd = ETDropdown(
+            hk_row,
+            options=list(F_KEYS),
+            selected=F_KEYS.index(self.config.settings_hotkey) if self.config.settings_hotkey in F_KEYS else 7,
+            on_select=lambda i: self._on_hotkey_changed("settings_hotkey", i),
+            width_chars=6,
+        )
+        settings_hk_dd.pack(side="right")
+        self._hotkey_dropdowns["settings_hotkey"] = settings_hk_dd
 
         return page
 
@@ -1579,6 +1626,19 @@ class WinSettingsWindow:
         disp_body = self._space(box, "Recent form strip")
         self._switch_row(disp_body, "Show Recent Form strip overlay", "show_history")
 
+        role_row = tk.Frame(disp_body, bg=ET_PANEL)
+        role_row.pack(fill="x", pady=(6, 4))
+        tk.Label(role_row, text="Match role filter", bg=ET_PANEL, fg=ET_TEXT, font=(UI_FONT, 10), anchor="w").pack(
+            side="left", fill="x", expand=True
+        )
+        self.history_role_dropdown = ETDropdown(
+            role_row,
+            options=list(HISTORY_ROLE_LABELS),
+            selected=0,
+            on_select=self._on_history_role_changed,
+        )
+        self.history_role_dropdown.pack(side="right")
+
         pal_row = tk.Frame(disp_body, bg=ET_PANEL)
         pal_row.pack(fill="x", pady=(6, 4))
         tk.Label(pal_row, text="Result colours", bg=ET_PANEL, fg=ET_TEXT, font=(UI_FONT, 10), anchor="w").pack(
@@ -1608,6 +1668,33 @@ class WinSettingsWindow:
         )
         self.history_limit_slider.pack(side="right", fill="x", expand=True)
         self._switch_row(disp_body, "Show header (Recent form · W–L)", "history_header")
+
+        stats_body = self._space(box, "Home stats & streaks board")
+        self._switch_row(stats_body, "Show Home Stats Board overlay", "show_stats")
+
+        period_row = tk.Frame(stats_body, bg=ET_PANEL)
+        period_row.pack(fill="x", pady=(6, 4))
+        tk.Label(
+            period_row,
+            text="Stats timeframe (requires read:stats for all-time)",
+            bg=ET_PANEL,
+            fg=ET_TEXT,
+            font=(UI_FONT, 10),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        self.stats_period_dropdown = ETDropdown(
+            period_row,
+            options=list(STATS_PERIOD_LABELS),
+            selected=0,
+            on_select=self._on_stats_period_changed,
+        )
+        self.stats_period_dropdown.pack(side="right")
+
+        self._switch_row(stats_body, "Overall streak (Current · High / Low)", "stats_show_overall")
+        self._switch_row(stats_body, "Survivor streak & escape % (High / Low)", "stats_show_survivor")
+        self._switch_row(stats_body, "Killer streak & win % (High / Low)", "stats_show_killer")
+        self._switch_row(stats_body, "Recent Survivor & Recent Killer form strips", "stats_show_recent_roles")
+        self._switch_row(stats_body, "Today's session card (W–L · Best run)", "stats_show_session")
 
         return page
 
@@ -1896,7 +1983,14 @@ class WinSettingsWindow:
             lbl.configure(bg=bg, fg=fg)
             bar.configure(bg=ET_BLOOD if active else bg)
 
-        names = {"input": "Input", "history": "Form", "chase": "Chase", "record": "REC", "map": "Map"}
+        names = {
+            "input": "Input",
+            "history": "Form",
+            "stats": "Stats",
+            "chase": "Chase",
+            "record": "REC",
+            "map": "Map",
+        }
         self.item_scale_lbl.configure(text=f"Element: {names.get(item_id, item_id)}")
         self._updating = True
         try:
@@ -1947,12 +2041,24 @@ class WinSettingsWindow:
             for slot, dd in self._keybind_dropdowns.items():
                 bound = self.config.bound_key(slot)
                 dd.set_selected(BINDABLE_KEYS.index(bound) if bound in BINDABLE_KEYS else 0)
+            role_idx = (
+                HISTORY_ROLES.index(self.config.history_role)
+                if self.config.history_role in HISTORY_ROLES
+                else 0
+            )
+            self.history_role_dropdown.set_selected(role_idx)
             pal_idx = (
                 PALETTES.index(self.config.history_palette)
                 if self.config.history_palette in PALETTES
                 else 0
             )
             self.palette_dropdown.set_selected(pal_idx)
+            period_idx = (
+                STATS_PERIODS.index(self.config.stats_period)
+                if self.config.stats_period in STATS_PERIODS
+                else 0
+            )
+            self.stats_period_dropdown.set_selected(period_idx)
 
             for field, switches in self._switches.items():
                 val = bool(getattr(self.config, field))
@@ -1961,6 +2067,9 @@ class WinSettingsWindow:
 
             self.hex_var.set(self.config.accent)
             self._highlight_swatch(self.config.accent)
+            self.status_lbl.configure(
+                text=f"Changes apply live · press {self.config.settings_hotkey} anywhere to show/hide Settings"
+            )
             self._refresh_token_ui(self._initial_history_status)
             self.refresh_map_preview()
         finally:
@@ -2047,6 +2156,7 @@ class WinSettingsWindow:
     def _on_equalize_scales_clicked(self) -> None:
         self.config.scale = 1.0
         self.config.history_scale = 1.0
+        self.config.stats_scale = 1.0
         self.config.chase_scale = 1.0
         self.config.record_scale = 1.0
         self.config.map_scale = 1.0
@@ -2115,6 +2225,20 @@ class WinSettingsWindow:
         self.redraw_canvas()
         self.on_change("history_limit")
 
+    def _on_history_role_changed(self, idx: int) -> None:
+        if self._updating or not (0 <= idx < len(HISTORY_ROLES)):
+            return
+        self.config.history_role = HISTORY_ROLES[idx]
+        self.redraw_canvas()
+        self.on_change("history_role")
+
+    def _on_stats_period_changed(self, idx: int) -> None:
+        if self._updating or not (0 <= idx < len(STATS_PERIODS)):
+            return
+        self.config.stats_period = STATS_PERIODS[idx]
+        self.redraw_canvas()
+        self.on_change("stats_period")
+
     def _on_palette_changed(self, idx: int) -> None:
         if self._updating or not (0 <= idx < len(PALETTES)):
             return
@@ -2125,6 +2249,10 @@ class WinSettingsWindow:
         if self._updating or not (0 <= idx < len(F_KEYS)):
             return
         setattr(self.config, field, F_KEYS[idx])
+        if field == "settings_hotkey":
+            self.status_lbl.configure(
+                text=f"Changes apply live · press {self.config.settings_hotkey} anywhere to show/hide Settings"
+            )
         self.on_change(field)
 
     def _on_keybind_changed(self, slot: str, idx: int) -> None:
@@ -2206,7 +2334,7 @@ class WinSettingsWindow:
             )
         else:
             self.history_status_lbl.configure(
-                text="Create a personal token at app.entity-tracker.com › Settings › API tokens (scope read:matches)"
+                text="Create a personal token at app.entity-tracker.com › Settings › API tokens (scopes: read:matches + read:stats)"
             )
 
     def _on_token_save_clicked(self) -> None:
@@ -2428,6 +2556,7 @@ class WinSettingsWindow:
         for field in (
             "output",
             "master_scale",
+            "settings_hotkey",
             "anchor",
             "scale",
             "margin",
@@ -2456,6 +2585,19 @@ class WinSettingsWindow:
             "history_limit",
             "history_palette",
             "history_header",
+            "history_role",
+            "show_stats",
+            "stats_anchor",
+            "stats_scale",
+            "stats_margin",
+            "stats_pos_x",
+            "stats_pos_y",
+            "stats_period",
+            "stats_show_overall",
+            "stats_show_survivor",
+            "stats_show_killer",
+            "stats_show_recent_roles",
+            "stats_show_session",
             "show_chase",
             "chase_anchor",
             "chase_scale",

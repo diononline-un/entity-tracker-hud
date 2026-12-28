@@ -35,7 +35,7 @@ from .config import (  # noqa: E402
     REBINDABLE_SLOTS,
     normalize_key_bindings,
 )
-from .history import PALETTES  # noqa: E402
+from .history import HISTORY_ROLES, PALETTES, STATS_PERIODS  # noqa: E402
 from .map_callout import MapCalloutState, MapCatalog  # noqa: E402
 from .position import ANCHORS, anchor_origin, origin_to_ratios, resolve_origin  # noqa: E402
 from .recorder import AUTO_START_MODES  # noqa: E402
@@ -43,18 +43,24 @@ from .settings_canvas import (  # noqa: E402
     AUTO_START_LABELS,
     CANVAS_WIDTH,
     HEX_RE,
+    HISTORY_ROLE_LABELS,
     INPUT_MODE_LABELS,
     OVERLAY_ITEMS,
     OVERLAY_TOGGLE_FIELDS,
     PALETTE_LABELS,
     SNAP_EDGE_MARGIN_PX,
     SNAP_RADIUS_CANVAS_PX,
+    STATS_PERIOD_LABELS,
     SWATCHES,
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
     draw_monitor_canvas,
     draw_overlays_hub_mark,
+    get_item_scale,
     item_enabled,
+    item_origin,
+    set_item_ratios,
+    set_item_scale,
 )
 from .updater import (  # noqa: E402
     UpdateInfo,
@@ -161,6 +167,20 @@ class SettingsWindow:
         self.monitor = monitor
         self._update_canvas_aspect()
         self.canvas.queue_draw()
+
+    def is_visible(self) -> bool:
+        return bool(self.window.get_visible())
+
+    def is_focused(self) -> bool:
+        return bool(self.window.get_visible() and self.window.is_active())
+
+    def is_text_entry_focused(self) -> bool:
+        if not self.is_focused():
+            return False
+        focus = self.window.get_focus()
+        if focus is None:
+            return False
+        return isinstance(focus, (Gtk.Entry, Gtk.PasswordEntry, Gtk.Text, Gtk.Editable))
 
     def present(self) -> None:
         if _layer_shell_usable():
@@ -784,7 +804,10 @@ class SettingsWindow:
         # Footer
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         footer.add_css_class("et-footer")
-        self.status = Gtk.Label(label="Changes apply live and save automatically", xalign=0)
+        self.status = Gtk.Label(
+            label=f"Changes apply live · press {self.config.settings_hotkey} anywhere to show/hide Settings",
+            xalign=0,
+        )
         self.status.add_css_class("et-muted")
         self.status.set_hexpand(True)
         footer.append(self.status)
@@ -908,9 +931,9 @@ class SettingsWindow:
         canvas_card.append(selector_grid)
         box.append(canvas_space)
 
-        # Unified Size Space: Master Scale (all together) + Selected Element Scale
+        # Unified Size & Global Shortcut Space
         size_space, size_card = self._space(
-            "Scale · all elements together or individual element",
+            "Scale & quick shortcut",
             rubric=True,
         )
 
@@ -939,12 +962,23 @@ class SettingsWindow:
         )
         equalize_btn = Gtk.Button(label="Match all")
         equalize_btn.add_css_class("et-pill")
-        equalize_btn.set_tooltip_text("Set all five individual element scales to 1.0×")
+        equalize_btn.set_tooltip_text("Set all six individual element scales to 1.0×")
         equalize_btn.connect("clicked", self._on_equalize_scales_clicked)
         item_row.append(self.item_scale_label)
         item_row.append(self.item_scale_widget)
         item_row.append(equalize_btn)
         size_card.append(item_row)
+
+        hk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hk_lbl = Gtk.Label(label="Show / hide Settings shortcut (global)", xalign=0)
+        hk_lbl.add_css_class("et-body")
+        hk_lbl.set_hexpand(True)
+        settings_hk_dd = Gtk.DropDown.new_from_strings(list(F_KEYS))
+        settings_hk_dd.connect("notify::selected", self._on_hotkey_changed, "settings_hotkey")
+        self._hotkey_dropdowns["settings_hotkey"] = settings_hk_dd
+        hk_row.append(hk_lbl)
+        hk_row.append(settings_hk_dd)
+        size_card.append(hk_row)
 
         box.append(size_space)
         return scroll
@@ -1208,6 +1242,17 @@ class SettingsWindow:
         box.append(hist_space)
 
         disp_space, disp_card = self._space("Recent form strip")
+        disp_card.append(self._switch_row("Show Recent Form strip overlay", "show_history"))
+
+        role_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        role_label = Gtk.Label(label="Match role filter", xalign=0)
+        role_label.add_css_class("et-body")
+        role_label.set_hexpand(True)
+        self.history_role_dropdown = Gtk.DropDown.new_from_strings(list(HISTORY_ROLE_LABELS))
+        self.history_role_dropdown.connect("notify::selected", self._on_history_role_changed)
+        role_row.append(role_label)
+        role_row.append(self.history_role_dropdown)
+        disp_card.append(role_row)
 
         palette_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         palette_label = Gtk.Label(label="Result colours", xalign=0)
@@ -1232,6 +1277,26 @@ class SettingsWindow:
 
         disp_card.append(self._switch_row("Show header (Recent form · W–L)", "history_header"))
         box.append(disp_space)
+
+        stats_space, stats_card = self._space("Home stats & streaks board")
+        stats_card.append(self._switch_row("Show Home Stats Board overlay", "show_stats"))
+
+        period_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        period_lbl = Gtk.Label(label="Stats timeframe (requires read:stats for all-time)", xalign=0)
+        period_lbl.add_css_class("et-body")
+        period_lbl.set_hexpand(True)
+        self.stats_period_dropdown = Gtk.DropDown.new_from_strings(list(STATS_PERIOD_LABELS))
+        self.stats_period_dropdown.connect("notify::selected", self._on_stats_period_changed)
+        period_row.append(period_lbl)
+        period_row.append(self.stats_period_dropdown)
+        stats_card.append(period_row)
+
+        stats_card.append(self._switch_row("Overall streak (Current · High / Low)", "stats_show_overall"))
+        stats_card.append(self._switch_row("Survivor streak & escape % (High / Low)", "stats_show_survivor"))
+        stats_card.append(self._switch_row("Killer streak & win % (High / Low)", "stats_show_killer"))
+        stats_card.append(self._switch_row("Recent Survivor & Recent Killer form strips", "stats_show_recent_roles"))
+        stats_card.append(self._switch_row("Today's session card (W–L · Best run)", "stats_show_session"))
+        box.append(stats_space)
         return scroll
 
     def _build_maps_tab(self) -> Gtk.Widget:
@@ -1393,6 +1458,7 @@ class SettingsWindow:
         return {
             "input": (240, 120),
             "history": (160, 56),
+            "stats": (346, 108),
             "chase": (240, 62),
             "record": (180, 48),
             "map": (244, 276),
@@ -1415,42 +1481,10 @@ class SettingsWindow:
     def _item_origin(
         self, item_id: str, mon_w: int, mon_h: int, win_w: int, win_h: int
     ) -> tuple[int, int]:
-        if item_id == "input":
-            return resolve_origin(
-                self.config.anchor, mon_w, mon_h, win_w, win_h,
-                self.config.margin, self.config.pos_x, self.config.pos_y,
-            )
-        if item_id == "history":
-            return resolve_origin(
-                self.config.history_anchor, mon_w, mon_h, win_w, win_h,
-                self.config.history_margin, self.config.history_pos_x, self.config.history_pos_y,
-            )
-        if item_id == "chase":
-            return resolve_origin(
-                self.config.chase_anchor, mon_w, mon_h, win_w, win_h,
-                self.config.chase_margin, self.config.chase_pos_x, self.config.chase_pos_y,
-            )
-        if item_id == "map":
-            return resolve_origin(
-                self.config.map_anchor, mon_w, mon_h, win_w, win_h,
-                self.config.map_margin, self.config.map_pos_x, self.config.map_pos_y,
-            )
-        return resolve_origin(
-            self.config.record_anchor, mon_w, mon_h, win_w, win_h,
-            self.config.record_margin, self.config.record_pos_x, self.config.record_pos_y,
-        )
+        return item_origin(self.config, item_id, mon_w, mon_h, win_w, win_h)
 
     def _set_item_ratios(self, item_id: str, rx: float, ry: float) -> None:
-        if item_id == "input":
-            self.config.pos_x, self.config.pos_y = rx, ry
-        elif item_id == "history":
-            self.config.history_pos_x, self.config.history_pos_y = rx, ry
-        elif item_id == "chase":
-            self.config.chase_pos_x, self.config.chase_pos_y = rx, ry
-        elif item_id == "record":
-            self.config.record_pos_x, self.config.record_pos_y = rx, ry
-        elif item_id == "map":
-            self.config.map_pos_x, self.config.map_pos_y = rx, ry
+        set_item_ratios(self.config, item_id, rx, ry)
 
     def _snap_points_canvas(self, cw: float, ch: float) -> dict[str, tuple[float, float]]:
         pad = 12.0
@@ -1527,7 +1561,14 @@ class SettingsWindow:
             btn = self._item_select_buttons.get(item_id)
             if btn is not None:
                 btn.set_active(True)
-            names = {"input": "Input", "history": "Form", "chase": "Chase", "record": "REC", "map": "Map"}
+            names = {
+                "input": "Input",
+                "history": "Form",
+                "stats": "Stats",
+                "chase": "Chase",
+                "record": "REC",
+                "map": "Map",
+            }
             self.item_scale_label.set_text(f"Element: {names.get(item_id, item_id)}")
             self.item_scale_widget.set_value(self._get_item_scale(item_id))
         finally:
@@ -1672,31 +1713,10 @@ class SettingsWindow:
             Gtk4LayerShell.set_margin(self.window, Gtk4LayerShell.Edge.TOP, y)
 
     def _get_item_scale(self, item_id: str) -> float:
-        if item_id == "history":
-            return self.config.history_scale
-        if item_id == "chase":
-            return self.config.chase_scale
-        if item_id == "record":
-            return self.config.record_scale
-        if item_id == "map":
-            return self.config.map_scale
-        return self.config.scale
+        return get_item_scale(self.config, item_id)
 
     def _set_item_scale(self, item_id: str, value: float) -> str:
-        if item_id == "history":
-            self.config.history_scale = value
-            return "history_scale"
-        if item_id == "chase":
-            self.config.chase_scale = value
-            return "chase_scale"
-        if item_id == "record":
-            self.config.record_scale = value
-            return "record_scale"
-        if item_id == "map":
-            self.config.map_scale = value
-            return "map_scale"
-        self.config.scale = value
-        return "scale"
+        return set_item_scale(self.config, item_id, value)
 
     def _load_controls(self) -> None:
         self._updating = True
@@ -1748,12 +1768,27 @@ class SettingsWindow:
                 else 0
             )
             self.palette_dropdown.set_selected(palette_idx)
+            role_idx = (
+                HISTORY_ROLES.index(self.config.history_role)
+                if self.config.history_role in HISTORY_ROLES
+                else 0
+            )
+            self.history_role_dropdown.set_selected(role_idx)
+            period_idx = (
+                STATS_PERIODS.index(self.config.stats_period)
+                if self.config.stats_period in STATS_PERIODS
+                else 0
+            )
+            self.stats_period_dropdown.set_selected(period_idx)
             for field, switches in self._switches.items():
                 val = getattr(self.config, field)
                 for sw in switches:
                     sw.set_active(val)
             self.hex_entry.set_text(self.config.accent)
             self._select_swatch(self.config.accent)
+            self.status.set_text(
+                f"Changes apply live · press {self.config.settings_hotkey} anywhere to show/hide Settings"
+            )
             self._refresh_token_ui(self._initial_history_status)
             self.refresh_map_preview()
         finally:
@@ -1836,6 +1871,7 @@ class SettingsWindow:
     def _on_equalize_scales_clicked(self, _button: Gtk.Button) -> None:
         self.config.scale = 1.0
         self.config.history_scale = 1.0
+        self.config.stats_scale = 1.0
         self.config.chase_scale = 1.0
         self.config.record_scale = 1.0
         self.config.map_scale = 1.0
@@ -1937,7 +1973,7 @@ class SettingsWindow:
             self.live_pill_lbl.set_text("■ API synced")
             self.live_pill_lbl.add_css_class("is-live")
         else:
-            self.token_entry.props.placeholder_text = "Personal token et_… (scope read:matches)"
+            self.token_entry.props.placeholder_text = "Personal token et_… (read:matches + read:stats)"
             self.live_pill_lbl.set_text("□ Local mode")
             self.live_pill_lbl.remove_css_class("is-live")
         self.token_save_btn.set_sensitive(self.keyring_available)
@@ -1950,7 +1986,7 @@ class SettingsWindow:
             self.history_status.set_text("Stored in system keyring via libsecret — never written to config.toml")
         else:
             self.history_status.set_text(
-                "Create a personal token at app.entity-tracker.com › Settings › API tokens (scope read:matches)"
+                "Create a personal token at app.entity-tracker.com › Settings › API tokens (scopes: read:matches + read:stats)"
             )
 
     def _on_token_save_clicked(self, _widget) -> None:
@@ -1986,6 +2022,23 @@ class SettingsWindow:
             self.config.history_palette = PALETTES[selected]
             self.on_change("history_palette")
 
+    def _on_history_role_changed(self, dropdown: Gtk.DropDown, _param) -> None:
+        if self._updating:
+            return
+        selected = dropdown.get_selected()
+        if 0 <= selected < len(HISTORY_ROLES):
+            self.config.history_role = HISTORY_ROLES[selected]
+            self.canvas.queue_draw()
+            self.on_change("history_role")
+
+    def _on_stats_period_changed(self, dropdown: Gtk.DropDown, _param) -> None:
+        if self._updating:
+            return
+        selected = dropdown.get_selected()
+        if 0 <= selected < len(STATS_PERIODS):
+            self.config.stats_period = STATS_PERIODS[selected]
+            self.on_change("stats_period")
+
     def _on_history_limit_changed(self, scale: Gtk.Scale) -> None:
         if self._updating:
             return
@@ -1999,6 +2052,10 @@ class SettingsWindow:
         selected = dropdown.get_selected()
         if 0 <= selected < len(F_KEYS):
             setattr(self.config, field, F_KEYS[selected])
+            if field == "settings_hotkey":
+                self.status.set_text(
+                    f"Changes apply live · press {self.config.settings_hotkey} anywhere to show/hide Settings"
+                )
             self.on_change(field)
 
     def _on_clear_chases_clicked(self, _button: Gtk.Button) -> None:
@@ -2177,6 +2234,7 @@ class SettingsWindow:
             "mouse_device",
             "keyboard_device",
             "controller_device",
+            "settings_hotkey",
             "show_history",
             "history_anchor",
             "history_scale",
@@ -2186,6 +2244,19 @@ class SettingsWindow:
             "history_limit",
             "history_palette",
             "history_header",
+            "history_role",
+            "show_stats",
+            "stats_anchor",
+            "stats_scale",
+            "stats_margin",
+            "stats_pos_x",
+            "stats_pos_y",
+            "stats_period",
+            "stats_show_overall",
+            "stats_show_survivor",
+            "stats_show_killer",
+            "stats_show_recent_roles",
+            "stats_show_session",
             "show_chase",
             "chase_anchor",
             "chase_scale",

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -347,6 +349,224 @@ def decode_winmm_joy_state(
 
 
 _DPI_ENABLED = False
+_WIN32_PROTOTYPES_READY = False
+
+
+def configure_win32_prototypes() -> None:
+    """Declare explicit 64-bit safe argtypes/restype on shared Win32 DLL functions.
+
+    Without explicit prototypes, ctypes defaults arguments and return values to 32-bit
+    c_int, which truncates 64-bit HWND/HANDLE/HINSTANCE values and raises OverflowError
+    when 64-bit HRAWINPUT/LPARAM handles arrive inside WNDPROC on Windows x64.
+    """
+    global _WIN32_PROTOTYPES_READY
+    if _WIN32_PROTOTYPES_READY or sys.platform != "win32":
+        return
+    from ctypes import wintypes
+
+    LRESULT = ctypes.c_ssize_t
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+    shell32 = ctypes.windll.shell32
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+
+    user32.GetRawInputData.argtypes = [
+        wintypes.LPARAM,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.UINT),
+        wintypes.UINT,
+    ]
+    user32.GetRawInputData.restype = wintypes.UINT
+
+    user32.RegisterRawInputDevices.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.UINT]
+    user32.RegisterRawInputDevices.restype = wintypes.BOOL
+
+    user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    user32.SetWindowLongW.restype = wintypes.LONG
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+
+    user32.UpdateLayeredWindow.argtypes = [
+        wintypes.HWND,
+        wintypes.HDC,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.HDC,
+        ctypes.c_void_p,
+        wintypes.COLORREF,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    user32.UpdateLayeredWindow.restype = wintypes.BOOL
+
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+
+    user32.GetMessageW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+
+    user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+    user32.TranslateMessage.restype = wintypes.BOOL
+
+    user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+    user32.DispatchMessageW.restype = LRESULT
+
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    user32.GetCursorInfo.argtypes = [ctypes.c_void_p]
+    user32.GetCursorInfo.restype = wintypes.BOOL
+
+    user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+    user32.GetCursorPos.restype = wintypes.BOOL
+
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+
+    user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+    user32.SetMenuDefaultItem.restype = wintypes.BOOL
+
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenu.restype = wintypes.BOOL
+
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadIconW.restype = wintypes.HICON
+
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+
+    gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+    _WIN32_PROTOTYPES_READY = True
 
 
 def enable_dpi_awareness() -> bool:
@@ -354,6 +574,7 @@ def enable_dpi_awareness() -> bool:
     global _DPI_ENABLED
     if _DPI_ENABLED or sys.platform != "win32":
         return _DPI_ENABLED
+    configure_win32_prototypes()
     try:
         user32 = ctypes.windll.user32
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -384,6 +605,7 @@ def get_cursor_state() -> tuple[bool, int, int]:
     if sys.platform != "win32":
         return (False, 0, 0)
     try:
+        configure_win32_prototypes()
         from ctypes import wintypes
 
         class POINT(ctypes.Structure):
@@ -412,6 +634,7 @@ def list_monitors() -> list[WinMonitor]:
         return [WinMonitor("DISPLAY1", 0, 0, 1920, 1080, True)]
 
     enable_dpi_awareness()
+    configure_win32_prototypes()
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
@@ -464,6 +687,7 @@ def is_dbd_focused() -> bool:
     if sys.platform != "win32":
         return True
     try:
+        configure_win32_prototypes()
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
@@ -496,7 +720,24 @@ def is_dbd_focused() -> bool:
         return True
 
 
+_LAST_OCR_DIAGNOSTIC = ""
+
+
+def get_last_ocr_diagnostic() -> str:
+    return _LAST_OCR_DIAGNOSTIC
+
+
+def _powershell5_exe() -> str:
+    """Prefer Windows PowerShell 5.1 (native WinRT Windows.Media.Ocr support) over pwsh 7."""
+    sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    ps5 = sys_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if ps5.is_file():
+        return str(ps5)
+    return shutil.which("powershell") or ""
+
+
 def _capture_banner_png_win(x: int, y: int, w: int, h: int) -> bytes:
+    global _LAST_OCR_DIAGNOSTIC
     try:
         import mss  # type: ignore[import-not-found]
         import mss.tools  # type: ignore[import-not-found]
@@ -506,8 +747,8 @@ def _capture_banner_png_win(x: int, y: int, w: int, h: int) -> bytes:
             png = mss.tools.to_png(shot.rgb, shot.size)
             if png:
                 return png
-    except Exception:
-        pass
+    except Exception as exc:
+        _LAST_OCR_DIAGNOSTIC = f"Screen capture error: {exc}"
     return b""
 
 
@@ -521,97 +762,196 @@ def _winocr_text_from_result(res) -> str:
     return str(getattr(res, "text", "") or "").strip()
 
 
-def _ocr_png_win(png_bytes: bytes, *, psm: str = "11") -> str:
-    if not png_bytes:
-        return ""
+def _winocr_recognize_pil_any_lang(img) -> str:
+    """Recognize a PIL image using winsdk/winocr across user profile and available languages."""
+    import locale
+    import winocr  # type: ignore[import-not-found]
 
-    # 1. Fast native WinRT OCR via winocr (supports user profile languages including DE + EN)
+    rgb_img = img.convert("RGBA")
+    # Prefer direct OcrEngine user-profile / available recognizer language tags (en-US, de-DE, etc.)
+    candidate_tags: list[str] = []
     try:
-        import io
-        import locale
-        import winocr  # type: ignore[import-not-found]
-        from PIL import Image  # type: ignore[import-not-found]
+        from winsdk.windows.media.ocr import OcrEngine  # type: ignore[import-not-found]
 
-        img = Image.open(io.BytesIO(png_bytes))
-        loc = (locale.getlocale()[0] or "").lower()
-        langs: list[str] = []
-        if loc.startswith("de"):
-            langs.extend(["de", "en"])
-        else:
-            langs.extend(["en", "de"])
-        for lang in langs:
-            try:
-                res = asyncio.run(winocr.recognize_pil(img, lang))
-                text = _winocr_text_from_result(res)
-                if text:
-                    return text
-            except Exception:
-                continue
+        for lang_obj in OcrEngine.available_recognizer_languages:
+            tag = str(getattr(lang_obj, "language_tag", "") or "").strip()
+            if tag and tag not in candidate_tags:
+                candidate_tags.append(tag)
     except Exception:
         pass
 
-    # 2. Zero-dependency built-in Windows 10/11 WinRT Windows.Media.Ocr via PowerShell (UTF-8 + line breaks)
-    if sys.platform == "win32" and shutil.which("powershell"):
-        with tempfile.TemporaryDirectory(prefix="dbd-ocr-") as tmp:
-            img_path = Path(tmp) / "banner.png"
-            img_path.write_bytes(png_bytes)
-            escaped = str(img_path).replace("'", "''")
-            ps_script = (
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
-                "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | "
-                "Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
-                "$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
-                "Function Await($WinRtTask, $ResultType) { "
-                "$asTask = $asTaskGeneric.MakeGenericMethod($ResultType); "
-                "$netTask = $asTask.Invoke($null, @($WinRtTask)); "
-                "$netTask.Wait(-1) | Out-Null; $netTask.Result }; "
-                "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null; "
-                "[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics,ContentType=WindowsRuntime] | Out-Null; "
-                "[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null; "
-                f"$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped}')) ([Windows.Storage.StorageFile]); "
-                "$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); "
-                "$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); "
-                "$bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); "
-                "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
-                "if ($null -eq $engine) { "
-                "$avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages; "
-                "if ($avail.Count -gt 0) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0]) } }; "
-                "if ($null -ne $engine) { "
-                "$ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); "
-                "$lines = $ocr.Lines | ForEach-Object { $_.Text }; "
-                "if ($lines) { Write-Output ($lines -join \"`n\") } else { Write-Output $ocr.Text } }"
+    loc = (locale.getlocale()[0] or "").lower()
+    fallback_tags = ["de-DE", "de", "en-US", "en-GB", "en"] if loc.startswith("de") else ["en-US", "en-GB", "en", "de-DE", "de"]
+    for tag in fallback_tags:
+        if tag not in candidate_tags:
+            candidate_tags.append(tag)
+
+    for lang in candidate_tags[:6]:
+        try:
+            res = asyncio.run(winocr.recognize_pil(rgb_img, lang))
+            text = _winocr_text_from_result(res)
+            if text:
+                return text
+        except Exception:
+            continue
+    return ""
+
+
+def _build_ps_winrt_ocr_script(paths: list[str]) -> str:
+    """Build a Windows PowerShell 5.1 WinRT Windows.Media.Ocr script that loads all WinRT types and converts bitmaps to Bgra8."""
+    arr_items = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
+    return (
+        "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n"
+        "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Storage.Streams.RandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Foundation.IAsyncOperation`1, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]\n"
+        "$awaiter = ([System.WindowsRuntimeSystemExtensions].GetMember('GetAwaiter', 'Method', 'Public,Static') | "
+        "Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | "
+        "Select-Object -First 1)\n"
+        "Function Invoke-WinRt($AsyncTask, [Type]$As) {\n"
+        "  return $awaiter.MakeGenericMethod($As).Invoke($null, @($AsyncTask)).GetResult()\n"
+        "}\n"
+        "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()\n"
+        "if ($null -eq $engine) {\n"
+        "  $avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages\n"
+        "  if ($avail.Count -gt 0) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0]) }\n"
+        "}\n"
+        "if ($null -eq $engine) {\n"
+        "  @{ error = 'no_ocr_langpack'; texts = @() } | ConvertTo-Json -Compress\n"
+        "  exit 0\n"
+        "}\n"
+        "$out = New-Object System.Collections.ArrayList\n"
+        f"foreach ($p in @({arr_items})) {{\n"
+        "  $file = Invoke-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])\n"
+        "  $stream = Invoke-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])\n"
+        "  try {\n"
+        "    $decoder = Invoke-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])\n"
+        "    $bmp = Invoke-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])\n"
+        "    if ($bmp.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {\n"
+        "      $bmp = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bmp, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)\n"
+        "    }\n"
+        "    $ocr = Invoke-WinRt ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])\n"
+        "    $lines = @($ocr.Lines | ForEach-Object { $_.Text })\n"
+        "    if ($lines.Count -gt 0) { [void]$out.Add(($lines -join \"`n\")) } else { [void]$out.Add([string]$ocr.Text) }\n"
+        "  } finally {\n"
+        "    $stream.Dispose()\n"
+        "  }\n"
+        "}\n"
+        "@{ error = ''; texts = @($out) } | ConvertTo-Json -Compress\n"
+    )
+
+
+def _run_ps_winrt_ocr_batch(png_list: list[bytes]) -> list[str] | None:
+    """Invoke Windows PowerShell 5.1 WinRT Windows.Media.Ocr via UTF-16LE -EncodedCommand."""
+    global _LAST_OCR_DIAGNOSTIC
+    ps_exe = _powershell5_exe() if sys.platform == "win32" else ""
+    if not ps_exe or not png_list:
+        return None
+    with tempfile.TemporaryDirectory(prefix="dbd-ocr-") as tmp:
+        paths: list[str] = []
+        for idx, blob in enumerate(png_list):
+            p = Path(tmp) / f"banner_{idx}.png"
+            p.write_bytes(blob)
+            paths.append(str(p))
+        ps_script = _build_ps_winrt_ocr_script(paths)
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        try:
+            proc = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                capture_output=True,
+                timeout=12.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            try:
-                proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-                    capture_output=True,
-                    timeout=8.0,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if proc.returncode == 0 and proc.stdout:
-                    decoded = proc.stdout.decode("utf-8", errors="replace").strip()
-                    if decoded:
-                        return decoded
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            if proc.returncode == 0 and proc.stdout:
+                import json
+
+                raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+                data = json.loads(raw_out)
+                err_code = str(data.get("error") or "")
+                if err_code == "no_ocr_langpack":
+                    _LAST_OCR_DIAGNOSTIC = "Windows OCR language pack missing (Windows Settings → Time & Language)"
+                texts = data.get("texts")
+                if isinstance(texts, list):
+                    return [str(t or "").strip() for t in texts]
+                if isinstance(texts, str):
+                    return [texts.strip()]
+                return [""] * len(png_list)
+            if proc.stderr:
+                err_txt = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                if err_txt:
+                    _LAST_OCR_DIAGNOSTIC = f"WinRT OCR error: {err_txt[0][:90]}"
+        except Exception as exc:
+            _LAST_OCR_DIAGNOSTIC = f"WinRT OCR failed: {exc}"
+    return None
+
+
+def _ocr_pngs_win_batch(png_list: list[bytes], *, psms: tuple[str, ...] = ("11", "6", "6")) -> list[str]:
+    """Run Windows OCR across multiple candidate PNG passes cleanly and fast."""
+    global _LAST_OCR_DIAGNOSTIC
+    _LAST_OCR_DIAGNOSTIC = ""
+    if not png_list:
+        return []
+
+    # 1. Fast native WinRT OCR via winocr/winsdk when bundled
+    try:
+        import io
+        from PIL import Image  # type: ignore[import-not-found]
+        import winocr  # noqa: F401  # type: ignore[import-not-found]
+
+        results: list[str] = []
+        any_text = False
+        for blob in png_list:
+            if not blob:
+                results.append("")
+                continue
+            txt = _winocr_recognize_pil_any_lang(Image.open(io.BytesIO(blob)))
+            if txt:
+                any_text = True
+            results.append(txt)
+        if any_text:
+            return results
+    except Exception:
+        pass
+
+    # 2. Zero-dependency built-in Windows 10/11 WinRT Windows.Media.Ocr via PowerShell 5.1 (1 process for all passes)
+    ps_results = _run_ps_winrt_ocr_batch(png_list)
+    if ps_results is not None:
+        return ps_results
 
     # 3. Fallback to tesseract CLI if installed
     if shutil.which("tesseract"):
-        try:
-            proc = subprocess.run(
-                ["tesseract", "stdin", "stdout", "--psm", psm, "-l", "eng"],
-                input=png_bytes,
-                capture_output=True,
-                timeout=4.5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if proc.returncode == 0:
-                return proc.stdout.decode("utf-8", errors="replace").strip()
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        out: list[str] = []
+        for idx, blob in enumerate(png_list):
+            psm = psms[idx] if idx < len(psms) else "6"
+            try:
+                proc = subprocess.run(
+                    ["tesseract", "stdin", "stdout", "--psm", psm, "-l", "eng"],
+                    input=blob,
+                    capture_output=True,
+                    timeout=4.5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                out.append(proc.stdout.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else "")
+            except (OSError, subprocess.TimeoutExpired):
+                out.append("")
+        return out
 
-    return ""
+    return [""] * len(png_list)
+
+
+def _ocr_png_win(png_bytes: bytes, *, psm: str = "11") -> str:
+    if not png_bytes:
+        return ""
+    res = _ocr_pngs_win_batch([png_bytes], psms=(psm,))
+    return res[0] if res else ""
 
 
 def capture_and_ocr_banner(
@@ -623,16 +963,18 @@ def capture_and_ocr_banner(
     *,
     exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
 ) -> str:
-    from .map_callout import preprocess_banner_png_for_ocr
+    from .map_callout import prepare_raw_banner_png_for_ocr, preprocess_banner_png_for_ocr
 
     png = _capture_banner_png_win(x, y, w, h)
     if not png:
         return ""
     pass1_png, pass2_png = preprocess_banner_png_for_ocr(png, exclude_rects=exclude_rects)
-    txt1 = _ocr_png_win(pass1_png, psm="11") if pass1_png else ""
-    if txt1:
-        return txt1
-    return _ocr_png_win(pass2_png or png, psm="6")
+    raw_png = prepare_raw_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+    texts = _ocr_pngs_win_batch([pass1_png, raw_png, pass2_png], psms=("11", "6", "6"))
+    for txt in texts:
+        if txt:
+            return txt
+    return ""
 
 
 def capture_and_match_banner(
@@ -645,20 +987,25 @@ def capture_and_match_banner(
     output_name: str = "",
     exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
 ):
-    """Capture lower-third region on Windows, preprocess for white banner text, and match map."""
-    from .map_callout import match_ocr_banner, preprocess_banner_png_for_ocr
+    """Capture lower-third region on Windows, run batched WinRT OCR across 3 RGB passes, and match map."""
+    from .map_callout import (
+        match_ocr_banner,
+        prepare_raw_banner_png_for_ocr,
+        preprocess_banner_png_for_ocr,
+    )
 
     png = _capture_banner_png_win(x, y, w, h)
     if not png:
         return "", None
     pass1_png, pass2_png = preprocess_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+    raw_png = prepare_raw_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+
+    candidates = [b for b in (pass1_png, raw_png, pass2_png) if b]
+    texts = _ocr_pngs_win_batch(candidates, psms=("11", "6", "6"))
 
     best_raw = ""
     best_match = None
-    for img_bytes, psm in ((pass1_png, "11"), (pass2_png, "6")):
-        if not img_bytes:
-            continue
-        raw = _ocr_png_win(img_bytes, psm=psm)
+    for raw in texts:
         if not raw:
             continue
         if not best_raw:
@@ -705,6 +1052,7 @@ class WinTrayIcon(threading.Thread):
     _CMD_TOGGLE_CHASE = 1004
     _CMD_TOGGLE_HISTORY = 1005
     _CMD_TOGGLE_RECORD = 1006
+    _CMD_TOGGLE_STATS = 1007
     _CMD_QUIT = 1099
 
     def __init__(
@@ -716,6 +1064,7 @@ class WinTrayIcon(threading.Thread):
         on_toggle_overlay: Callable[[str], None],
         on_quit: Callable[[], None],
         get_toggles: Callable[[], dict[str, bool]],
+        get_settings_hotkey: Callable[[], str] | None = None,
     ) -> None:
         super().__init__(name="win-tray-icon", daemon=True)
         self._icon_path = icon_path
@@ -724,6 +1073,7 @@ class WinTrayIcon(threading.Thread):
         self._on_toggle_overlay = on_toggle_overlay
         self._on_quit = on_quit
         self._get_toggles = get_toggles
+        self._get_settings_hotkey = get_settings_hotkey
         self._hwnd = 0
         self._wndproc_ref = None
         self._hicon = 0
@@ -733,6 +1083,7 @@ class WinTrayIcon(threading.Thread):
         if sys.platform != "win32":
             return
         try:
+            configure_win32_prototypes()
             if self._hwnd:
                 ctypes.windll.user32.PostMessageW(self._hwnd, self._WM_CLOSE, 0, 0)
         except Exception:
@@ -741,6 +1092,7 @@ class WinTrayIcon(threading.Thread):
     def run(self) -> None:
         if sys.platform != "win32":
             return
+        configure_win32_prototypes()
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
@@ -787,14 +1139,16 @@ class WinTrayIcon(threading.Thread):
                 return
             try:
                 toggles = self._get_toggles()
-                user32.AppendMenuW(hmenu, self._MF_STRING, self._CMD_SETTINGS, "Open Settings")
-                user32.SetMenuDefaultItem(hmenu, self._CMD_SETTINGS, False)
+                hk = (self._get_settings_hotkey() if self._get_settings_hotkey is not None else "F8") or "F8"
+                user32.AppendMenuW(hmenu, self._MF_STRING, self._CMD_SETTINGS, f"Open Settings ({hk})")
+                user32.SetMenuDefaultItem(hmenu, self._CMD_SETTINGS, 0)
                 user32.AppendMenuW(hmenu, self._MF_SEPARATOR, 0, None)
                 items = (
                     (self._CMD_TOGGLE_INPUT, "Input & Mouse HUD", bool(toggles.get("show_input", True))),
                     (self._CMD_TOGGLE_MAP, "Callout Map Overlay", bool(toggles.get("show_map", False))),
                     (self._CMD_TOGGLE_CHASE, "Chase Timer", bool(toggles.get("show_chase", False))),
                     (self._CMD_TOGGLE_HISTORY, "Recent Form Strip", bool(toggles.get("show_history", False))),
+                    (self._CMD_TOGGLE_STATS, "Home Stats Board", bool(toggles.get("show_stats", False))),
                     (self._CMD_TOGGLE_RECORD, "Recording Badge", bool(toggles.get("show_recording", False))),
                 )
                 for cmd_id, label, checked in items:
@@ -826,6 +1180,8 @@ class WinTrayIcon(threading.Thread):
                     self._on_toggle_overlay("show_chase")
                 elif cmd == self._CMD_TOGGLE_HISTORY:
                     self._on_toggle_overlay("show_history")
+                elif cmd == self._CMD_TOGGLE_STATS:
+                    self._on_toggle_overlay("show_stats")
                 elif cmd == self._CMD_TOGGLE_RECORD:
                     self._on_toggle_overlay("show_recording")
                 elif cmd == self._CMD_QUIT:

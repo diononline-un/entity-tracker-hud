@@ -52,6 +52,7 @@ from .devices import InputReader, discover_devices  # noqa: E402
 from .history import (  # noqa: E402
     HistoryPoller,
     HistorySnapshot,
+    HomeStatsSnapshot,
     PALETTES,
     clear_api_token,
     has_keyring,
@@ -65,6 +66,7 @@ from .layout import (  # noqa: E402
     build_input_layout,
     build_map_layout,
     build_record_layout,
+    build_stats_layout,
 )
 from .map_callout import (  # noqa: E402
     SPAWN_OCR_DELAYS_MS,
@@ -98,6 +100,7 @@ from .render import (  # noqa: E402
     MapCalloutRenderer,
     OverlayRenderer,
     RecordRenderer,
+    StatsRenderer,
 )
 from .settings import SettingsWindow  # noqa: E402
 from .state import OverlayState  # noqa: E402
@@ -158,6 +161,9 @@ class DbdOverlayApp:
         self.history_window: Gtk.Window | None = None
         self.history_area: Gtk.DrawingArea | None = None
         self.history_renderer: HistoryRenderer | None = None
+        self.stats_window: Gtk.Window | None = None
+        self.stats_area: Gtk.DrawingArea | None = None
+        self.stats_renderer: StatsRenderer | None = None
         self.history_poller: HistoryPoller | None = None
         self.chase_window: Gtk.Window | None = None
         self.chase_area: Gtk.DrawingArea | None = None
@@ -171,18 +177,22 @@ class DbdOverlayApp:
         self.settings: SettingsWindow | None = None
         self._layout = None
         self._history_size: tuple[int, int] = (0, 0)
+        self._stats_size: tuple[int, int] = (0, 0)
         self._chase_size: tuple[int, int] = (0, 0)
         self._record_size: tuple[int, int] = (0, 0)
         self._map_size: tuple[int, int] = (0, 0)
         self._map_screen_rect: tuple[int, int, int, int] | None = None
         self.tray_icon: LinuxTrayIcon | None = None
         self._app_held = False
+        self._settings_hk_sources: set[str] = set()
+        self._global_mod_sources: dict[str, set[str]] = {}
         self._last_tick = time.monotonic()
         self._last_rec_poll = 0.0
         self._last_rec_second = -1
         self._runtime_started = False
         self._rebuild_source = 0
         self._history_rebuild_source = 0
+        self._stats_rebuild_source = 0
         self._chase_rebuild_source = 0
         self._record_rebuild_source = 0
         self._map_rebuild_source = 0
@@ -218,6 +228,8 @@ class DbdOverlayApp:
                     return
             if self.config.show_history:
                 self._create_history_overlay(app)
+            if self.config.show_stats:
+                self._create_stats_overlay(app)
             if self.config.show_chase:
                 self._create_chase_overlay(app)
             if self.config.show_recording:
@@ -269,8 +281,10 @@ class DbdOverlayApp:
                     "show_map": self.config.show_map,
                     "show_chase": self.config.show_chase,
                     "show_history": self.config.show_history,
+                    "show_stats": self.config.show_stats,
                     "show_recording": self.config.show_recording,
                 },
+                get_settings_hotkey=lambda: self.config.settings_hotkey,
             )
             self.tray_icon.start()
         if self.demo:
@@ -294,8 +308,11 @@ class DbdOverlayApp:
             api_url=self.config.history_api_url,
             on_update=lambda: GLib.idle_add(self._on_history_update),
             demo=self.demo,
+            role_filter=self.config.history_role,
+            stats_period=self.config.stats_period,
+            want_stats=self.config.show_stats,
         )
-        if self.config.show_history:
+        if self.config.show_history or self.config.show_stats:
             self.history_poller.start()
         self._last_tick = time.monotonic()
         GLib.timeout_add(16, self._tick)
@@ -587,25 +604,144 @@ class DbdOverlayApp:
         snapshot = self.history_poller.snapshot()
         if self.settings is not None:
             self.settings.set_history_status(snapshot.status, snapshot.has_token)
-        if not self.config.show_history:
-            return GLib.SOURCE_REMOVE
-
-        scaled = build_history_layout(
-            snapshot.cells,
-            self.config.effective_scale(self.config.history_scale),
-            self.config.history_header,
-        )
-        size = (int(round(scaled.window_width)), int(round(scaled.window_height)))
-        if self.history_window is None or size != self._history_size or self.history_renderer is None:
-            self._schedule_history_rebuild()
-        else:
-            self.history_renderer.snapshot = snapshot
-            self.history_renderer.layout = build_history_layout(
-                snapshot.cells, 1.0, self.config.history_header
+        if self.config.show_history:
+            scaled = build_history_layout(
+                snapshot.cells,
+                self.config.effective_scale(self.config.history_scale),
+                self.config.history_header,
             )
-            if self.history_area is not None:
-                self.history_area.queue_draw()
+            size = (int(round(scaled.window_width)), int(round(scaled.window_height)))
+            if self.history_window is None or size != self._history_size or self.history_renderer is None:
+                self._schedule_history_rebuild()
+            else:
+                self.history_renderer.snapshot = snapshot
+                self.history_renderer.layout = build_history_layout(
+                    snapshot.cells, 1.0, self.config.history_header
+                )
+                if self.history_area is not None:
+                    self.history_area.queue_draw()
+        if self.config.show_stats:
+            self._sync_stats_overlay()
         return GLib.SOURCE_REMOVE
+
+    def _stats_layout(self, scale: float):
+        return build_stats_layout(
+            show_overall=self.config.stats_show_overall,
+            show_survivor=self.config.stats_show_survivor,
+            show_killer=self.config.stats_show_killer,
+            show_session=self.config.stats_show_session,
+            show_recent_roles=self.config.stats_show_recent_roles,
+            scale=scale,
+        )
+
+    def _create_stats_overlay(self, app: Gtk.Application) -> bool:
+        if not self.config.show_stats:
+            self._destroy_stats_overlay()
+            return True
+        display = Gdk.Display.get_default()
+        if display is None:
+            return False
+
+        self._install_overlay_css(display)
+        eff_scale = self.config.effective_scale(self.config.stats_scale)
+        snapshot = (
+            self.history_poller.stats_snapshot()
+            if self.history_poller is not None
+            else HomeStatsSnapshot(period=self.config.stats_period)
+        )
+        base_layout = self._stats_layout(1.0)
+        scaled_layout = self._stats_layout(eff_scale)
+        window_width = int(round(scaled_layout.window_width))
+        window_height = int(round(scaled_layout.window_height))
+
+        window = Gtk.Window(application=app)
+        window.add_css_class("dbd-overlay")
+        window.set_title("entity-tracker-hud-stats")
+        window.set_decorated(False)
+        window.set_resizable(False)
+        window.set_can_focus(False)
+        window.set_default_size(window_width, window_height)
+
+        area = Gtk.DrawingArea()
+        area.set_content_width(window_width)
+        area.set_content_height(window_height)
+        area.set_draw_func(self._draw_stats)
+        window.set_child(area)
+
+        monitor = self._resolve_monitor(display, self.config.output)
+        self._place_overlay_window(
+            window,
+            "entity-tracker-hud-stats",
+            monitor,
+            self.config.stats_anchor,
+            window_width,
+            window_height,
+            self.config.stats_margin,
+            self.config.stats_pos_x,
+            self.config.stats_pos_y,
+        )
+
+        self.stats_window = window
+        self.stats_area = area
+        self.stats_renderer = StatsRenderer(snapshot, self.config, base_layout, eff_scale)
+        self._stats_size = (window_width, window_height)
+
+        window.present()
+        GLib.idle_add(self._apply_stats_input_region)
+        return True
+
+    def _destroy_stats_overlay(self) -> None:
+        if self.stats_window is not None:
+            self.stats_window.destroy()
+        self.stats_window = None
+        self.stats_area = None
+        self.stats_renderer = None
+        self._stats_size = (0, 0)
+
+    def _rebuild_stats_overlay(self) -> bool:
+        self._stats_rebuild_source = 0
+        self._app.hold()
+        try:
+            self._destroy_stats_overlay()
+            if self.config.show_stats:
+                self._create_stats_overlay(self._app)
+        finally:
+            self._app.release()
+        return GLib.SOURCE_REMOVE
+
+    def _schedule_stats_rebuild(self) -> None:
+        if self._stats_rebuild_source:
+            GLib.source_remove(self._stats_rebuild_source)
+        self._stats_rebuild_source = GLib.timeout_add(150, self._rebuild_stats_overlay)
+
+    def _apply_stats_input_region(self) -> bool:
+        if self.stats_window is None:
+            return GLib.SOURCE_REMOVE
+        surface = self.stats_window.get_surface()
+        if surface is None:
+            return GLib.SOURCE_CONTINUE
+        surface.set_input_region(cairo.Region())
+        surface.set_opaque_region(cairo.Region())
+        return GLib.SOURCE_REMOVE
+
+    def _sync_stats_overlay(self) -> None:
+        if not self.config.show_stats:
+            return
+        snapshot = (
+            self.history_poller.stats_snapshot()
+            if self.history_poller is not None
+            else HomeStatsSnapshot(period=self.config.stats_period)
+        )
+        eff_scale = self.config.effective_scale(self.config.stats_scale)
+        scaled = self._stats_layout(eff_scale)
+        size = (int(round(scaled.window_width)), int(round(scaled.window_height)))
+        if self.stats_window is None or size != self._stats_size or self.stats_renderer is None:
+            self._schedule_stats_rebuild()
+        else:
+            self.stats_renderer.snapshot = snapshot
+            self.stats_renderer.layout = self._stats_layout(1.0)
+            if self.stats_area is not None:
+                self.stats_area.queue_draw()
 
     def _create_chase_overlay(self, app: Gtk.Application) -> bool:
         if not self.config.show_chase:
@@ -1134,6 +1270,9 @@ class DbdOverlayApp:
             self.config.effective_scale(self.config.history_scale),
             self.config.history_header,
         )
+        stats_layout = self._stats_layout(
+            self.config.effective_scale(self.config.stats_scale),
+        )
         chase_snap = self.chase_state.snapshot()
         chase_layout = build_chase_layout(
             min(chase_snap.count, self.config.chase_limit),
@@ -1163,6 +1302,10 @@ class DbdOverlayApp:
             "history": (
                 int(round(hist_layout.window_width)),
                 int(round(hist_layout.window_height)),
+            ),
+            "stats": (
+                int(round(stats_layout.window_width)),
+                int(round(stats_layout.window_height)),
             ),
             "chase": (
                 int(round(chase_layout.window_width)),
@@ -1195,6 +1338,13 @@ class DbdOverlayApp:
                 self.config.history_margin,
                 self.config.history_pos_x,
                 self.config.history_pos_y,
+            ),
+            "stats": (
+                self.stats_window,
+                self.config.stats_anchor,
+                self.config.stats_margin,
+                self.config.stats_pos_x,
+                self.config.stats_pos_y,
             ),
             "chase": (
                 self.chase_window,
@@ -1304,6 +1454,12 @@ class DbdOverlayApp:
             self.reader.force_rescan()
         return ok, msg
 
+    def _toggle_settings(self) -> None:
+        if self.settings is not None and self.settings.is_visible() and self.settings.is_focused():
+            self.settings.window.hide()
+            return
+        self._show_settings(self._app)
+
     def _show_settings(self, app: Gtk.Application) -> None:
         display = Gdk.Display.get_default()
         if display is None:
@@ -1342,14 +1498,21 @@ class DbdOverlayApp:
                 )
             return False, "System keyring unavailable (fallback: ENTITY_TRACKER_TOKEN)."
         clean = load_api_token()
-        if clean and not self.config.show_history:
+        if clean and not self.config.show_history and not self.config.show_stats:
             self.config.show_history = True
             self._schedule_save()
         if self.history_poller is not None:
-            if self.config.show_history:
+            if self.config.show_history or self.config.show_stats:
                 self.history_poller.start()
-            self.history_poller.configure(token=clean)
+            self.history_poller.configure(
+                token=clean,
+                limit=self.config.history_limit,
+                role_filter=self.config.history_role,
+                stats_period=self.config.stats_period,
+                want_stats=self.config.show_stats,
+            )
         self._schedule_history_rebuild()
+        self._schedule_stats_rebuild()
         if clean:
             return True, "Saved to system keyring · Loading matches…"
         return True, "Token removed from system keyring."
@@ -1360,6 +1523,7 @@ class DbdOverlayApp:
         if self.history_poller is not None:
             self.history_poller.configure(token=clean)
         self._schedule_history_rebuild()
+        self._schedule_stats_rebuild()
         return True, "Token removed from system keyring."
 
     def _on_reset_chases(self) -> None:
@@ -1368,7 +1532,9 @@ class DbdOverlayApp:
 
     def _on_settings_change(self, field: str) -> None:
         _debug(f"settings changed: {field}")
-        if field == "accent":
+        if field == "settings_hotkey":
+            self._settings_hk_sources.clear()
+        elif field == "accent":
             accent = parse_hex_color(self.config.accent)
             if self.renderer is not None:
                 self.renderer.config = self.config
@@ -1384,6 +1550,7 @@ class DbdOverlayApp:
             for renderer, area in (
                 (self.renderer, self.area),
                 (self.history_renderer, self.history_area),
+                (self.stats_renderer, self.stats_area),
                 (self.chase_renderer, self.chase_area),
                 (self.record_renderer, self.record_area),
                 (self.map_renderer, self.map_area),
@@ -1402,6 +1569,10 @@ class DbdOverlayApp:
                 self.history_renderer.config = self.config
             if self.history_area is not None:
                 self.history_area.queue_draw()
+            if self.stats_renderer is not None:
+                self.stats_renderer.config = self.config
+            if self.stats_area is not None:
+                self.stats_area.queue_draw()
         elif field in ("chase_toggle_key", "chase_cancel_key", "chase_reset_key"):
             if self.chase_renderer is not None:
                 self.chase_renderer.config = self.config
@@ -1425,7 +1596,7 @@ class DbdOverlayApp:
             if self.record_renderer is not None:
                 self.record_renderer.config = self.config
             self._sync_record_overlay()
-        elif field in ("pos_input", "pos_history", "pos_chase", "pos_record", "pos_map"):
+        elif field in ("pos_input", "pos_history", "pos_stats", "pos_chase", "pos_record", "pos_map"):
             self._reposition_overlay(field.removeprefix("pos_"))
         elif field == "record_auto_start":
             self.audio_monitor.set_start_mode(self.config.record_auto_start)
@@ -1467,15 +1638,40 @@ class DbdOverlayApp:
             "history_margin",
             "history_limit",
             "history_header",
+            "history_role",
         ):
             if self.history_poller is not None:
-                if self.config.show_history:
+                if self.config.show_history or self.config.show_stats:
                     self.history_poller.start()
-                if field == "history_limit":
-                    self.history_poller.configure(limit=self.config.history_limit)
+                if field in ("history_limit", "history_role"):
+                    self.history_poller.configure(
+                        limit=self.config.history_limit,
+                        role_filter=self.config.history_role,
+                    )
             self._schedule_history_rebuild()
+        elif field in (
+            "show_stats",
+            "stats_anchor",
+            "stats_scale",
+            "stats_margin",
+            "stats_period",
+            "stats_show_overall",
+            "stats_show_survivor",
+            "stats_show_killer",
+            "stats_show_recent_roles",
+            "stats_show_session",
+        ):
+            if self.history_poller is not None:
+                if self.config.show_history or self.config.show_stats:
+                    self.history_poller.start()
+                self.history_poller.configure(
+                    stats_period=self.config.stats_period,
+                    want_stats=self.config.show_stats,
+                )
+            self._schedule_stats_rebuild()
         elif field in ("output", "reset", "master_scale", "all_scales"):
             if field == "reset":
+                self._settings_hk_sources.clear()
                 self.map_state.set_include_custom_variants(self.config.map_custom_variants)
                 self._sync_audio_monitor_state()
             if field == "output" and self.settings is not None:
@@ -1483,11 +1679,17 @@ class DbdOverlayApp:
                 if display is not None:
                     self.settings.set_monitor(self._resolve_monitor(display, self.config.output))
             if self.history_poller is not None:
-                if self.config.show_history:
+                if self.config.show_history or self.config.show_stats:
                     self.history_poller.start()
-                self.history_poller.configure(limit=self.config.history_limit)
+                self.history_poller.configure(
+                    limit=self.config.history_limit,
+                    role_filter=self.config.history_role,
+                    stats_period=self.config.stats_period,
+                    want_stats=self.config.show_stats,
+                )
             self._schedule_rebuild()
             self._schedule_history_rebuild()
+            self._schedule_stats_rebuild()
             self._schedule_chase_rebuild()
             self._schedule_record_rebuild()
             self._schedule_map_rebuild()
@@ -1498,7 +1700,9 @@ class DbdOverlayApp:
             "show_map",
             "show_chase",
             "show_history",
+            "show_stats",
             "show_recording",
+            "settings_hotkey",
             "reset",
         ):
             self.tray_icon.notify_menu_changed()
@@ -1561,6 +1765,10 @@ class DbdOverlayApp:
     def _draw_history(self, area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
         if self.history_renderer is not None:
             self.history_renderer.draw(area, cr, width, height)
+
+    def _draw_stats(self, area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
+        if self.stats_renderer is not None:
+            self.stats_renderer.draw(area, cr, width, height)
 
     def _draw_chase(self, area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
         if self.chase_renderer is not None:
@@ -1646,7 +1854,7 @@ class DbdOverlayApp:
                 self.record_area.queue_draw()
 
     def _drain_events(self) -> None:
-        settings_open = self.settings is not None and self.settings.window.get_visible()
+        text_focused = bool(self.settings is not None and self.settings.is_text_entry_focused())
         while True:
             try:
                 source, action = self.events.get_nowait()
@@ -1661,7 +1869,7 @@ class DbdOverlayApp:
                     if (
                         not was_active
                         and self.config.show_map
-                        and not settings_open
+                        and not text_focused
                         and self.map_state.picker_open
                         and (key_name == "SPACE" or (len(key_name) == 1 and key_name.isalnum()))
                     ):
@@ -1712,13 +1920,27 @@ class DbdOverlayApp:
             elif kind == "mod":
                 if action[2]:
                     self.state.press_key(action[1], source)
+                    self._global_mod_sources.setdefault(action[1], set()).add(source)
                 else:
                     self.state.release_key(action[1], source)
+                    ms = self._global_mod_sources.get(action[1])
+                    if ms is not None:
+                        ms.discard(source)
+                        if not ms:
+                            self._global_mod_sources.pop(action[1], None)
                 self.chase_state.handle_modifier(action[1], action[2], source)
                 self.record_state.handle_modifier(action[1], action[2], source)
                 self.map_state.handle_modifier(action[1], action[2], source)
             elif kind == "hotkey":
-                if not action[2] or (self.config.show_chase and not settings_open):
+                if action[1] == self.config.settings_hotkey:
+                    if action[2]:
+                        was_down = bool(self._settings_hk_sources)
+                        self._settings_hk_sources.add(source)
+                        if not was_down and not self._global_mod_sources:
+                            self._toggle_settings()
+                    else:
+                        self._settings_hk_sources.discard(source)
+                if not action[2] or self.config.show_chase:
                     outcome = self.chase_state.handle_hotkey(
                         action[1],
                         action[2],
@@ -1729,7 +1951,7 @@ class DbdOverlayApp:
                     )
                     if outcome is not None:
                         self._sync_chase_overlay()
-                if not action[2] or (self.config.show_recording and not settings_open):
+                if not action[2] or self.config.show_recording:
                     rec_action = self.record_state.handle_hotkey(
                         action[1],
                         action[2],
@@ -1738,8 +1960,8 @@ class DbdOverlayApp:
                     )
                     if rec_action is not None:
                         self._toggle_recording(rec_action)
-                if not action[2] or (self.config.show_map and not settings_open):
-                    if action[2] and action[1] == self.config.map_mode_cycle_key:
+                if not action[2] or self.config.show_map:
+                    if action[2] and action[1] == self.config.map_mode_cycle_key and not self._global_mod_sources:
                         modes = ("box", "clock", "minimal")
                         cur = modes.index(self.config.map_display_mode) if self.config.map_display_mode in modes else 0
                         self.config.map_display_mode = modes[(cur + 1) % len(modes)]
@@ -1754,7 +1976,7 @@ class DbdOverlayApp:
                         if map_hk is not None:
                             self._sync_map_overlay()
             elif kind == "numpad":
-                if self.config.show_map and not settings_open:
+                if self.config.show_map and not text_focused:
                     np_out = self.map_state.handle_numpad(action[1])
                     if np_out == "rescan":
                         self._trigger_single_ocr_scan()
@@ -1763,7 +1985,7 @@ class DbdOverlayApp:
                         if self.settings is not None:
                             self.settings.refresh_map_preview()
             elif kind == "picker_key":
-                if self.config.show_map and not settings_open and self.map_state.picker_open:
+                if self.config.show_map and not text_focused and self.map_state.picker_open:
                     if self.map_state.handle_picker_input(action[1]):
                         self._sync_map_overlay()
                         if self.settings is not None:
@@ -1838,6 +2060,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-m4", action="store_true", help="Hide the M4 button in the mouse cluster")
     parser.add_argument("--no-m5", action="store_true", help="Hide the M5 button in the mouse cluster")
     parser.add_argument("--history", action="store_true", help="Show the Entity Tracker match history overlay")
+    parser.add_argument("--stats", action="store_true", help="Show the Entity Tracker Home Stats Board overlay")
     parser.add_argument("--history-palette", choices=PALETTES, help="Match history color mode")
     parser.add_argument("--chase", action="store_true", help="Show the manual Chase Timer overlay")
     parser.add_argument("--recording", action="store_true", help="Show the Match Recording overlay")
@@ -1941,6 +2164,8 @@ def main(argv: list[str] | None = None) -> int:
         config.show_m5 = False
     if args.history:
         config.show_history = True
+    if args.stats:
+        config.show_stats = True
     if args.history_palette is not None:
         config.history_palette = args.history_palette
     if args.chase:

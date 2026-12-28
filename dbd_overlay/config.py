@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .chase import F_KEYS
-from .history import DEFAULT_API_URL, PALETTES
+from .history import DEFAULT_API_URL, HISTORY_ROLES, PALETTES, STATS_PERIODS
 from .position import ANCHORS
 from .recorder import (
     AUTO_START_MODES,
@@ -176,6 +176,7 @@ class Config:
     mouse_device: str = ""
     keyboard_device: str = ""
     controller_device: str = ""
+    settings_hotkey: str = "F8"
     show_history: bool = False
     history_anchor: str = "top-left"
     history_scale: float = 1.0
@@ -185,7 +186,20 @@ class Config:
     history_limit: int = 20
     history_palette: str = "website"
     history_header: bool = False
+    history_role: str = "all"
     history_api_url: str = DEFAULT_API_URL
+    show_stats: bool = False
+    stats_anchor: str = "top-left"
+    stats_scale: float = 1.0
+    stats_margin: int = 16
+    stats_pos_x: float | None = None
+    stats_pos_y: float | None = None
+    stats_period: str = "all"
+    stats_show_overall: bool = True
+    stats_show_survivor: bool = True
+    stats_show_killer: bool = True
+    stats_show_recent_roles: bool = True
+    stats_show_session: bool = False
     show_chase: bool = False
     chase_anchor: str = "top-right"
     chase_scale: float = 1.0
@@ -302,6 +316,9 @@ def load_config(path: Path) -> Config:
         cfg.keyboard_device = str(data["keyboard_device"])
     if "controller_device" in data:
         cfg.controller_device = str(data["controller_device"])
+    if "settings_hotkey" in data:
+        key = str(data["settings_hotkey"]).strip().upper()
+        cfg.settings_hotkey = key if key in F_KEYS else "F8"
     if "show_history" in data:
         cfg.show_history = bool(data["show_history"])
     if "history_anchor" in data:
@@ -321,10 +338,38 @@ def load_config(path: Path) -> Config:
         cfg.history_palette = palette if palette in PALETTES else "website"
     if "history_header" in data:
         cfg.history_header = bool(data["history_header"])
+    if "history_role" in data:
+        role = str(data["history_role"]).strip().lower()
+        cfg.history_role = role if role in HISTORY_ROLES else "all"
     if "history_api_url" in data:
         api_url = str(data["history_api_url"]).strip()
         if api_url:
             cfg.history_api_url = api_url
+    if "show_stats" in data:
+        cfg.show_stats = bool(data["show_stats"])
+    if "stats_anchor" in data:
+        stats_anchor = str(data["stats_anchor"])
+        cfg.stats_anchor = stats_anchor if stats_anchor in ANCHORS else "top-left"
+    if "stats_scale" in data:
+        cfg.stats_scale = _clamp(float(data["stats_scale"]), 0.6, 2.0)
+    if "stats_margin" in data:
+        cfg.stats_margin = max(0, int(data["stats_margin"]))
+    if "stats_pos_x" in data and "stats_pos_y" in data:
+        cfg.stats_pos_x = _clamp(float(data["stats_pos_x"]), 0.0, 1.0)
+        cfg.stats_pos_y = _clamp(float(data["stats_pos_y"]), 0.0, 1.0)
+    if "stats_period" in data:
+        period = str(data["stats_period"]).strip().lower()
+        cfg.stats_period = period if period in STATS_PERIODS else "all"
+    if "stats_show_overall" in data:
+        cfg.stats_show_overall = bool(data["stats_show_overall"])
+    if "stats_show_survivor" in data:
+        cfg.stats_show_survivor = bool(data["stats_show_survivor"])
+    if "stats_show_killer" in data:
+        cfg.stats_show_killer = bool(data["stats_show_killer"])
+    if "stats_show_recent_roles" in data:
+        cfg.stats_show_recent_roles = bool(data["stats_show_recent_roles"])
+    if "stats_show_session" in data:
+        cfg.stats_show_session = bool(data["stats_show_session"])
     if "show_chase" in data:
         cfg.show_chase = bool(data["show_chase"])
     if "chase_anchor" in data:
@@ -442,6 +487,7 @@ def save_config(path: Path, cfg: Config) -> None:
             f"mouse_device = {json.dumps(cfg.mouse_device)}",
             f"keyboard_device = {json.dumps(cfg.keyboard_device)}",
             f"controller_device = {json.dumps(cfg.controller_device)}",
+            f"settings_hotkey = {json.dumps(cfg.settings_hotkey)}",
             f"show_history = {str(cfg.show_history).lower()}",
             f"history_anchor = {json.dumps(cfg.history_anchor)}",
             f"history_scale = {cfg.history_scale:g}",
@@ -456,7 +502,25 @@ def save_config(path: Path, cfg: Config) -> None:
             f"history_limit = {cfg.history_limit}",
             f"history_palette = {json.dumps(cfg.history_palette)}",
             f"history_header = {str(cfg.history_header).lower()}",
+            f"history_role = {json.dumps(cfg.history_role)}",
             f"history_api_url = {json.dumps(cfg.history_api_url)}",
+            f"show_stats = {str(cfg.show_stats).lower()}",
+            f"stats_anchor = {json.dumps(cfg.stats_anchor)}",
+            f"stats_scale = {cfg.stats_scale:g}",
+            f"stats_margin = {cfg.stats_margin}",
+        ]
+    )
+    if cfg.stats_pos_x is not None and cfg.stats_pos_y is not None:
+        lines.append(f"stats_pos_x = {cfg.stats_pos_x:.4f}")
+        lines.append(f"stats_pos_y = {cfg.stats_pos_y:.4f}")
+    lines.extend(
+        [
+            f"stats_period = {json.dumps(cfg.stats_period)}",
+            f"stats_show_overall = {str(cfg.stats_show_overall).lower()}",
+            f"stats_show_survivor = {str(cfg.stats_show_survivor).lower()}",
+            f"stats_show_killer = {str(cfg.stats_show_killer).lower()}",
+            f"stats_show_recent_roles = {str(cfg.stats_show_recent_roles).lower()}",
+            f"stats_show_session = {str(cfg.stats_show_session).lower()}",
             f"show_chase = {str(cfg.show_chase).lower()}",
             f"chase_anchor = {json.dumps(cfg.chase_anchor)}",
             f"chase_scale = {cfg.chase_scale:g}",

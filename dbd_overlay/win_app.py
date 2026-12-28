@@ -39,6 +39,7 @@ from .layout import (
     build_input_layout,
     build_map_layout,
     build_record_layout,
+    build_stats_layout,
 )
 from .map_callout import (
     MapCalloutSnapshot,
@@ -55,10 +56,12 @@ from .platform_windows import (
     WinMonitor,
     WinTrayIcon,
     capture_and_match_banner,
+    configure_win32_prototypes,
     decode_win_raw_key,
     decode_win_raw_mouse,
     enable_dpi_awareness,
     get_cursor_state,
+    get_last_ocr_diagnostic,
     list_monitors,
 )
 from .position import ANCHORS, resolve_origin
@@ -74,6 +77,7 @@ from .render import (
     MapCalloutRenderer,
     OverlayRenderer,
     RecordRenderer,
+    StatsRenderer,
 )
 from .state import OverlayState
 from .win_settings import WinSettingsWindow
@@ -115,6 +119,7 @@ def build_win_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-m4", action="store_true", help="Hide the M4 button")
     parser.add_argument("--no-m5", action="store_true", help="Hide the M5 button")
     parser.add_argument("--history", action="store_true", help="Show Entity Tracker recent form overlay")
+    parser.add_argument("--stats", action="store_true", help="Show Entity Tracker Home Stats Board overlay")
     parser.add_argument("--history-palette", choices=PALETTES, help="Match history color mode")
     parser.add_argument("--chase", action="store_true", help="Show Chase Timer overlay")
     parser.add_argument("--recording", action="store_true", help="Show Match Recording overlay (OBS WebSocket v5)")
@@ -129,6 +134,7 @@ def build_win_parser() -> argparse.ArgumentParser:
 if sys.platform == "win32":
     from ctypes import wintypes
 
+    configure_win32_prototypes()
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
     kernel32 = ctypes.windll.kernel32
@@ -523,7 +529,7 @@ class WinRawInputThread(threading.Thread):
             RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, self._hwnd),  # Mouse
             RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, self._hwnd),  # Keyboard
         )
-        user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(RAWINPUTDEVICE))
+        user32.RegisterRawInputDevices(ctypes.byref(devices), 2, ctypes.sizeof(RAWINPUTDEVICE))
 
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -531,36 +537,39 @@ class WinRawInputThread(threading.Thread):
             user32.DispatchMessageW(ctypes.byref(msg))
 
     def _handle_wm_input(self, lparam) -> None:
-        sz = wintypes.UINT(0)
-        hdr_sz = ctypes.sizeof(RAWINPUTHEADER)
-        user32.GetRawInputData(lparam, RID_INPUT, None, ctypes.byref(sz), hdr_sz)
-        if sz.value == 0 or sz.value > 4096:
-            return
-        buf = ctypes.create_string_buffer(sz.value)
-        if user32.GetRawInputData(lparam, RID_INPUT, buf, ctypes.byref(sz), hdr_sz) == 0xFFFFFFFF:
-            return
-        raw = RAWINPUT.from_buffer_copy(buf)
-        src = f"win:{raw.header.hDevice or 0}"
-        if raw.header.dwType == RIM_TYPEKEYBOARD:
-            kb = raw.data.keyboard
-            extra_keys = self._extra_keys_getter() if self._extra_keys_getter is not None else None
-            action = decode_win_raw_key(kb.VKey, kb.MakeCode, kb.Flags, extra_keys=extra_keys)
-            if action is not None:
-                self.events.put((src, action))
-        elif raw.header.dwType == RIM_TYPEMOUSE:
-            ms = raw.data.mouse
-            for act in decode_win_raw_mouse(
-                ms.u.buttons.usButtonFlags,
-                ms.u.buttons.usButtonData,
-                ms.lLastX,
-                ms.lLastY,
-                ms.usFlags,
-            ):
-                self.events.put((src, act))
+        try:
+            sz = wintypes.UINT(0)
+            hdr_sz = ctypes.sizeof(RAWINPUTHEADER)
+            user32.GetRawInputData(lparam, RID_INPUT, None, ctypes.byref(sz), hdr_sz)
+            if sz.value == 0 or sz.value > 4096:
+                return
+            buf = ctypes.create_string_buffer(sz.value)
+            if user32.GetRawInputData(lparam, RID_INPUT, buf, ctypes.byref(sz), hdr_sz) == 0xFFFFFFFF:
+                return
+            raw = RAWINPUT.from_buffer_copy(buf)
+            src = f"win:{raw.header.hDevice or 0}"
+            if raw.header.dwType == RIM_TYPEKEYBOARD:
+                kb = raw.data.keyboard
+                extra_keys = self._extra_keys_getter() if self._extra_keys_getter is not None else None
+                action = decode_win_raw_key(kb.VKey, kb.MakeCode, kb.Flags, extra_keys=extra_keys)
+                if action is not None:
+                    self.events.put((src, action))
+            elif raw.header.dwType == RIM_TYPEMOUSE:
+                ms = raw.data.mouse
+                for act in decode_win_raw_mouse(
+                    ms.u.buttons.usButtonFlags,
+                    ms.u.buttons.usButtonData,
+                    ms.lLastX,
+                    ms.lLastY,
+                    ms.usFlags,
+                ):
+                    self.events.put((src, act))
+        except Exception:
+            pass
 
 
 class WinDbdOverlayApp:
-    """Windows 10/11 runtime driving all 5 Cairo overlays, Obsidian Settings UI & System Tray."""
+    """Windows 10/11 runtime driving all 6 Cairo overlays, Obsidian Settings UI & System Tray."""
 
     def __init__(
         self,
@@ -605,6 +614,9 @@ class WinDbdOverlayApp:
             api_url=self.config.history_api_url,
             on_update=lambda: self.ui_calls.put(self._on_history_update),
             demo=demo,
+            role_filter=self.config.history_role,
+            stats_period=self.config.stats_period,
+            want_stats=self.config.show_stats,
         )
 
         self._surfaces: dict[str, LayeredOverlaySurface] = {}
@@ -615,6 +627,8 @@ class WinDbdOverlayApp:
         self._in_screen_origin: tuple[int, int] = (0, 0)
         self._map_screen_rect: tuple[int, int, int, int] | None = None
         self._hover_close = False
+        self._settings_hk_sources: set[str] = set()
+        self._global_mod_sources: dict[str, set[str]] = {}
         self._last_tick = time.monotonic()
         self._last_rec_poll = 0.0
         self._last_rec_second = -1
@@ -647,6 +661,16 @@ class WinDbdOverlayApp:
             self.config.show_map and self.config.map_auto_detect
         )
 
+    def _stats_layout(self, scale: float):
+        return build_stats_layout(
+            show_overall=self.config.stats_show_overall,
+            show_survivor=self.config.stats_show_survivor,
+            show_killer=self.config.stats_show_killer,
+            show_session=self.config.stats_show_session,
+            show_recent_roles=self.config.stats_show_recent_roles,
+            scale=scale,
+        )
+
     def _close_hit_rect_local(self) -> tuple[float, float, float, float] | None:
         if self._in_base_layout is None:
             return None
@@ -677,6 +701,9 @@ class WinDbdOverlayApp:
             hist_cells,
             self.config.effective_scale(self.config.history_scale),
             self.config.history_header,
+        )
+        stats_layout = self._stats_layout(
+            self.config.effective_scale(self.config.stats_scale),
         )
         chase_snap = self.chase_state.snapshot()
         chase_layout = build_chase_layout(
@@ -717,6 +744,7 @@ class WinDbdOverlayApp:
         return {
             "input": (int(round(in_layout.window_width)), int(round(in_layout.window_height))),
             "history": (int(round(hist_layout.window_width)), int(round(hist_layout.window_height))),
+            "stats": (int(round(stats_layout.window_width)), int(round(stats_layout.window_height))),
             "chase": (int(round(chase_layout.window_width)), int(round(chase_layout.window_height))),
             "record": (int(round(rec_layout.window_width)), int(round(rec_layout.window_height))),
             "map": (int(round(map_layout.window_width)), int(round(map_layout.window_height))),
@@ -739,7 +767,7 @@ class WinDbdOverlayApp:
         self._surfaces["input"] = LayeredOverlaySurface(
             "entity-tracker-hud-input", on_click=self._on_input_surface_click
         )
-        for key in ("history", "chase", "record", "map"):
+        for key in ("history", "stats", "chase", "record", "map"):
             self._surfaces[key] = LayeredOverlaySurface(f"entity-tracker-hud-{key}")
 
         if sys.platform == "win32":
@@ -754,8 +782,10 @@ class WinDbdOverlayApp:
                     "show_map": self.config.show_map,
                     "show_chase": self.config.show_chase,
                     "show_history": self.config.show_history,
+                    "show_stats": self.config.show_stats,
                     "show_recording": self.config.show_recording,
                 },
+                get_settings_hotkey=lambda: self.config.settings_hotkey,
             )
             self.tray_icon.start()
 
@@ -773,7 +803,7 @@ class WinDbdOverlayApp:
             if self._wants_audio():
                 self.audio_monitor.start()
 
-        if self.config.show_history:
+        if self.config.show_history or self.config.show_stats:
             self.history_poller.start()
 
         if not self.no_settings:
@@ -918,6 +948,23 @@ class WinDbdOverlayApp:
         else:
             self._surfaces["history"].hide()
 
+        # 2b. Entity Tracker Home Stats Board
+        if self.config.show_stats:
+            if self._dirty or not self._surfaces["stats"].visible:
+                s_snap = self.history_poller.stats_snapshot()
+                eff_s = self.config.effective_scale(self.config.stats_scale)
+                base_s = self._stats_layout(1.0)
+                scaled_s = self._stats_layout(eff_s)
+                sr = StatsRenderer(s_snap, self.config, base_s, eff_s)
+                sw, sh = int(round(scaled_s.window_width)), int(round(scaled_s.window_height))
+                sx, sy = resolve_origin(
+                    self.config.stats_anchor, mon.width, mon.height, sw, sh,
+                    self.config.stats_margin, self.config.stats_pos_x, self.config.stats_pos_y,
+                )
+                self._surfaces["stats"].render_and_blit(sr, mon.x + sx, mon.y + sy, sw, sh)
+        else:
+            self._surfaces["stats"].hide()
+
         # 3. Chase stopwatch
         if self.config.show_chase:
             c_snap = self.chase_state.snapshot(now)
@@ -999,7 +1046,9 @@ class WinDbdOverlayApp:
             self._map_screen_rect = None
 
     def _drain_events(self, now: float) -> None:
-        settings_open = bool(self._settings_win is not None and self._settings_win.is_visible())
+        text_focused = bool(
+            self._settings_win is not None and self._settings_win.is_text_entry_focused()
+        )
         while True:
             try:
                 source, action = self.events.get_nowait()
@@ -1014,7 +1063,7 @@ class WinDbdOverlayApp:
                     if (
                         not was_active
                         and self.config.show_map
-                        and not settings_open
+                        and not text_focused
                         and self.map_state.picker_open
                         and (name == "SPACE" or (len(name) == 1 and name.isalnum()))
                     ):
@@ -1065,13 +1114,27 @@ class WinDbdOverlayApp:
             elif kind == "mod":
                 if action[2]:
                     self.state.press_key(action[1], source)
+                    self._global_mod_sources.setdefault(action[1], set()).add(source)
                 else:
                     self.state.release_key(action[1], source)
+                    ms = self._global_mod_sources.get(action[1])
+                    if ms is not None:
+                        ms.discard(source)
+                        if not ms:
+                            self._global_mod_sources.pop(action[1], None)
                 self.chase_state.handle_modifier(action[1], action[2], source)
                 self.record_state.handle_modifier(action[1], action[2], source)
                 self.map_state.handle_modifier(action[1], action[2], source)
             elif kind == "hotkey":
-                if not action[2] or (self.config.show_chase and not settings_open):
+                if action[1] == self.config.settings_hotkey:
+                    if action[2]:
+                        was_down = bool(self._settings_hk_sources)
+                        self._settings_hk_sources.add(source)
+                        if not was_down and not self._global_mod_sources:
+                            self._toggle_settings()
+                    else:
+                        self._settings_hk_sources.discard(source)
+                if not action[2] or self.config.show_chase:
                     out_c = self.chase_state.handle_hotkey(
                         action[1],
                         action[2],
@@ -1083,15 +1146,15 @@ class WinDbdOverlayApp:
                     )
                     if out_c is not None:
                         self._dirty = True
-                if not action[2] or (self.config.show_recording and not settings_open):
+                if not action[2] or self.config.show_recording:
                     rec_act = self.record_state.handle_hotkey(
                         action[1], action[2], source, toggle_key=self.config.record_toggle_key
                     )
                     if rec_act is not None:
                         self._toggle_recording(rec_act)
                         self._dirty = True
-                if not action[2] or (self.config.show_map and not settings_open):
-                    if action[2] and action[1] == self.config.map_mode_cycle_key:
+                if not action[2] or self.config.show_map:
+                    if action[2] and action[1] == self.config.map_mode_cycle_key and not self._global_mod_sources:
                         modes = ("box", "clock", "minimal")
                         cur = modes.index(self.config.map_display_mode) if self.config.map_display_mode in modes else 0
                         self.config.map_display_mode = modes[(cur + 1) % len(modes)]
@@ -1103,7 +1166,7 @@ class WinDbdOverlayApp:
                         if out_m is not None:
                             self._dirty = True
             elif kind == "numpad":
-                if self.config.show_map and not settings_open:
+                if self.config.show_map and not text_focused:
                     out = self.map_state.handle_numpad(action[1], now)
                     if out == "rescan":
                         self._trigger_single_ocr()
@@ -1112,7 +1175,7 @@ class WinDbdOverlayApp:
                         if self._settings_win is not None:
                             self._settings_win.refresh_map_preview()
             elif kind == "picker_key":
-                if self.config.show_map and not settings_open and self.map_state.picker_open:
+                if self.config.show_map and not text_focused and self.map_state.picker_open:
                     if self.map_state.handle_picker_input(action[1], now):
                         self._dirty = True
                         if self._settings_win is not None:
@@ -1216,19 +1279,31 @@ class WinDbdOverlayApp:
                 if self._settings_win is not None:
                     self._settings_win.refresh_map_preview()
         elif manual and self._settings_win is not None:
-            self._settings_win.refresh_map_preview(
-                "No trial map banner detected in lower-third scan region"
-            )
+            diag = get_last_ocr_diagnostic()
+            clean_raw = " ".join((raw or "").split())
+            if diag:
+                msg = diag
+            elif clean_raw:
+                msg = f"No map matched (OCR read: '{clean_raw[:54]}')"
+            else:
+                msg = "No trial map banner detected in lower-third scan region"
+            self._settings_win.refresh_map_preview(msg)
 
     def _on_save_token(self, raw_token: str) -> tuple[bool, str]:
         if not store_api_token(raw_token):
             return False, "Windows Credential Manager unavailable (fallback: ENTITY_TRACKER_TOKEN)."
         clean = load_api_token()
-        if clean and not self.config.show_history:
+        if clean and not self.config.show_history and not self.config.show_stats:
             self.config.show_history = True
-        if self.config.show_history:
+        if self.config.show_history or self.config.show_stats:
             self.history_poller.start()
-        self.history_poller.configure(token=clean)
+        self.history_poller.configure(
+            token=clean,
+            limit=self.config.history_limit,
+            role_filter=self.config.history_role,
+            stats_period=self.config.stats_period,
+            want_stats=self.config.show_stats,
+        )
         self._save_now()
         if clean:
             return True, "Saved to Windows Credential Manager · Loading matches…"
@@ -1251,10 +1326,17 @@ class WinDbdOverlayApp:
         self._dirty = True
 
     def _on_settings_change(self, field: str) -> None:
-        if field == "record_auto_start":
+        if field == "settings_hotkey":
+            self._settings_hk_sources.clear()
+        elif field == "record_auto_start":
             self.audio_monitor.set_start_mode(self.config.record_auto_start)
-        elif field == "history_limit":
-            self.history_poller.configure(limit=self.config.history_limit)
+        elif field in ("history_limit", "history_role", "stats_period", "show_stats", "show_history", "reset"):
+            self.history_poller.configure(
+                limit=self.config.history_limit,
+                role_filter=self.config.history_role,
+                stats_period=self.config.stats_period,
+                want_stats=self.config.show_stats,
+            )
         self._save_now()
 
     def _save_now(self) -> None:
@@ -1266,11 +1348,26 @@ class WinDbdOverlayApp:
             self.audio_monitor.start()
         else:
             self.audio_monitor.stop()
-        if self.config.show_history:
+        if self.config.show_history or self.config.show_stats:
             self.history_poller.start()
-            self.history_poller.configure(limit=self.config.history_limit)
+            self.history_poller.configure(
+                limit=self.config.history_limit,
+                role_filter=self.config.history_role,
+                stats_period=self.config.stats_period,
+                want_stats=self.config.show_stats,
+            )
         self.map_state.set_include_custom_variants(self.config.map_custom_variants)
         self._dirty = True
+
+    def _toggle_settings(self) -> None:
+        if (
+            self._settings_win is not None
+            and self._settings_win.is_visible()
+            and self._settings_win.is_focused()
+        ):
+            self._settings_win.hide()
+            return
+        self._open_settings()
 
     def _open_settings(self) -> None:
         if self._root is None:
@@ -1366,6 +1463,8 @@ def main(argv: list[str] | None = None) -> int:
         config.show_m5 = False
     if args.history:
         config.show_history = True
+    if args.stats:
+        config.show_stats = True
     if args.history_palette is not None:
         config.history_palette = args.history_palette
     if args.chase:

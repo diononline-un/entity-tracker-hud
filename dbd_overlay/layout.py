@@ -67,6 +67,19 @@ class HistoryLayout:
 
 
 @dataclass(frozen=True)
+class StatsLayout:
+    scale: float
+    card_width: float
+    card_height: float
+    window_width: float
+    window_height: float
+    card_keys: tuple[str, ...]
+    card_rects: tuple[Rect, ...]
+    survivor_strip_rect: Rect | None
+    killer_strip_rect: Rect | None
+
+
+@dataclass(frozen=True)
 class ChaseLayout:
     scale: float
     card_width: float
@@ -443,6 +456,87 @@ def build_history_layout(
         cell_y=cell_y,
         cell_size=cell_size,
         header_y=header_y,
+    )
+
+
+STATS_PAD = 7.0
+STATS_GAP = 4.0
+STATS_CARD_W = 104.0
+STATS_CARD_H = 50.0
+STATS_STRIP_H = 38.0
+STATS_MIN_INNER_W = 296.0
+
+
+def build_stats_layout(
+    *,
+    show_overall: bool = True,
+    show_survivor: bool = True,
+    show_killer: bool = True,
+    show_session: bool = False,
+    show_recent_roles: bool = True,
+    scale: float = 1.0,
+) -> StatsLayout:
+    """Build a 0 px Seamless Tiling layout for Entity Tracker Home Stats & recent role form."""
+    keys: list[str] = []
+    if show_overall:
+        keys.append("overall")
+    if show_survivor:
+        keys.append("survivor")
+    if show_killer:
+        keys.append("killer")
+    if show_session:
+        keys.append("session")
+    if not keys and not show_recent_roles:
+        keys.append("overall")
+
+    count = len(keys)
+    raw_top_w = count * STATS_CARD_W + max(0, count - 1) * STATS_GAP if count > 0 else 0.0
+    inner_w = max(raw_top_w, STATS_MIN_INNER_W) if show_recent_roles else max(raw_top_w, STATS_CARD_W)
+
+    y = STATS_PAD
+    card_rects: list[Rect] = []
+    if count > 0:
+        tile_w = (inner_w - max(0, count - 1) * STATS_GAP) / float(count)
+        for idx in range(count):
+            cx = STATS_PAD + idx * (tile_w + STATS_GAP)
+            card_rects.append(Rect(cx, y, tile_w, STATS_CARD_H))
+        y += STATS_CARD_H
+
+    surv_strip: Rect | None = None
+    kill_strip: Rect | None = None
+    if show_recent_roles:
+        if count > 0:
+            y += STATS_GAP
+        half_w = (inner_w - STATS_GAP) / 2.0
+        surv_strip = Rect(STATS_PAD, y, half_w, STATS_STRIP_H)
+        kill_strip = Rect(STATS_PAD + half_w + STATS_GAP, y, half_w, STATS_STRIP_H)
+        y += STATS_STRIP_H
+
+    card_width = inner_w + STATS_PAD * 2.0
+    card_height = y + STATS_PAD
+
+    if scale != 1.0:
+        def scaled(rect: Rect) -> Rect:
+            return Rect(rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale)
+
+        card_rects = [scaled(r) for r in card_rects]
+        if surv_strip is not None:
+            surv_strip = scaled(surv_strip)
+        if kill_strip is not None:
+            kill_strip = scaled(kill_strip)
+        card_width *= scale
+        card_height *= scale
+
+    return StatsLayout(
+        scale=scale,
+        card_width=card_width,
+        card_height=card_height,
+        window_width=card_width + SHADOW * 2 * scale,
+        window_height=card_height + SHADOW * 2 * scale,
+        card_keys=tuple(keys),
+        card_rects=tuple(card_rects),
+        survivor_strip_rect=surv_strip,
+        killer_strip_rect=kill_strip,
     )
 
 

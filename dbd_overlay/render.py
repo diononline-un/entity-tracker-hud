@@ -23,7 +23,7 @@ except (ImportError, ValueError):
 from .chase import ChaseSnapshot, format_duration
 from .colors import RGBA, mix_rgba, parse_hex_color
 from .config import Config
-from .history import HistoryCell, HistorySnapshot
+from .history import HistoryCell, HistorySnapshot, HomeStatsSnapshot, StreakInfo
 from .layout import (
     ChaseLayout,
     GamepadLayout,
@@ -33,6 +33,7 @@ from .layout import (
     RecordLayout,
     Rect,
     SHADOW,
+    StatsLayout,
 )
 from .map_callout import (
     CalloutDef,
@@ -1064,7 +1065,14 @@ class HistoryRenderer:
     def _draw_header(self, cr: cairo.Context, center_y: float) -> None:
         snap = self.snapshot
         draws_part = f"{snap.draws}–" if snap.draws > 0 else ""
-        head = f"Recent form · {snap.wins}–{draws_part}{snap.losses} · last {len(snap.cells)}, newest left"
+        role_tag = (
+            "Recent survivor form"
+            if self.config.history_role == "survivor"
+            else "Recent killer form"
+            if self.config.history_role == "killer"
+            else "Recent form"
+        )
+        head = f"{role_tag} · {snap.wins}–{draws_part}{snap.losses} · last {len(snap.cells)}, newest left"
         w_used = self._draw_label(cr, head, 8.0, center_y, 8.4, (0.96, 0.96, 0.98, 0.92), bold=True)
         sub = "line = new day · cut corner = lost" + (" · grey = draw" if snap.draws > 0 else "")
         if 8.0 + w_used + 10.0 < self.layout.card_width - 140.0:
@@ -1093,6 +1101,400 @@ class HistoryRenderer:
             align="left",
             drop_shadow=self.config.panel_alpha <= 0.05,
         )
+
+
+_PERIOD_BADGES: dict[str, str] = {
+    "all": "ALL",
+    "today": "TODAY",
+    "week": "WEEK",
+    "last-week": "LAST WK",
+    "month": "MONTH",
+}
+
+
+class StatsRenderer:
+    """Entity Tracker DESIGN.md v1.21 Home Stats Board (Current / High / Low + Recent Role Form)."""
+
+    def __init__(self, snapshot: HomeStatsSnapshot, config: Config, layout: StatsLayout, scale: float) -> None:
+        self.snapshot = snapshot
+        self.config = config
+        self.layout = layout
+        self.scale = scale
+
+    def draw(self, area, cr: cairo.Context, width: int, height: int) -> None:
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        cr.save()
+        cr.scale(self.scale, self.scale)
+        cr.translate(SHADOW, SHADOW)
+        _draw_glass_panel(cr, self.layout.card_width, self.layout.card_height, self.config.panel_alpha)
+
+        if not self.snapshot.has_token:
+            hint = self.snapshot.status or "Save API token in Settings"
+            _draw_layout_text(
+                cr,
+                f"Entity Tracker Stats · {hint}",
+                self.layout.card_width / 2.0,
+                self.layout.card_height / 2.0,
+                8.2,
+                (0.871, 0.871, 0.890, 0.88),
+                font_family=self.config.font,
+                bold=False,
+                align="center",
+                drop_shadow=self.config.panel_alpha <= 0.05,
+            )
+            cr.restore()
+            return
+
+        for key, rect in zip(self.layout.card_keys, self.layout.card_rects):
+            if key == "session":
+                self._draw_session_card(cr, rect)
+            else:
+                self._draw_streak_card(cr, key, rect)
+
+        if self.layout.survivor_strip_rect is not None:
+            self._draw_role_strip(cr, "survivor", self.snapshot.recent_survivor, self.layout.survivor_strip_rect)
+        if self.layout.killer_strip_rect is not None:
+            self._draw_role_strip(cr, "killer", self.snapshot.recent_killer, self.layout.killer_strip_rect)
+
+        cr.restore()
+
+    def _draw_tile_frame(self, cr: cairo.Context, rect: Rect, top_accent: RGBA | None = None, left_accent: RGBA | None = None) -> None:
+        cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+        cr.set_source_rgba(0.067, 0.067, 0.078, 0.90)  # --panel #111114
+        cr.fill_preserve()
+        cr.set_source_rgba(0.149, 0.149, 0.173, 0.96)  # --border #26262c
+        cr.set_line_width(0.9)
+        cr.stroke()
+        if top_accent is not None:
+            cr.rectangle(rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, 2.0)
+            cr.set_source_rgba(*top_accent)
+            cr.fill()
+        if left_accent is not None:
+            cr.rectangle(rect.x + 0.5, rect.y + 0.5, 2.0, rect.h - 1.0)
+            cr.set_source_rgba(*left_accent)
+            cr.fill()
+
+    def _draw_streak_card(self, cr: cairo.Context, key: str, rect: Rect) -> None:
+        snap = self.snapshot
+        if key == "survivor":
+            st: StreakInfo = snap.survivor_streak
+            title = "SURVIVOR"
+            neutral_accent: RGBA = (0.498, 0.698, 1.000, 0.92)
+            right_badge = (
+                f"{round(snap.survivor.rate_pct)}%"
+                if snap.survivor.rate_pct is not None
+                else "—"
+            )
+            right_color: RGBA = (0.498, 0.698, 1.000, 0.95)
+        elif key == "killer":
+            st = snap.killer_streak
+            title = "KILLER"
+            neutral_accent = (1.000, 0.200, 0.294, 0.92)
+            right_badge = (
+                f"{round(snap.killer.rate_pct)}%"
+                if snap.killer.rate_pct is not None
+                else "—"
+            )
+            right_color = (1.000, 0.420, 0.463, 0.95)
+        else:
+            st = snap.overall
+            title = "OVERALL"
+            neutral_accent = (0.941, 0.698, 0.263, 0.92)
+            right_badge = _PERIOD_BADGES.get(snap.period, "ALL")
+            right_color = (0.616, 0.616, 0.663, 0.90)
+
+        if st.current > 0 and st.current_type == "win":
+            stripe_col: RGBA = (0.310, 0.816, 0.541, 0.96)
+            val_text = f"{st.current}W"
+            val_col: RGBA = (0.310, 0.816, 0.541, 0.98)
+            sub_text = "WIN RUN"
+        elif st.current > 0 and st.current_type == "loss":
+            stripe_col = (1.000, 0.420, 0.463, 0.96)
+            val_text = f"{st.current}L"
+            val_col = (1.000, 0.420, 0.463, 0.98)
+            sub_text = "LOSS RUN"
+        else:
+            stripe_col = neutral_accent
+            val_text = "0"
+            val_col = (0.871, 0.871, 0.890, 0.86)
+            sub_text = "EVEN"
+
+        self._draw_tile_frame(cr, rect, top_accent=stripe_col)
+
+        # Row 1: role icon + uppercase label + right badge
+        head_y = rect.y + 10.5
+        if key in ("survivor", "killer"):
+            _draw_role_mark(cr, key, rect.x + 10.5, head_y, 8.6, neutral_accent)
+        else:
+            cr.save()
+            cr.translate(rect.x + 10.0, head_y)
+            cr.rotate(math.pi / 4.0)
+            cr.rectangle(-2.5, -2.5, 5.0, 5.0)
+            cr.set_source_rgba(*neutral_accent)
+            cr.fill()
+            cr.restore()
+
+        _draw_layout_text(
+            cr,
+            title,
+            rect.x + 17.5,
+            head_y,
+            6.1,
+            (0.616, 0.616, 0.663, 0.95),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+        )
+        _draw_layout_text(
+            cr,
+            right_badge,
+            rect.x + rect.w - 6.5,
+            head_y,
+            6.1,
+            right_color,
+            font_family=self.config.font,
+            bold=True,
+            align="right",
+            tabular=True,
+        )
+
+        # Row 2: big current streak figure + compact descriptor
+        num_y = rect.y + 25.0
+        num_w = _draw_layout_text(
+            cr,
+            val_text,
+            rect.x + 7.0,
+            num_y,
+            13.0,
+            val_col,
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+            tabular=True,
+        )
+        if rect.w - (num_w + 18.0) >= 34.0:
+            _draw_layout_text(
+                cr,
+                sub_text,
+                rect.x + 7.0 + num_w + 5.0,
+                num_y + 2.0,
+                5.5,
+                (0.616, 0.616, 0.663, 0.85),
+                font_family=self.config.font,
+                bold=True,
+                align="left",
+            )
+
+        # Row 3: inner hairline + HIGH / LOW streak bounds
+        sep_y = rect.y + 34.5
+        cr.set_source_rgba(0.149, 0.149, 0.173, 0.82)
+        cr.set_line_width(0.8)
+        cr.move_to(rect.x + 5.0, sep_y)
+        cr.line_to(rect.x + rect.w - 5.0, sep_y)
+        cr.stroke()
+
+        foot_y = rect.y + 42.2
+        _draw_layout_text(
+            cr,
+            f"HIGH {st.best}",
+            rect.x + 7.0,
+            foot_y,
+            6.0,
+            (0.310, 0.816, 0.541, 0.92),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+            tabular=True,
+        )
+        _draw_layout_text(
+            cr,
+            f"LOW {st.worst}",
+            rect.x + rect.w - 7.0,
+            foot_y,
+            6.0,
+            (1.000, 0.420, 0.463, 0.92),
+            font_family=self.config.font,
+            bold=True,
+            align="right",
+            tabular=True,
+        )
+
+    def _draw_session_card(self, cr: cairo.Context, rect: Rect) -> None:
+        snap = self.snapshot
+        w, d, l = snap.today_wins, snap.today_draws, snap.today_losses
+        total = w + d + l
+        if w > l:
+            accent: RGBA = (0.310, 0.816, 0.541, 0.96)
+        elif l > w:
+            accent = (1.000, 0.420, 0.463, 0.96)
+        else:
+            accent = (0.941, 0.698, 0.263, 0.92)
+
+        self._draw_tile_frame(cr, rect, top_accent=accent)
+
+        head_y = rect.y + 10.5
+        cr.rectangle(rect.x + 7.5, head_y - 2.3, 4.6, 4.6)
+        cr.set_source_rgba(*accent)
+        cr.fill()
+        _draw_layout_text(
+            cr,
+            "TODAY",
+            rect.x + 16.0,
+            head_y,
+            6.1,
+            (0.616, 0.616, 0.663, 0.95),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+        )
+        _draw_layout_text(
+            cr,
+            f"{total}G",
+            rect.x + rect.w - 6.5,
+            head_y,
+            6.1,
+            (0.616, 0.616, 0.663, 0.90),
+            font_family=self.config.font,
+            bold=True,
+            align="right",
+            tabular=True,
+        )
+
+        rec_text = f"{w}–{d}–{l}" if d > 0 else f"{w}–{l}"
+        _draw_layout_text(
+            cr,
+            rec_text,
+            rect.x + 7.0,
+            rect.y + 25.0,
+            11.8 if d > 0 else 13.0,
+            accent if total > 0 else (0.871, 0.871, 0.890, 0.80),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+            tabular=True,
+        )
+
+        sep_y = rect.y + 34.5
+        cr.set_source_rgba(0.149, 0.149, 0.173, 0.82)
+        cr.set_line_width(0.8)
+        cr.move_to(rect.x + 5.0, sep_y)
+        cr.line_to(rect.x + rect.w - 5.0, sep_y)
+        cr.stroke()
+
+        foot_y = rect.y + 42.2
+        _draw_layout_text(
+            cr,
+            f"BEST {snap.today_best_run}",
+            rect.x + 7.0,
+            foot_y,
+            6.0,
+            (0.310, 0.816, 0.541, 0.92),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+            tabular=True,
+        )
+        _draw_layout_text(
+            cr,
+            "SESSION",
+            rect.x + rect.w - 7.0,
+            foot_y,
+            5.8,
+            (0.616, 0.616, 0.663, 0.82),
+            font_family=self.config.font,
+            bold=True,
+            align="right",
+        )
+
+    def _draw_role_strip(
+        self,
+        cr: cairo.Context,
+        role: str,
+        cells: tuple[HistoryCell, ...],
+        rect: Rect,
+    ) -> None:
+        is_surv = role == "survivor"
+        accent: RGBA = (0.498, 0.698, 1.000, 0.95) if is_surv else (1.000, 0.200, 0.294, 0.95)
+        self._draw_tile_frame(cr, rect, left_accent=accent)
+
+        head_y = rect.y + 9.8
+        _draw_role_mark(cr, role, rect.x + 11.5, head_y, 8.2, accent)
+        _draw_layout_text(
+            cr,
+            "RECENT SURVIVOR" if is_surv else "RECENT KILLER",
+            rect.x + 18.5,
+            head_y,
+            5.9,
+            (0.871, 0.871, 0.890, 0.94),
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+        )
+
+        wins = sum(1 for c in cells if c.result == "win")
+        draws = sum(1 for c in cells if c.result == "draw")
+        losses = sum(1 for c in cells if c.result == "loss")
+        rec_lbl = f"{wins}–{draws}–{losses}" if draws > 0 else f"{wins}–{losses}" if cells else "—"
+        _draw_layout_text(
+            cr,
+            rec_lbl,
+            rect.x + rect.w - 6.5,
+            head_y,
+            6.1,
+            (0.616, 0.616, 0.663, 0.92),
+            font_family=self.config.font,
+            bold=True,
+            align="right",
+            tabular=True,
+        )
+
+        strip_y = rect.y + 18.0
+        cell_sz = 13.5
+        gap = 2.5
+        if not cells:
+            _draw_layout_text(
+                cr,
+                "No recent trials",
+                rect.x + 9.0,
+                strip_y + cell_sz / 2.0,
+                6.2,
+                (0.616, 0.616, 0.663, 0.72),
+                font_family=self.config.font,
+                bold=False,
+                align="left",
+            )
+            return
+
+        palette = HISTORY_PALETTES.get(self.config.history_palette, HISTORY_PALETTES["website"])
+        avail_w = rect.w - 15.0
+        max_cells = max(1, min(len(cells), int((avail_w + gap) // (cell_sz + gap))))
+        cx = rect.x + 8.5
+        for cell in cells[:max_cells]:
+            fill, fg, border = palette.get(cell.result, palette["loss"])
+            cut = cell.result == "loss"
+            _cell_path(cr, cx, strip_y, cell_sz, cell_sz, 0.0, cut)
+            cr.set_source_rgba(*fill)
+            if border is not None:
+                cr.fill_preserve()
+                cr.set_source_rgba(*border)
+                cr.set_line_width(0.8)
+                cr.stroke()
+            else:
+                cr.fill()
+            _draw_role_mark(
+                cr,
+                cell.role,
+                cx + cell_sz / 2.0,
+                strip_y + cell_sz / 2.0,
+                cell_sz * 0.70,
+                fg,
+            )
+            cx += cell_sz + gap
+
 
 
 class ChaseRenderer:

@@ -19,6 +19,7 @@ hiddenimports = [
     "mss.windows",
     "pycaw",
     "pycaw.pycaw",
+    "psutil",
     "comtypes",
     "comtypes.client",
     "keyring",
@@ -27,7 +28,7 @@ hiddenimports = [
     "win32timezone",
 ]
 
-for pkg in ("cairo", "PIL", "winocr"):
+for pkg in ("cairo", "PIL", "winocr", "winsdk"):
     try:
         pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)
         datas += pkg_datas

@@ -70,6 +70,20 @@ INPUT_MODE_LABELS: tuple[str, ...] = (
     "PlayStation Controller",
 )
 
+HISTORY_ROLE_LABELS: tuple[str, ...] = (
+    "All trials (Survivor + Killer)",
+    "Survivor only",
+    "Killer only",
+)
+
+STATS_PERIOD_LABELS: tuple[str, ...] = (
+    "All time",
+    "Today",
+    "This week",
+    "Last week",
+    "This month",
+)
+
 TAB_DEFS: tuple[tuple[str, str], ...] = (
     ("layout", "Layout"),
     ("recording", "Recording"),
@@ -82,6 +96,7 @@ TAB_DEFS: tuple[tuple[str, str], ...] = (
 OVERLAY_ITEMS: tuple[tuple[str, str, tuple[float, float, float]], ...] = (
     ("input", "Input", (0.969, 0.969, 0.976)),     # --text-bright
     ("history", "Form", (0.498, 0.698, 1.000)),    # --survivor #7fb2ff
+    ("stats", "Stats", (0.941, 0.698, 0.263)),     # --corrected #f0b243
     ("chase", "Chase", (0.710, 0.549, 1.000)),     # --hub-tracker #b58cff
     ("record", "REC", (1.000, 0.200, 0.294)),      # --blood #ff334b
     ("map", "Map", (0.173, 0.812, 0.722)),         # --hub-learn #2ccfb8
@@ -90,6 +105,7 @@ OVERLAY_ITEMS: tuple[tuple[str, str, tuple[float, float, float]], ...] = (
 OVERLAY_TOGGLE_FIELDS: dict[str, str] = {
     "input": "show_input",
     "history": "show_history",
+    "stats": "show_stats",
     "chase": "show_chase",
     "record": "show_recording",
     "map": "show_map",
@@ -198,6 +214,8 @@ def item_enabled(config: Config, item_id: str) -> bool:
         return config.show_input
     if item_id == "history":
         return config.show_history
+    if item_id == "stats":
+        return config.show_stats
     if item_id == "chase":
         return config.show_chase
     if item_id == "record":
@@ -210,6 +228,8 @@ def item_enabled(config: Config, item_id: str) -> bool:
 def get_item_scale(config: Config, item_id: str) -> float:
     if item_id == "history":
         return config.history_scale
+    if item_id == "stats":
+        return config.stats_scale
     if item_id == "chase":
         return config.chase_scale
     if item_id == "record":
@@ -223,6 +243,9 @@ def set_item_scale(config: Config, item_id: str, value: float) -> str:
     if item_id == "history":
         config.history_scale = value
         return "history_scale"
+    if item_id == "stats":
+        config.stats_scale = value
+        return "stats_scale"
     if item_id == "chase":
         config.chase_scale = value
         return "chase_scale"
@@ -258,6 +281,17 @@ def item_origin(
             config.history_margin,
             config.history_pos_x,
             config.history_pos_y,
+        )
+    if item_id == "stats":
+        return resolve_origin(
+            config.stats_anchor,
+            mon_w,
+            mon_h,
+            win_w,
+            win_h,
+            config.stats_margin,
+            config.stats_pos_x,
+            config.stats_pos_y,
         )
     if item_id == "chase":
         return resolve_origin(
@@ -298,6 +332,8 @@ def set_item_ratios(config: Config, item_id: str, rx: float, ry: float) -> None:
         config.pos_x, config.pos_y = rx, ry
     elif item_id == "history":
         config.history_pos_x, config.history_pos_y = rx, ry
+    elif item_id == "stats":
+        config.stats_pos_x, config.stats_pos_y = rx, ry
     elif item_id == "chase":
         config.chase_pos_x, config.chase_pos_y = rx, ry
     elif item_id == "record":

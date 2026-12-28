@@ -34,6 +34,9 @@ show_scroll = true
 # CTRL = "C"
 # E = "M4"
 
+# Global shortcut to show/hide the Settings window from anywhere (F1-F12)
+settings_hotkey = "F8"
+
 # Optional Entity Tracker match-history overlay (API token is stored in the system keyring)
 show_history = false
 history_anchor = "top-left"
@@ -42,7 +45,20 @@ history_margin = 16
 history_limit = 20
 history_palette = "website" # website, mono, cvd
 history_header = false
+history_role = "all" # all, survivor, killer
 history_api_url = "https://api.entity-tracker.com"
+
+# Optional Entity Tracker Home Stats Board (current/highest/lowest streaks + recent Killer/Survivor form)
+show_stats = false
+stats_anchor = "top-left"
+stats_scale = 1.0
+stats_margin = 16
+stats_period = "all" # all, today, week, last-week, month
+stats_show_overall = true
+stats_show_survivor = true
+stats_show_killer = true
+stats_show_recent_roles = true
+stats_show_session = false
 
 # Optional manual Chase Timer overlay controlled via global F-keys
 show_chase = false

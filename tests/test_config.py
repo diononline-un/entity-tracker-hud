@@ -180,6 +180,47 @@ class ConfigTests(unittest.TestCase):
             path.write_text('input_mode = "atari"\n', encoding="utf-8")
             self.assertEqual(load_config(path).input_mode, "kbm")
 
+    def test_settings_hotkey_and_stats_fields_roundtrip_and_fallback(self):
+        defaults = Config()
+        self.assertEqual(defaults.settings_hotkey, "F8")
+        self.assertEqual(defaults.history_role, "all")
+        self.assertFalse(defaults.show_stats)
+        self.assertEqual(defaults.stats_period, "all")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            cfg = Config(
+                settings_hotkey="F7",
+                history_role="survivor",
+                show_stats=True,
+                stats_anchor="bottom-center",
+                stats_scale=1.3,
+                stats_margin=22,
+                stats_pos_x=0.18,
+                stats_pos_y=0.42,
+                stats_period="week",
+                stats_show_overall=False,
+                stats_show_survivor=True,
+                stats_show_killer=True,
+                stats_show_recent_roles=True,
+                stats_show_session=True,
+            )
+            save_config(path, cfg)
+            loaded = load_config(path)
+            self.assertEqual(loaded, cfg)
+
+            path.write_text(
+                'settings_hotkey = "F99"\nhistory_role = "spectator"\n'
+                'stats_anchor = "mars"\nstats_period = "decade"\nstats_scale = 9.0\n',
+                encoding="utf-8",
+            )
+            fallback = load_config(path)
+            self.assertEqual(fallback.settings_hotkey, "F8")
+            self.assertEqual(fallback.history_role, "all")
+            self.assertEqual(fallback.stats_anchor, "top-left")
+            self.assertEqual(fallback.stats_period, "all")
+            self.assertEqual(fallback.stats_scale, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

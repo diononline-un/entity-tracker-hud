@@ -570,11 +570,13 @@ class LinuxTrayIcon:
         on_toggle_overlay,
         on_quit,
         get_toggles,
+        get_settings_hotkey=None,
     ) -> None:
         self._on_open_settings = on_open_settings
         self._on_toggle_overlay = on_toggle_overlay
         self._on_quit = on_quit
         self._get_toggles = get_toggles
+        self._get_settings_hotkey = get_settings_hotkey
         self._bus = None
         self._sni_reg_id = 0
         self._menu_reg_id = 0
@@ -705,9 +707,10 @@ class LinuxTrayIcon:
         if prop_name == "Menu":
             return GLib.Variant("o", "/MenuBar")
         if prop_name == "ToolTip":
+            hk = (self._get_settings_hotkey() if self._get_settings_hotkey is not None else "F8") or "F8"
             return GLib.Variant(
                 "(sa(iiay)ss)",
-                (self._icon_name(), [], "Entity Tracker HUD", "Click to open Settings · Right-click for menu"),
+                (self._icon_name(), [], "Entity Tracker HUD", f"Click or press {hk} for Settings · Right-click for menu"),
             )
         return None
 
@@ -718,13 +721,15 @@ class LinuxTrayIcon:
 
     def _menu_items(self) -> list[tuple[int, dict]]:
         toggles = self._get_toggles()
+        hk = (self._get_settings_hotkey() if self._get_settings_hotkey is not None else "F8") or "F8"
         return [
-            (1, {"label": "Open Settings", "enabled": True, "visible": True}),
+            (1, {"label": f"Open Settings ({hk})", "enabled": True, "visible": True}),
             (2, {"type": "separator", "visible": True}),
             (3, {"label": "Input & Mouse HUD", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_input", True) else 0, "enabled": True, "visible": True}),
             (4, {"label": "Callout Map Overlay", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_map", False) else 0, "enabled": True, "visible": True}),
             (5, {"label": "Chase Timer", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_chase", False) else 0, "enabled": True, "visible": True}),
             (6, {"label": "Recent Form Strip", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_history", False) else 0, "enabled": True, "visible": True}),
+            (10, {"label": "Home Stats Board", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_stats", False) else 0, "enabled": True, "visible": True}),
             (7, {"label": "Recording Badge", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_recording", False) else 0, "enabled": True, "visible": True}),
             (8, {"type": "separator", "visible": True}),
             (9, {"label": "Quit Entity Tracker HUD", "enabled": True, "visible": True}),
@@ -812,6 +817,8 @@ class LinuxTrayIcon:
             self._on_toggle_overlay("show_chase")
         elif item_id == 6:
             self._on_toggle_overlay("show_history")
+        elif item_id == 10:
+            self._on_toggle_overlay("show_stats")
         elif item_id == 7:
             self._on_toggle_overlay("show_recording")
         elif item_id == 9:

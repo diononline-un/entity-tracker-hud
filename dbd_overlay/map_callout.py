@@ -590,12 +590,12 @@ def preprocess_banner_png_for_ocr(
                 mask_arr[i] = 0
             else:
                 mask_arr[i] = 255
-        mask_img = Image.frombytes("L", work.size, bytes(mask_arr))
+        mask_img = Image.frombytes("L", work.size, bytes(mask_arr)).convert("RGB")
         buf1 = io.BytesIO()
         mask_img.save(buf1, format="PNG")
 
-        # Pass 2: high-contrast inverted grayscale fallback (handles bright snowy maps like Ormond)
-        gray = ImageOps.autocontrast(ImageOps.invert(work.convert("L")), cutoff=2)
+        # Pass 2: high-contrast inverted grayscale saved as RGB (WinRT OCR compatible)
+        gray = ImageOps.autocontrast(ImageOps.invert(work.convert("L")), cutoff=2).convert("RGB")
         buf2 = io.BytesIO()
         gray.save(buf2, format="PNG")
         return buf1.getvalue(), buf2.getvalue()
@@ -667,6 +667,64 @@ def preprocess_banner_png_for_ocr(
         return buf1.getvalue(), buf2.getvalue()
     except Exception:
         return png_bytes, png_bytes
+
+
+def prepare_raw_banner_png_for_ocr(
+    png_bytes: bytes,
+    *,
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
+) -> bytes:
+    """Mask self-overlay rectangles and upscale small crops while keeping original RGB contrast.
+
+    Useful as a secondary OCR pass on Windows/Linux when HDR, custom Reshade/brightness, or
+    faded transition frames lower white-text luminance below the strict binary mask threshold.
+    """
+    if not png_bytes:
+        return b""
+    try:
+        import io
+        from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        if exclude_rects:
+            draw = ImageDraw.Draw(img)
+            for rx, ry, rw, rh in exclude_rects:
+                draw.rectangle((rx, ry, rx + rw, ry + rh), fill=(0, 0, 0))
+        w, h = img.size
+        if w < 1100:
+            resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", 3)
+            img = img.resize((w * 2, h * 2), resample=resample)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        pass
+
+    try:
+        import io
+        import cairo
+
+        src = cairo.ImageSurface.create_from_png(io.BytesIO(png_bytes))
+        sw, sh = src.get_width(), src.get_height()
+        if sw <= 0 or sh <= 0:
+            return png_bytes
+        scale = 2 if sw < 1100 else 1
+        work = cairo.ImageSurface(cairo.FORMAT_ARGB32, sw * scale, sh * scale)
+        cr = cairo.Context(work)
+        cr.scale(float(scale), float(scale))
+        cr.set_source_surface(src, 0.0, 0.0)
+        cr.paint()
+        if exclude_rects:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 1.0)
+            for rx, ry, rw, rh in exclude_rects:
+                cr.rectangle(float(rx), float(ry), float(rw), float(rh))
+                cr.fill()
+        work.flush()
+        buf = io.BytesIO()
+        work.write_to_png(buf)
+        return buf.getvalue()
+    except Exception:
+        return png_bytes
 
 
 def _norm_phrase(text: str) -> str:

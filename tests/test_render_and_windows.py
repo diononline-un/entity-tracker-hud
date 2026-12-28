@@ -13,15 +13,22 @@ import cairo
 from dbd_overlay import render as render_mod
 from dbd_overlay.chase import ChaseState
 from dbd_overlay.config import Config
-from dbd_overlay.history import demo_cells, HistorySnapshot
+from dbd_overlay.history import HomeStatsSnapshot, HistorySnapshot, demo_cells, demo_home_stats
 from dbd_overlay.layout import (
     build_chase_layout,
     build_history_layout,
     build_layout,
     build_map_layout,
     build_record_layout,
+    build_stats_layout,
 )
-from dbd_overlay.map_callout import MapCalloutState, load_map_catalog
+from dbd_overlay.map_callout import (
+    MapCalloutState,
+    load_map_catalog,
+    match_ocr_banner,
+    prepare_raw_banner_png_for_ocr,
+    preprocess_banner_png_for_ocr,
+)
 from dbd_overlay.obs_recorder import (
     ObsRecorder,
     compute_obs_v5_auth,
@@ -34,6 +41,8 @@ from dbd_overlay.platform_windows import (
     RI_MOUSE_BUTTON_4_DOWN,
     RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_WHEEL,
+    _build_ps_winrt_ocr_script,
+    _run_ps_winrt_ocr_batch,
     decode_win_raw_key,
     decode_win_raw_mouse,
     peak_to_dbfs,
@@ -45,6 +54,7 @@ from dbd_overlay.render import (
     MapCalloutRenderer,
     OverlayRenderer,
     RecordRenderer,
+    StatsRenderer,
 )
 from dbd_overlay.state import OverlayState
 
@@ -149,7 +159,7 @@ class HeadlessCairoRenderTests(unittest.TestCase):
         self.assertGreater(fg_deep[0], 0.9)
 
     def test_pure_cairo_text_fallback_renders_all_five_overlays_for_windows(self):
-        cfg = Config(history_header=True, show_map=True)
+        cfg = Config(history_header=True, show_map=True, show_stats=True, stats_show_session=True)
         prev = render_mod.FORCE_CAIRO_TEXT_FALLBACK
         render_mod.FORCE_CAIRO_TEXT_FALLBACK = True
         try:
@@ -165,6 +175,19 @@ class HeadlessCairoRenderTests(unittest.TestCase):
             h_lay = build_history_layout(cells, 1.0, show_header=True)
             self.assertGreater(
                 _render_nonzero_bytes(HistoryRenderer(h_snap, cfg, h_lay, 1.0), h_lay.window_width, h_lay.window_height),
+                500,
+            )
+
+            s_snap = demo_home_stats()
+            s_lay = build_stats_layout(show_session=True, scale=1.0)
+            self.assertGreater(
+                _render_nonzero_bytes(StatsRenderer(s_snap, cfg, s_lay, 1.0), s_lay.window_width, s_lay.window_height),
+                1200,
+            )
+            # Also verify no-token placeholder state renders cleanly
+            s_empty = HomeStatsSnapshot(has_token=False, status="API token required")
+            self.assertGreater(
+                _render_nonzero_bytes(StatsRenderer(s_empty, cfg, s_lay, 1.0), s_lay.window_width, s_lay.window_height),
                 500,
             )
 
@@ -359,6 +382,7 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                 dims={
                     "input": (360, 210),
                     "history": (300, 92),
+                    "stats": (346, 108),
                     "chase": (280, 96),
                     "record": (220, 56),
                     "map": (300, 360),
@@ -403,10 +427,10 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                 self.assertIn('KeyPath="yes"', xml_str)
                 self.assertTrue(xml_root.tag.endswith("Wix"))
 
-        # 5. Smoke-test WinSettingsWindow instantiation & show_input toggle when Tk display is available
+        # 5. Smoke-test WinSettingsWindow instantiation, ETDropdown popup, and Stats/hotkey controls
         try:
             import tkinter as tk
-            from dbd_overlay.win_settings import WinSettingsWindow
+            from dbd_overlay.win_settings import ETDropdown, WinSettingsWindow
 
             tk_root = tk.Tk()
             tk_root.withdraw()
@@ -427,6 +451,7 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                     overlay_dimensions=lambda: {
                         "input": (340, 200),
                         "history": (280, 90),
+                        "stats": (346, 108),
                         "chase": (260, 90),
                         "record": (210, 54),
                         "map": (300, 350),
@@ -445,9 +470,21 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                 )
                 for tab_id in ("layout", "recording", "input_chase", "history", "maps"):
                     win.select_tab(tab_id)
+                # Opening an ETDropdown must not raise AttributeError (_options vs _items regression)
+                win.monitor_dropdown._open_popup()
+                ETDropdown.close_active_popup()
+
                 win._on_switch_changed("show_input", False)
+                win._on_switch_changed("show_stats", True)
+                win._on_history_role_changed(1)
+                win._on_stats_period_changed(2)
+                win._on_hotkey_changed("settings_hotkey", 6)  # F7
                 win.sync_toggles_from_config()
                 self.assertFalse(cfg.show_input)
+                self.assertTrue(cfg.show_stats)
+                self.assertEqual(cfg.history_role, "survivor")
+                self.assertEqual(cfg.stats_period, "week")
+                self.assertEqual(cfg.settings_hotkey, "F7")
                 self.assertIn("show_input", changed)
                 win._on_input_mode_changed(1)
                 self.assertEqual(cfg.input_mode, "xbox")
@@ -455,9 +492,61 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                 self.assertEqual(cfg.input_mode, "playstation")
                 win._reset()
                 self.assertEqual(cfg.input_mode, "kbm")
+                self.assertEqual(cfg.settings_hotkey, "F8")
+                self.assertEqual(cfg.history_role, "all")
+                self.assertFalse(cfg.show_stats)
                 win.destroy()
             finally:
                 tk_root.destroy()
+
+    def test_windows_ocr_rgb_passes_and_ps_winrt_contract(self):
+        import io
+        import sys
+
+        # Build a crisp dark banner PNG with bright white DbD-like text via Cairo
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 480, 140)
+        cr = cairo.Context(surf)
+        cr.set_source_rgb(0.04, 0.04, 0.06)
+        cr.paint()
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_source_rgb(0.95, 0.95, 0.97)
+        cr.set_font_size(24.0)
+        cr.move_to(24.0, 56.0)
+        cr.show_text("MACMILLAN ESTATE")
+        cr.set_font_size(34.0)
+        cr.move_to(24.0, 108.0)
+        cr.show_text("COAL TOWER")
+        buf = io.BytesIO()
+        surf.write_to_png(buf)
+        src_png = buf.getvalue()
+
+        p1, p2 = preprocess_banner_png_for_ocr(src_png, exclude_rects=((0, 0, 12, 12),))
+        raw = prepare_raw_banner_png_for_ocr(src_png, exclude_rects=((0, 0, 12, 12),))
+        for blob in (p1, p2, raw):
+            self.assertTrue(blob.startswith(b"\x89PNG"))
+
+        # Verify PowerShell 5.1 WinRT script uses valid Windows.Foundation contracts + Bgra8 conversion
+        ps = _build_ps_winrt_ocr_script([r"C:\Temp\banner_0.png", r"C:\Temp\banner_1.png"])
+        self.assertIn("[Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]", ps)
+        self.assertIn("[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]", ps)
+        self.assertIn("[Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8", ps)
+        self.assertIn("Invoke-WinRt", ps)
+        self.assertNotIn("Windows.Graphics, ContentType", ps)
+
+        # On real Windows CI runners, execute the PowerShell 5.1 WinRT OCR script end-to-end
+        if sys.platform == "win32":
+            texts = _run_ps_winrt_ocr_batch([raw, p1])
+            self.assertIsNotNone(texts, "PowerShell 5.1 WinRT OCR returned None on Windows")
+            assert texts is not None
+            self.assertEqual(len(texts), 2)
+            # If the Windows runner has an OCR language pack installed, assert accurate Coal Tower match
+            combined = "\n".join(t for t in texts if t)
+            if combined.strip():
+                cat = load_map_catalog()
+                match = match_ocr_banner(combined, cat)
+                self.assertIsNotNone(match, f"Expected Coal Tower match from WinRT OCR text: {combined!r}")
+                assert match is not None
+                self.assertEqual(cat.realms[match.realm_idx].maps[match.map_idx].slug, "coal-tower")
 
     def test_gamepad_pure_cairo_renders_xinput_winmm_and_linux_input_access(self):
         from dbd_overlay.layout import build_gamepad_layout
