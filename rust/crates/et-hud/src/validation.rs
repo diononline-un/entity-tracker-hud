@@ -600,5 +600,51 @@ pub fn run_render_previews(out_dir: &Path) -> Result<BTreeMap<String, (u32, u32)
     let pm = render_settings_pixmap(&mut ui, &mut text, &cfg, Some(&catalog), Some(&map_st));
     save("settings_history", &pm, &mut sizes)?;
 
+    // 11. Rust v2 extensions showcase previews (Moonwalk Coach, API map stats badge, Killer Matchups, Input & Chase tab)
+    let mut mw_kbm = et_core::moonwalk::MoonwalkCoach::default();
+    mw_kbm.seed_demo(false);
+    let mw_lay = et_core::layout::build_moonwalk_layout(1.0);
+    let mut pm = new_pixmap(mw_lay.window_width, mw_lay.window_height);
+    et_render::moonwalk::render_moonwalk_overlay(&mut pm, &mut text, &mw_kbm.snapshot(100.0), &cfg, &mw_lay);
+    save("moonwalk_kbm", &pm, &mut sizes)?;
+
+    let mut mw_ctrl = et_core::moonwalk::MoonwalkCoach::default();
+    mw_ctrl.seed_demo(true);
+    let mut pm = new_pixmap(mw_lay.window_width, mw_lay.window_height);
+    et_render::moonwalk::render_moonwalk_overlay(&mut pm, &mut text, &mw_ctrl.snapshot(100.0), &cfg, &mw_lay);
+    save("moonwalk_controller", &pm, &mut sizes)?;
+
+    let insights = et_core::history::demo_platform_insights();
+    let stats_ext_lay = et_core::layout::build_stats_layout_ext(true, true, true, false, true, true, 1.0);
+    let mut pm = new_pixmap(stats_ext_lay.window_width, stats_ext_lay.window_height);
+    et_render::history::render_stats_overlay_with_matchups(
+        &mut pm,
+        &mut text,
+        &demo_home_stats("all"),
+        &insights.killer_matchups,
+        &cfg,
+        &stats_ext_lay,
+    );
+    save("stats_matchups", &pm, &mut sizes)?;
+
+    let mut map_api_st = MapCalloutState::new(catalog.clone(), true);
+    map_api_st.select_by_slug("coal-tower", 0);
+    let mut pm = new_pixmap(m_lay.window_width, m_lay.window_height);
+    et_render::map_callout::render_map_callout_overlay_with_stats(
+        &mut pm,
+        &mut text,
+        &map_api_st.snapshot(1.0),
+        &cfg,
+        &m_lay,
+        Some("67% ESC · 12G"),
+    );
+    save("map_single_api_stats", &pm, &mut sizes)?;
+
+    ui.active_tab = SettingsTab::InputChase;
+    let mut cfg_mw = cfg.clone();
+    cfg_mw.show_moonwalk = true;
+    let pm = render_settings_pixmap(&mut ui, &mut text, &cfg_mw, Some(&catalog), Some(&map_st));
+    save("settings_input_chase", &pm, &mut sizes)?;
+
     Ok(sizes)
 }

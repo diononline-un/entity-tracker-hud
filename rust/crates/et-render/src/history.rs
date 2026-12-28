@@ -172,6 +172,17 @@ pub fn render_stats_overlay(
     config: &Config,
     layout: &StatsLayout,
 ) {
+    render_stats_overlay_with_matchups(pixmap, text, snap, &[], config, layout);
+}
+
+pub fn render_stats_overlay_with_matchups(
+    pixmap: &mut Pixmap,
+    text: &mut TextEngine,
+    snap: &HomeStatsSnapshot,
+    matchups: &[et_core::history::KillerMatchupStat],
+    config: &Config,
+    layout: &StatsLayout,
+) {
     pixmap.fill(tiny_skia::Color::TRANSPARENT);
     let scale = layout.scale as f32;
     let inv = 1.0 / layout.scale;
@@ -217,6 +228,70 @@ pub fn render_stats_overlay(
     if let Some(raw_r) = layout.killer_strip_rect {
         draw_role_strip(&mut c, "killer", &snap.recent_killer, raw_r.scaled(inv), config);
     }
+    if let Some(raw_r) = layout.matchup_strip_rect {
+        draw_matchup_strip(&mut c, matchups, raw_r.scaled(inv), &config.font);
+    }
+}
+
+fn draw_matchup_strip(
+    c: &mut Canvas<'_>,
+    matchups: &[et_core::history::KillerMatchupStat],
+    rect: Rect,
+    font: &str,
+) {
+    let (rx, ry, rw, rh) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
+    draw_tile_frame(c, rect, None, Some((0.173, 0.812, 0.722, 0.92)));
+    let cy = ry + rh / 2.0;
+    c.draw_text(
+        "TOP MATCHUPS",
+        rx + 8.0,
+        cy,
+        5.9,
+        (0.616, 0.616, 0.663, 0.94),
+        font,
+        true,
+        TextAlign::Left,
+        false,
+        None,
+    );
+    if matchups.is_empty() {
+        c.draw_text(
+            "Waiting for killer match data…",
+            rx + rw - 7.0,
+            cy,
+            6.1,
+            (0.616, 0.616, 0.663, 0.75),
+            font,
+            false,
+            TextAlign::Right,
+            false,
+            None,
+        );
+        return;
+    }
+
+    let mut parts = Vec::new();
+    for m in matchups.iter().take(3) {
+        parts.push(format!(
+            "{} {}% ({})",
+            m.killer_name.to_uppercase(),
+            m.rate_pct.round() as i32,
+            m.matches
+        ));
+    }
+    let summary = parts.join("  ·  ");
+    c.draw_text(
+        &summary,
+        rx + rw - 7.0,
+        cy,
+        6.4,
+        (0.969, 0.969, 0.976, 0.95),
+        font,
+        true,
+        TextAlign::Right,
+        false,
+        Some((rw - 76.0).max(80.0)),
+    );
 }
 
 fn draw_tile_frame(c: &mut Canvas<'_>, rect: Rect, top_accent: Option<Rgba>, left_accent: Option<Rgba>) {

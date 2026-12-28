@@ -33,6 +33,17 @@ pub fn render_map_callout_overlay(
     config: &Config,
     layout: &MapCalloutLayout,
 ) {
+    render_map_callout_overlay_with_stats(pixmap, text, snap, config, layout, None);
+}
+
+pub fn render_map_callout_overlay_with_stats(
+    pixmap: &mut Pixmap,
+    text: &mut TextEngine,
+    snap: &MapCalloutSnapshot,
+    config: &Config,
+    layout: &MapCalloutLayout,
+    map_stats_badge: Option<&str>,
+) {
     pixmap.fill(tiny_skia::Color::TRANSPARENT);
     if snap.mode == "hidden" && !snap.picker_open {
         return;
@@ -48,6 +59,12 @@ pub fn render_map_callout_overlay(
     let cw = (layout.card_width * inv) as f32;
     let ch = (layout.card_height * inv) as f32;
     let mut c = Canvas::new(pixmap, text, scale, SHADOW as f32, SHADOW as f32);
+
+    let badge = if config.map_show_api_stats {
+        map_stats_badge.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
 
     if snap.mode != "active" {
         c.draw_glass_panel(cw, ch, map_alpha);
@@ -66,9 +83,9 @@ pub fn render_map_callout_overlay(
         if let Some(hr) = layout.header_rect {
             let hr_u = hr.scaled(inv);
             if dm == "clock" {
-                draw_compact_header(&mut c, snap, hr_u, config, map_alpha);
+                draw_compact_header(&mut c, snap, hr_u, config, map_alpha, badge);
             } else if dm == "box" {
-                draw_header(&mut c, snap, hr_u, cw, config, map_alpha);
+                draw_header(&mut c, snap, hr_u, cw, config, map_alpha, badge);
             }
         }
         let dual = layout.floor_rects.len() >= 2;
@@ -145,6 +162,7 @@ fn draw_compact_header(
     rect: Rect,
     config: &Config,
     map_alpha: f32,
+    map_stats_badge: Option<&str>,
 ) {
     let (Some(var), Some(md)) = (&snap.variant, &snap.map_def) else {
         return;
@@ -154,6 +172,10 @@ fn draw_compact_header(
     } else {
         var.title.clone()
     };
+    if let Some(b) = map_stats_badge {
+        title.push_str(" · ");
+        title.push_str(b);
+    }
     if snap.flipped_180 {
         title.push_str(" · 180°");
     }
@@ -186,6 +208,7 @@ fn draw_compact_header(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_header(
     c: &mut Canvas<'_>,
     snap: &MapCalloutSnapshot,
@@ -193,6 +216,7 @@ fn draw_header(
     card_w: f32,
     config: &Config,
     map_alpha: f32,
+    map_stats_badge: Option<&str>,
 ) {
     let (Some(var), Some(md), Some(realm)) = (&snap.variant, &snap.map_def, &snap.realm) else {
         return;
@@ -247,6 +271,22 @@ fn draw_header(
             &config.font,
         );
     }
+    if let Some(b) = map_stats_badge {
+        if card_w >= 300.0 {
+            let is_killer = b.contains('K');
+            let col = if is_killer { ET_BLOOD } else { ET_GOOD };
+            right_cursor = draw_badge_chip(
+                c,
+                right_cursor,
+                top_cy,
+                b,
+                (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 0.94),
+                (col.0, col.1, col.2, 0.85),
+                (col.0, col.1, col.2, 0.98),
+                &config.font,
+            );
+        }
+    }
 
     draw_hud_sigil(c, rx + 6.0, top_cy, 13.5, false);
     let title = if var.title.is_empty() { &md.name } else { &var.title };
@@ -283,23 +323,53 @@ fn draw_header(
         leg_x -= 9.5;
     }
 
-    let sub_text = if snap.orientation.is_empty() {
-        realm.short_name.clone()
+    if let Some(b) = map_stats_badge.filter(|_| card_w < 300.0) {
+        let is_killer = b.contains('K');
+        let col = if is_killer { ET_BLOOD } else { ET_GOOD };
+        let prefix = format!("{} · ", realm.short_name);
+        let pw = c.draw_text(
+            &prefix,
+            rx + 12.5,
+            sub_cy,
+            7.0,
+            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 0.94),
+            &config.font,
+            false,
+            TextAlign::Left,
+            map_alpha < 0.35,
+            Some(((leg_x - (rx + 14.0)) * 0.55).max(36.0)),
+        );
+        c.draw_text(
+            b,
+            rx + 12.5 + pw,
+            sub_cy,
+            7.0,
+            (col.0, col.1, col.2, 0.98),
+            &config.font,
+            true,
+            TextAlign::Left,
+            map_alpha < 0.35,
+            Some((leg_x - (rx + 14.0 + pw)).max(36.0)),
+        );
     } else {
-        format!("{} · {}", realm.short_name, snap.orientation)
-    };
-    c.draw_text(
-        &sub_text,
-        rx + 12.5,
-        sub_cy,
-        7.1,
-        (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 0.94),
-        &config.font,
-        false,
-        TextAlign::Left,
-        map_alpha < 0.35,
-        Some((leg_x - (rx + 14.0)).max(40.0)),
-    );
+        let sub_text = if snap.orientation.is_empty() {
+            realm.short_name.clone()
+        } else {
+            format!("{} · {}", realm.short_name, snap.orientation)
+        };
+        c.draw_text(
+            &sub_text,
+            rx + 12.5,
+            sub_cy,
+            7.1,
+            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 0.94),
+            &config.font,
+            false,
+            TextAlign::Left,
+            map_alpha < 0.35,
+            Some((leg_x - (rx + 14.0)).max(40.0)),
+        );
+    }
 
     if map_alpha > 0.05 {
         c.stroke_line(

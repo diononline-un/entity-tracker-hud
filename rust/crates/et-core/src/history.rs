@@ -597,11 +597,394 @@ pub fn parse_stats_payload(
     }
 }
 
+/// Aggregated personal stats on a specific DbD map derived from `/api/v1/matches`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct MapPerfStats {
+    pub display_name: String,
+    pub total: usize,
+    pub wins: usize,
+    pub draws: usize,
+    pub losses: usize,
+    pub survivor_matches: usize,
+    pub survivor_escapes: usize,
+    pub killer_matches: usize,
+    pub killer_wins: usize,
+    pub killer_total_kills: i64,
+}
+
+impl MapPerfStats {
+    /// Concise `tabular-nums` badge rendered inside the Callout Map header (e.g. `67% ESC · 12G` or `3.3K · 9G`).
+    pub fn format_badge(&self) -> String {
+        if self.total == 0 {
+            return String::new();
+        }
+        if self.survivor_matches > 0 && self.killer_matches == 0 {
+            let pct = ((100.0 * self.survivor_escapes as f64) / self.survivor_matches as f64).round() as i32;
+            format!("{pct}% ESC · {}G", self.total)
+        } else if self.killer_matches > 0 && self.survivor_matches == 0 {
+            let avg_k = self.killer_total_kills as f64 / self.killer_matches as f64;
+            format!("{avg_k:.1}K · {}G", self.total)
+        } else {
+            let pct = ((100.0 * self.wins as f64) / self.total as f64).round() as i32;
+            format!("{pct}% W · {}G", self.total)
+        }
+    }
+}
+
+/// Personal performance against (or playing as) a specific Killer derived from `/api/v1/matches`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KillerMatchupStat {
+    pub killer_name: String,
+    pub role: String,
+    pub matches: usize,
+    pub wins: usize,
+    pub rate_pct: f64,
+}
+
+/// Metadata for the newest synced match, used for auto-clip naming & sidecars.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LatestMatchMeta {
+    pub match_id: String,
+    pub role: String,
+    pub result: String,
+    pub map_name: Option<String>,
+    pub killer_name: Option<String>,
+    pub kills: Option<i64>,
+    pub played_at_epoch: Option<f64>,
+}
+
+/// Enriched Entity Tracker platform telemetry parsed from `/api/v1/matches` with zero extra API calls.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct PlatformInsights {
+    pub map_stats: std::collections::BTreeMap<String, MapPerfStats>,
+    pub killer_matchups: Vec<KillerMatchupStat>,
+    pub latest_match: Option<LatestMatchMeta>,
+}
+
+/// Normalize a map title/slug for resilient cross-matching between OCR/catalog and API responses.
+pub fn normalize_map_lookup_key(raw: &str) -> String {
+    let mut s = String::new();
+    for ch in raw.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            s.push(ch);
+        } else if matches!(ch, ' ' | '-' | '_' | '\'' | '’' | ':' | '/') && !s.ends_with(' ') {
+            s.push(' ');
+        }
+    }
+    let mut tokens: Vec<&str> = s.split_whitespace().collect();
+    // Strip trailing variant numerals ("i", "ii", "iii", "iv", "v", "1".."5")
+    while let Some(&last) = tokens.last() {
+        if matches!(last, "i" | "ii" | "iii" | "iv" | "v" | "1" | "2" | "3" | "4" | "5")
+            && tokens.len() > 1
+        {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    if tokens.first().copied() == Some("the") && tokens.len() > 1 {
+        tokens.remove(0);
+    }
+    tokens.join(" ")
+}
+
+impl PlatformInsights {
+    /// Look up personal performance stats matching a catalog map name, slug, or alias.
+    pub fn lookup_map(
+        &self,
+        map_name: &str,
+        slug: &str,
+        aliases: &[String],
+    ) -> Option<&MapPerfStats> {
+        let mut keys = Vec::new();
+        let k_name = normalize_map_lookup_key(map_name);
+        if !k_name.is_empty() {
+            keys.push(k_name);
+        }
+        let k_slug = normalize_map_lookup_key(slug);
+        if !k_slug.is_empty() && !keys.contains(&k_slug) {
+            keys.push(k_slug);
+        }
+        for a in aliases {
+            let ka = normalize_map_lookup_key(a);
+            if !ka.is_empty() && !keys.contains(&ka) {
+                keys.push(ka);
+            }
+        }
+        for k in &keys {
+            if let Some(st) = self.map_stats.get(k) {
+                return Some(st);
+            }
+        }
+        // Substring fallback (e.g. API returns "MacMillan Estate - Coal Tower")
+        for (stored_key, st) in &self.map_stats {
+            for k in &keys {
+                if k.len() >= 5 && (stored_key.contains(k.as_str()) || k.contains(stored_key.as_str()))
+                {
+                    return Some(st);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn json_str_field<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(v) = obj.get(k) {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            } else if let Some(inner) = v.as_object() {
+                if let Some(n) = inner
+                    .get("name")
+                    .or_else(|| inner.get("displayName"))
+                    .or_else(|| inner.get("slug"))
+                    .and_then(|x| x.as_str())
+                {
+                    let t = n.trim();
+                    if !t.is_empty() {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn json_epoch_sec(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    if v.is_null() || v.is_boolean() {
+        return None;
+    }
+    let num = v
+        .as_f64()
+        .or_else(|| v.as_i64().map(|i| i as f64))
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()));
+    if let Some(mut ts) = num {
+        if ts > 0.0 {
+            if ts > 1e11 {
+                ts /= 1000.0;
+            }
+            return Some(ts);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp() as f64);
+        }
+    }
+    None
+}
+
+fn short_killer_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_the = trimmed
+        .strip_prefix("The ")
+        .or_else(|| trimmed.strip_prefix("the "))
+        .unwrap_or(trimmed);
+    no_the.trim().to_string()
+}
+
+pub fn extract_platform_insights(payload: &Value) -> PlatformInsights {
+    let Some(arr) = payload.get("matches").and_then(|v| v.as_array()) else {
+        return PlatformInsights::default();
+    };
+    let mut map_stats: std::collections::BTreeMap<String, MapPerfStats> =
+        std::collections::BTreeMap::new();
+    let mut killer_acc: std::collections::BTreeMap<(String, String), (String, usize, usize)> =
+        std::collections::BTreeMap::new();
+    let mut latest_match: Option<LatestMatchMeta> = None;
+
+    for item in arr {
+        let Some(cell) = classify_match(item) else {
+            continue;
+        };
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let map_raw = json_str_field(obj, &["map_name", "mapName", "map", "map_slug", "mapSlug"]);
+        let killer_raw = json_str_field(
+            obj,
+            &[
+                "killer_name",
+                "killerName",
+                "killer",
+                "killer_character",
+                "killerCharacter",
+                "opponent_killer",
+                "opponentKiller",
+            ],
+        );
+        let kills = obj
+            .get("kills")
+            .or_else(|| obj.get("self_kills"))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            });
+        let played_at_epoch = json_epoch_sec(obj.get("played_at").or_else(|| obj.get("playedAt")));
+
+        if latest_match.is_none() {
+            latest_match = Some(LatestMatchMeta {
+                match_id: cell.match_id.clone(),
+                role: cell.role.clone(),
+                result: cell.result.clone(),
+                map_name: map_raw.map(String::from),
+                killer_name: killer_raw.map(String::from),
+                kills,
+                played_at_epoch,
+            });
+        }
+
+        if let Some(m_raw) = map_raw {
+            let key = normalize_map_lookup_key(m_raw);
+            if !key.is_empty() {
+                let entry = map_stats.entry(key).or_insert_with(|| MapPerfStats {
+                    display_name: m_raw.to_string(),
+                    ..Default::default()
+                });
+                entry.total += 1;
+                match cell.result.as_str() {
+                    "win" => entry.wins += 1,
+                    "draw" => entry.draws += 1,
+                    _ => entry.losses += 1,
+                }
+                if cell.role == "survivor" {
+                    entry.survivor_matches += 1;
+                    if cell.result == "win" {
+                        entry.survivor_escapes += 1;
+                    }
+                } else if cell.role == "killer" {
+                    entry.killer_matches += 1;
+                    if cell.result == "win" {
+                        entry.killer_wins += 1;
+                    }
+                    if let Some(k) = kills.filter(|&k| k >= 0) {
+                        entry.killer_total_kills += k;
+                    }
+                }
+            }
+        }
+
+        if let Some(k_raw) = killer_raw {
+            let clean = short_killer_display(k_raw);
+            if !clean.is_empty() {
+                let k_key = (cell.role.clone(), clean.to_lowercase());
+                let acc = killer_acc.entry(k_key).or_insert_with(|| (clean, 0, 0));
+                acc.1 += 1;
+                if cell.result == "win" {
+                    acc.2 += 1;
+                }
+            }
+        }
+    }
+
+    let mut killer_matchups: Vec<KillerMatchupStat> = killer_acc
+        .into_iter()
+        .map(|((role, _), (name, matches, wins))| KillerMatchupStat {
+            killer_name: name,
+            role,
+            matches,
+            wins,
+            rate_pct: if matches > 0 {
+                100.0 * wins as f64 / matches as f64
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    killer_matchups.sort_by(|a, b| {
+        b.matches
+            .cmp(&a.matches)
+            .then_with(|| a.killer_name.cmp(&b.killer_name))
+    });
+    killer_matchups.truncate(4);
+
+    PlatformInsights {
+        map_stats,
+        killer_matchups,
+        latest_match,
+    }
+}
+
+pub fn demo_platform_insights() -> PlatformInsights {
+    let mut map_stats = std::collections::BTreeMap::new();
+    for (name, total, wins, surv_m, surv_e, kill_m, kill_w, kill_k) in [
+        ("Coal Tower", 12, 8, 12, 8, 0, 0, 0),
+        ("Midwich Elementary School", 9, 6, 0, 0, 9, 6, 30),
+        ("Dead Dawg Saloon", 10, 7, 6, 4, 4, 3, 13),
+        ("Disturbed Ward", 8, 5, 8, 5, 0, 0, 0),
+    ] {
+        map_stats.insert(
+            normalize_map_lookup_key(name),
+            MapPerfStats {
+                display_name: name.to_string(),
+                total,
+                wins,
+                draws: 0,
+                losses: total - wins,
+                survivor_matches: surv_m,
+                survivor_escapes: surv_e,
+                killer_matches: kill_m,
+                killer_wins: kill_w,
+                killer_total_kills: kill_k,
+            },
+        );
+    }
+    PlatformInsights {
+        map_stats,
+        killer_matchups: vec![
+            KillerMatchupStat {
+                killer_name: "Blight".to_string(),
+                role: "survivor".to_string(),
+                matches: 6,
+                wins: 4,
+                rate_pct: 66.7,
+            },
+            KillerMatchupStat {
+                killer_name: "Wesker".to_string(),
+                role: "survivor".to_string(),
+                matches: 4,
+                wins: 3,
+                rate_pct: 75.0,
+            },
+            KillerMatchupStat {
+                killer_name: "Nurse".to_string(),
+                role: "survivor".to_string(),
+                matches: 5,
+                wins: 2,
+                rate_pct: 40.0,
+            },
+        ],
+        latest_match: Some(LatestMatchMeta {
+            match_id: "demo-latest".to_string(),
+            role: "survivor".to_string(),
+            result: "win".to_string(),
+            map_name: Some("Coal Tower".to_string()),
+            killer_name: Some("The Blight".to_string()),
+            kills: None,
+            played_at_epoch: Some(1_798_495_000.0),
+        }),
+    }
+}
+
 pub fn fetch_matches(
     token: &str,
     limit: usize,
     api_url: &str,
 ) -> Result<Vec<HistoryCell>, HistoryError> {
+    fetch_matches_with_insights(token, limit, api_url).map(|(cells, _)| cells)
+}
+
+pub fn fetch_matches_with_insights(
+    token: &str,
+    limit: usize,
+    api_url: &str,
+) -> Result<(Vec<HistoryCell>, PlatformInsights), HistoryError> {
     let clean = normalize_token(token);
     if !is_header_safe_token(&clean) {
         return Err(HistoryError::new("Invalid token format (expected et_…)."));
@@ -627,7 +1010,8 @@ pub fn fetch_matches(
             if !val.is_object() {
                 return Err(HistoryError::new("Invalid API response."));
             }
-            Ok(parse_matches(&val, limit))
+            let insights = extract_platform_insights(&val);
+            Ok((parse_matches(&val, limit), insights))
         }
         Err(ureq::Error::Status(code, resp)) => {
             let retry_hdr = resp
@@ -805,6 +1189,7 @@ struct PollerInner {
     all_cells: Vec<HistoryCell>,
     cells: Vec<HistoryCell>,
     stats: HomeStatsSnapshot,
+    insights: PlatformInsights,
     status: String,
 }
 
@@ -870,6 +1255,7 @@ impl HistoryPoller {
                 has_token: has_tok,
                 ..Default::default()
             },
+            insights: PlatformInsights::default(),
             status: String::new(),
         };
         Self {
@@ -926,6 +1312,10 @@ impl HistoryPoller {
         self.shared.0.lock().unwrap().stats.clone()
     }
 
+    pub fn insights_snapshot(&self) -> PlatformInsights {
+        self.shared.0.lock().unwrap().insights.clone()
+    }
+
     pub fn configure(
         &self,
         token: Option<&str>,
@@ -948,6 +1338,7 @@ impl HistoryPoller {
                     if clean.is_empty() {
                         inner.all_cells.clear();
                         inner.cells.clear();
+                        inner.insights = PlatformInsights::default();
                         inner.status = "No API token saved.".to_string();
                         inner.stats = HomeStatsSnapshot {
                             period: inner.stats_period.clone(),
@@ -1036,6 +1427,7 @@ impl HistoryPoller {
             inner.all_cells = demo_cells(inner.limit.max(36), "all");
             inner.cells = inner.filtered_cells();
             inner.stats = demo_home_stats(&inner.stats_period);
+            inner.insights = demo_platform_insights();
             inner.status = format!("Demo · {} matches", inner.cells.len());
         }
         if let Some(cb) = &self.on_update {
@@ -1071,6 +1463,7 @@ impl HistoryPoller {
                     let mut inner = shared.0.lock().unwrap();
                     inner.all_cells.clear();
                     inner.cells.clear();
+                    inner.insights = PlatformInsights::default();
                     inner.status = "No API token saved.".to_string();
                     inner.stats = HomeStatsSnapshot {
                         period: stats_period.clone(),
@@ -1086,10 +1479,10 @@ impl HistoryPoller {
                 let fetch_count = if want_stats || role_filter != "all" {
                     100
                 } else {
-                    limit
+                    limit.max(50)
                 };
-                match fetch_matches(&token, fetch_count, &api_url) {
-                    Ok(all_cells) => {
+                match fetch_matches_with_insights(&token, fetch_count, &api_url) {
+                    Ok((all_cells, insights)) => {
                         let computed = compute_stats_from_matches(
                             &all_cells,
                             &stats_period,
@@ -1110,6 +1503,7 @@ impl HistoryPoller {
                             if inner.token == token {
                                 inner.all_cells = all_cells;
                                 inner.cells = inner.filtered_cells();
+                                inner.insights = insights;
                                 let scope_note = if want_stats && final_stats.has_stats_scope {
                                     " · Home stats synced"
                                 } else if want_stats {
@@ -1201,5 +1595,31 @@ mod tests {
         assert_eq!(merged.overall.worst, 3);
         assert_eq!(merged.survivor_streak.worst, 5);
         assert!((merged.survivor.rate_pct.unwrap() - 56.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn extracts_map_stats_and_killer_matchups_from_matches_payload() {
+        let payload = json!({
+            "matches": [
+                { "match_id": "m1", "role": "survivor", "escaped": true, "map_name": "Coal Tower I", "killer_name": "The Blight", "played_at": 1798490000 },
+                { "match_id": "m2", "role": "survivor", "escaped": true, "map": "Coal Tower II", "killer": "The Blight", "played_at": 1798489000 },
+                { "match_id": "m3", "role": "survivor", "escaped": false, "mapName": "Coal Tower", "killerName": "The Nurse", "played_at": 1798488000 },
+                { "match_id": "m4", "role": "killer", "kills": 4, "map_name": "Midwich Elementary School", "killer_name": "The Wesker", "played_at": 1798487000 }
+            ]
+        });
+        let ins = extract_platform_insights(&payload);
+        let coal = ins.lookup_map("Coal Tower", "coal-tower", &[]).unwrap();
+        assert_eq!(coal.total, 3);
+        assert_eq!(coal.survivor_escapes, 2);
+        assert_eq!(coal.format_badge(), "67% ESC · 3G");
+
+        let mid = ins
+            .lookup_map("Midwich Elementary School", "midwich", &[])
+            .unwrap();
+        assert_eq!(mid.format_badge(), "4.0K · 1G");
+
+        assert_eq!(ins.killer_matchups[0].killer_name, "Blight");
+        assert_eq!(ins.killer_matchups[0].matches, 2);
+        assert_eq!(ins.latest_match.as_ref().unwrap().match_id, "m1");
     }
 }

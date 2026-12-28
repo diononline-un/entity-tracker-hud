@@ -51,13 +51,20 @@ jobs:
             --rust-bin target/release/entity-tracker-hud \
             --out-dir /tmp/parity_out
 
-      - name: Live Linux display smoke test (Xvfb, overlays + Settings)
+      - name: Live Linux display smoke test (Xvfb, overlays + Moonwalk + Settings)
         working-directory: rust
         run: |
           xvfb-run -a -s "-screen 0 1920x1080x24" \
-            ./target/release/entity-tracker-hud --demo --map --chase --history --stats --recording --no-settings --quit-after 0.5
+            ./target/release/entity-tracker-hud --demo --map --chase --history --stats --recording --moonwalk --no-settings --quit-after 0.5
           xvfb-run -a -s "-screen 0 1920x1080x24" \
-            ./target/release/entity-tracker-hud --demo --map --stats --quit-after 0.5
+            ./target/release/entity-tracker-hud --demo --map --stats --moonwalk --quit-after 0.5
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: entity-tracker-hud-linux-x86_64
+          path: rust/target/release/entity-tracker-hud
+          retention-days: 14
 
   windows-rust:
     name: Windows 11 Native Rust (MSVC + WinRT OCR + Win32 Smoke)
@@ -85,5 +92,12 @@ jobs:
           .\target\release\entity-tracker-hud.exe --doctor
           .\target\release\entity-tracker-hud.exe --parity-dump "$env:TEMP\win_parity.json"
           .\target\release\entity-tracker-hud.exe --render-previews "$env:TEMP\win_previews"
-          .\target\release\entity-tracker-hud.exe --demo --map --chase --history --stats --recording --no-settings --quit-after 0.6
-          .\target\release\entity-tracker-hud.exe --demo --map --stats --quit-after 0.6
+          .\target\release\entity-tracker-hud.exe --demo --map --chase --history --stats --recording --moonwalk --no-settings --quit-after 0.6
+          .\target\release\entity-tracker-hud.exe --demo --map --stats --moonwalk --quit-after 0.6
+
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: entity-tracker-hud-windows-x86_64
+          path: rust/target/release/entity-tracker-hud.exe
+          retention-days: 14

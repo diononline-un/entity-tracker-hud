@@ -6,6 +6,7 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod bookmarks;
 pub mod chase;
 pub mod colors;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod demo;
 pub mod history;
 pub mod layout;
 pub mod map_callout;
+pub mod moonwalk;
 pub mod obs_recorder;
 pub mod position;
 pub mod recorder;

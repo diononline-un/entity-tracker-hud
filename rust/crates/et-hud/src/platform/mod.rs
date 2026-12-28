@@ -15,6 +15,7 @@ pub enum OverlayKind {
     Chase,
     Record,
     Map,
+    Moonwalk,
 }
 
 impl OverlayKind {
@@ -25,6 +26,7 @@ impl OverlayKind {
         OverlayKind::Chase,
         OverlayKind::Record,
         OverlayKind::Map,
+        OverlayKind::Moonwalk,
     ];
 
     pub fn id(self) -> &'static str {
@@ -35,6 +37,7 @@ impl OverlayKind {
             OverlayKind::Chase => "chase",
             OverlayKind::Record => "record",
             OverlayKind::Map => "map",
+            OverlayKind::Moonwalk => "moonwalk",
         }
     }
 
@@ -46,6 +49,7 @@ impl OverlayKind {
             OverlayKind::Chase => "entity-tracker-hud-chase",
             OverlayKind::Record => "entity-tracker-hud-record",
             OverlayKind::Map => "entity-tracker-hud-map",
+            OverlayKind::Moonwalk => "entity-tracker-hud-moonwalk",
         }
     }
 }
@@ -102,6 +106,8 @@ pub enum PlatformEvent {
     AudioSample { dbd_running: bool, level_db: f64, steam_overlay_open: bool },
     /// Completed passive bottom-left screen banner OCR result
     OcrBannerText { text: String },
+    /// Completed passive HTTPS callout catalog sync from entity-tracker.com
+    CatalogSynced { result: Result<(et_core::map_callout::MapCatalog, usize), String> },
     /// Settings window UI event
     SettingsUi(UiEvent),
     /// System tray or hotkey requested toggling Settings window

@@ -524,19 +524,49 @@ pub fn install_desktop_entry() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .ok_or("Cannot locate HOME")?;
     let apps_dir = home.join(".local/share/applications");
+    let icon_dir = home.join(".local/share/icons/hicolor/scalable/apps");
     fs::create_dir_all(&apps_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let _ = fs::create_dir_all(&icon_dir);
+
+    let icon_path = icon_dir.join("entity-tracker-hud.svg");
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" fill="#09090b"/>
+  <rect x="2" y="2" width="60" height="60" fill="none" stroke="#26262c" stroke-width="2"/>
+  <path d="M10 32 C18 18 46 18 54 32 C46 46 18 46 10 32 Z" fill="#111114" stroke="#f7f7f9" stroke-width="3"/>
+  <circle cx="32" cy="32" r="9" fill="#ff334b"/>
+  <ellipse cx="32" cy="32" rx="2.6" ry="7.2" fill="#0b0b0d"/>
+</svg>
+"##;
+    let _ = fs::write(&icon_path, svg);
+
     let desktop_path = apps_dir.join("entity-tracker-hud.desktop");
     let body = format!(
         "[Desktop Entry]\n\
 Type=Application\n\
+Version=1.0\n\
 Name=Entity Tracker HUD\n\
-Comment=Passive Dead by Daylight HUD — Input, Callout Maps, Chase & Form\n\
+GenericName=Dead by Daylight HUD\n\
+Comment=Passive Dead by Daylight HUD — Input, Moonwalk Coach, Callout Maps, Chase & Form\n\
 Exec=\"{}\"\n\
+Icon=entity-tracker-hud\n\
 Terminal=false\n\
-Categories=Game;Utility;\n",
+Categories=Game;Utility;\n\
+Keywords=dbd;dead by daylight;entity tracker;hud;overlay;moonwalk;callouts;\n\
+StartupWMClass=entity-tracker-hud\n",
         exe.display()
     );
     fs::write(&desktop_path, body).map_err(|e| format!("Write desktop file failed: {e}"))?;
+
+    // Best-effort refresh of XDG / KDE / GTK icon & menu caches
+    let _ = Command::new("update-desktop-database")
+        .arg(&apps_dir)
+        .status();
+    let _ = Command::new("gtk-update-icon-cache")
+        .args(["-f", "-t"])
+        .arg(home.join(".local/share/icons/hicolor"))
+        .status();
+    let _ = Command::new("kbuildsycoca6").status();
+
     Ok(desktop_path)
 }
 

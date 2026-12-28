@@ -14,6 +14,7 @@ pub struct CliArgs {
     pub show_history: bool,
     pub show_stats: bool,
     pub show_recording: bool,
+    pub show_moonwalk: bool,
     pub no_settings: bool,
     pub quit_after: Option<f64>,
     pub input_mode: Option<String>,
@@ -45,6 +46,7 @@ where
             "--history" => args.show_history = true,
             "--stats" => args.show_stats = true,
             "--recording" => args.show_recording = true,
+            "--moonwalk" => args.show_moonwalk = true,
             "--no-settings" => args.no_settings = true,
             "--list-devices" => args.list_devices = true,
             "--doctor" => args.doctor = true,
@@ -118,12 +120,13 @@ USAGE:
   entity-tracker-hud [OPTIONS]
 
 OPTIONS:
-  --demo                       Simulate KBM/controller inputs, chases, recent form & map callouts
+  --demo                       Simulate KBM/controller inputs, chases, recent form, moonwalk & map callouts
   --map                        Show Comp Clock Callout Map overlay on startup
   --chase                      Show Chase Stopwatch overlay on startup
   --history                    Show Recent Form strip overlay on startup
   --stats                      Show Home Stats & Streaks Board overlay on startup
   --recording                  Show Auto-Recorder badge overlay on startup
+  --moonwalk                   Show passive Moonwalk Teacher / Rhythm Coach overlay on startup
   --input-mode <MODE>          Override input layout: kbm | xbox | playstation
   --no-settings                Start hidden without opening Settings window (press F8 anytime)
   --quit-after <SEC>           Exit cleanly after <SEC> seconds (smoke testing)

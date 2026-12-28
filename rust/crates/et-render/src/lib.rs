@@ -5,6 +5,7 @@ pub mod chase_record;
 pub mod history;
 pub mod input;
 pub mod map_callout;
+pub mod moonwalk;
 pub mod settings_canvas;
 pub mod sigil;
 
@@ -12,9 +13,10 @@ use tiny_skia::Pixmap;
 
 pub use canvas::{pixmap_to_bgra_premul, pixmap_to_png_bytes, Canvas, TextAlign, TextEngine};
 pub use chase_record::{render_chase_overlay, render_record_overlay};
-pub use history::{render_history_overlay, render_stats_overlay};
+pub use history::{render_history_overlay, render_stats_overlay, render_stats_overlay_with_matchups};
 pub use input::{render_input_overlay, InputAnimator};
-pub use map_callout::render_map_callout_overlay;
+pub use map_callout::{render_map_callout_overlay, render_map_callout_overlay_with_stats};
+pub use moonwalk::render_moonwalk_overlay;
 
 pub fn new_pixmap(width: f64, height: f64) -> Pixmap {
     let w = (width.round_ties_even() as u32).max(4);
@@ -27,12 +29,14 @@ mod tests {
     use super::*;
     use et_core::chase::ChaseState;
     use et_core::config::Config;
-    use et_core::history::{demo_cells, demo_home_stats, HistorySnapshot};
+    use et_core::history::{demo_cells, demo_home_stats, demo_platform_insights, HistorySnapshot};
     use et_core::layout::{
         build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
-        build_map_layout, build_record_layout, build_stats_layout, InputLayout,
+        build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_ext,
+        InputLayout,
     };
     use et_core::map_callout::{load_embedded_catalog, MapCalloutState};
+    use et_core::moonwalk::MoonwalkCoach;
     use et_core::recorder::RecordState;
     use et_core::state::OverlayState;
 
@@ -41,13 +45,15 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_six_overlays_and_both_controllers_cleanly() {
+    fn renders_all_seven_overlays_and_both_controllers_cleanly() {
         let mut te = TextEngine::new();
         let cfg = Config {
             history_header: true,
             show_map: true,
             show_stats: true,
             stats_show_session: true,
+            stats_show_matchups: true,
+            show_moonwalk: true,
             ..Default::default()
         };
 
@@ -86,12 +92,20 @@ mod tests {
         render_history_overlay(&mut h_pm, &mut te, &h_snap, &cfg, &h_lay);
         assert!(nonzero_alpha_pixels(&h_pm) > 500);
 
-        // 4. Home Stats Board
+        // 4. Home Stats Board + Killer Matchups strip
         let s_snap = demo_home_stats("all");
-        let s_lay = build_stats_layout(true, true, true, true, true, 1.0);
+        let insights = demo_platform_insights();
+        let s_lay = build_stats_layout_ext(true, true, true, true, true, true, 1.0);
         let mut s_pm = new_pixmap(s_lay.window_width, s_lay.window_height);
-        render_stats_overlay(&mut s_pm, &mut te, &s_snap, &cfg, &s_lay);
-        assert!(nonzero_alpha_pixels(&s_pm) > 1200);
+        render_stats_overlay_with_matchups(
+            &mut s_pm,
+            &mut te,
+            &s_snap,
+            &insights.killer_matchups,
+            &cfg,
+            &s_lay,
+        );
+        assert!(nonzero_alpha_pixels(&s_pm) > 1400);
 
         // 5. Chase Stopwatch
         let mut cs = ChaseState::new();
@@ -111,14 +125,21 @@ mod tests {
         render_record_overlay(&mut r_pm, &mut te, &r_snap, &cfg, &r_lay);
         assert!(nonzero_alpha_pixels(&r_pm) > 300);
 
-        // 7. Callout Map (single, dual, flipped, picker)
+        // 7. Callout Map (single w/ API badge, dual)
         let cat = load_embedded_catalog();
         let mut ms = MapCalloutState::new(cat, true);
         ms.select_by_slug("coal-tower", 0);
         let m_snap = ms.snapshot(1.0);
         let m_lay = build_map_layout("active", 1, false, 1.0, 5, "box");
         let mut m_pm = new_pixmap(m_lay.window_width, m_lay.window_height);
-        render_map_callout_overlay(&mut m_pm, &mut te, &m_snap, &cfg, &m_lay);
+        render_map_callout_overlay_with_stats(
+            &mut m_pm,
+            &mut te,
+            &m_snap,
+            &cfg,
+            &m_lay,
+            Some("67% ESC · 12G"),
+        );
         assert!(nonzero_alpha_pixels(&m_pm) > 2000);
 
         // Dual-floor Midwich
@@ -128,5 +149,16 @@ mod tests {
         let mut d_pm = new_pixmap(d_lay.window_width, d_lay.window_height);
         render_map_callout_overlay(&mut d_pm, &mut te, &d_snap, &cfg, &d_lay);
         assert!(nonzero_alpha_pixels(&d_pm) > 4000);
+
+        // 8. Moonwalk Teacher (KBM + Controller)
+        for ctrl in [false, true] {
+            let mut mw = MoonwalkCoach::default();
+            mw.seed_demo(ctrl);
+            let mw_snap = mw.snapshot(100.0);
+            let mw_lay = build_moonwalk_layout(1.0);
+            let mut mw_pm = new_pixmap(mw_lay.window_width, mw_lay.window_height);
+            render_moonwalk_overlay(&mut mw_pm, &mut te, &mw_snap, &cfg, &mw_lay);
+            assert!(nonzero_alpha_pixels(&mw_pm) > 1200);
+        }
     }
 }

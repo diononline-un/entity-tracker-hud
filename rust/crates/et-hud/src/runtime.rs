@@ -8,28 +8,42 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
+use chrono::Utc;
+use et_core::bookmarks::{
+    append_global_bookmark_log, build_tagged_clip_path, find_latest_recording, write_sidecar_json,
+    ClipMetadataSidecar, HighlightBookmark,
+};
 use et_core::chase::ChaseState;
 use et_core::config::{
     load_config, resolve_default_config_path, save_config, Config, MAP_DISPLAY_MODES,
 };
 use et_core::demo::DemoSource;
 use et_core::history::{
-    demo_cells, demo_home_stats, HistoryPoller, HistorySnapshot, HomeStatsSnapshot,
+    demo_cells, demo_home_stats, demo_platform_insights, HistoryPoller, HistorySnapshot,
+    HomeStatsSnapshot, PlatformInsights,
 };
 use et_core::layout::{
     build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
-    build_map_layout, build_record_layout, build_stats_layout, InputLayout,
+    build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_ext,
+    InputLayout,
 };
-use et_core::map_callout::{load_embedded_catalog, match_ocr_banner, MapCalloutState, MapCatalog};
-use et_core::recorder::{count_queued_uploads, default_dbd_video_dir, AutoRecordEngine, RecordState};
+use et_core::map_callout::{
+    load_catalog_with_cache, match_ocr_banner, sync_remote_catalog, MapCalloutState, MapCatalog,
+    DEFAULT_CATALOG_URL,
+};
+use et_core::moonwalk::MoonwalkCoach;
+use et_core::recorder::{
+    count_queued_uploads, default_dbd_video_dir, format_clock, AutoRecordEngine, RecordState,
+};
 use et_core::state::OverlayState;
 use et_core::updater::{check_for_update, UpdateInfo};
 use et_core::VERSION;
 use et_render::canvas::{pixmap_to_bgra_premul, TextEngine};
 use et_render::chase_record::{render_chase_overlay, render_record_overlay};
-use et_render::history::{render_history_overlay, render_stats_overlay};
+use et_render::history::{render_history_overlay, render_stats_overlay_with_matchups};
 use et_render::input::{render_input_overlay, InputAnimator};
-use et_render::map_callout::render_map_callout_overlay;
+use et_render::map_callout::render_map_callout_overlay_with_stats;
+use et_render::moonwalk::render_moonwalk_overlay;
 use et_render::new_pixmap;
 use et_render::settings_canvas::{item_origin, WINDOW_HEIGHT, WINDOW_WIDTH};
 use et_settings::events::SettingsAction;
@@ -54,6 +68,8 @@ pub struct HudRuntime {
     state: OverlayState,
     animator: InputAnimator,
     chase: ChaseState,
+    moonwalk: MoonwalkCoach,
+    last_stick_l: (f64, f64),
     record_engine: AutoRecordEngine,
     record_state: RecordState,
     catalog: MapCatalog,
@@ -62,6 +78,7 @@ pub struct HudRuntime {
     poller: Option<HistoryPoller>,
     history_snap: HistorySnapshot,
     stats_snap: HomeStatsSnapshot,
+    insights_snap: PlatformInsights,
     text: TextEngine,
     pub settings_ui: SettingsUi,
     settings_pixmap: Pixmap,
@@ -79,9 +96,17 @@ pub struct HudRuntime {
 
     settings_hk_sources: HashSet<String>,
     record_hk_sources: HashSet<String>,
+    bookmark_hk_sources: HashSet<String>,
     map_mode_hk_sources: HashSet<String>,
     update_info: Option<UpdateInfo>,
     update_checked: bool,
+
+    active_clip_bookmarks: Vec<HighlightBookmark>,
+    clip_started_utc: Option<String>,
+    clip_started_at: Option<f64>,
+    clip_map_name: Option<String>,
+    pending_clip_tag: Option<(PathBuf, ClipMetadataSidecar, f64)>,
+    last_seen_match_id: Option<String>,
 }
 
 impl HudRuntime {
@@ -113,8 +138,15 @@ impl HudRuntime {
         if args.show_recording {
             config.show_recording = true;
         }
+        if args.show_moonwalk {
+            config.show_moonwalk = true;
+        }
 
-        let catalog = load_embedded_catalog();
+        let catalog_cache_path = config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("maps_callouts_cache.json");
+        let catalog = load_catalog_with_cache(&catalog_cache_path);
         let mut map_state = MapCalloutState::new(catalog.clone(), config.map_custom_variants);
         if args.demo && config.show_map {
             map_state.seed_demo();
@@ -146,15 +178,16 @@ impl HudRuntime {
             settings_ui.input_access.message = input_msg;
         }
 
-        let (history_snap, stats_snap, poller) = if args.demo {
+        let (history_snap, stats_snap, insights_snap, poller) = if args.demo {
             let h = HistorySnapshot {
                 cells: demo_cells(config.history_limit as usize, &config.history_role),
                 status: "Demo mode".to_string(),
                 has_token: true,
             };
             let s = demo_home_stats(&config.stats_period);
+            let ins = demo_platform_insights();
             settings_ui.set_history_status("Demo mode".to_string(), true);
-            (h, s, None)
+            (h, s, ins, None)
         } else {
             let p = HistoryPoller::new(
                 &token,
@@ -169,13 +202,32 @@ impl HudRuntime {
             p.start();
             let h = p.snapshot();
             let s = p.stats_snapshot();
+            let ins = p.insights_snapshot();
             settings_ui.set_history_status(h.status.clone(), has_token);
-            (h, s, Some(p))
+            (h, s, ins, Some(p))
         };
 
         let mut chase = ChaseState::new();
         if args.demo {
             chase.seed_demo(0.0);
+        }
+
+        let is_ctrl = matches!(config.input_mode.as_str(), "xbox" | "playstation");
+        let mut moonwalk = MoonwalkCoach::new(
+            config.moonwalk_target_ms,
+            config.moonwalk_auto_hide,
+            config.moonwalk_only_with_s,
+            is_ctrl,
+        );
+        moonwalk.configure(
+            config.moonwalk_target_ms,
+            config.moonwalk_auto_hide,
+            config.moonwalk_only_with_s,
+            is_ctrl,
+            &config.key_bindings,
+        );
+        if args.demo && config.show_moonwalk {
+            moonwalk.seed_demo(is_ctrl);
         }
 
         let record_engine = AutoRecordEngine::new();
@@ -202,6 +254,12 @@ impl HudRuntime {
         last_dims.insert("chase", (240, 62));
         last_dims.insert("record", (180, 48));
         last_dims.insert("map", (244, 276));
+        last_dims.insert("moonwalk", (280, 112));
+
+        let last_seen_match_id = insights_snap
+            .latest_match
+            .as_ref()
+            .map(|m| m.match_id.clone());
 
         Self {
             config,
@@ -217,6 +275,8 @@ impl HudRuntime {
             state: OverlayState::default(),
             animator: InputAnimator::new(),
             chase,
+            moonwalk,
+            last_stick_l: (0.0, 0.0),
             record_engine,
             record_state,
             catalog,
@@ -225,6 +285,7 @@ impl HudRuntime {
             poller,
             history_snap,
             stats_snap,
+            insights_snap,
             text: TextEngine::new(),
             settings_ui,
             settings_pixmap: Pixmap::new(WINDOW_WIDTH, WINDOW_HEIGHT).expect("settings pixmap"),
@@ -240,9 +301,16 @@ impl HudRuntime {
             event_tx,
             settings_hk_sources: HashSet::new(),
             record_hk_sources: HashSet::new(),
+            bookmark_hk_sources: HashSet::new(),
             map_mode_hk_sources: HashSet::new(),
             update_info: None,
             update_checked: false,
+            active_clip_bookmarks: Vec::new(),
+            clip_started_utc: None,
+            clip_started_at: None,
+            clip_map_name: None,
+            pending_clip_tag: None,
+            last_seen_match_id,
         }
     }
 
@@ -310,6 +378,11 @@ impl HudRuntime {
                     self.state.press_key(&name, &source);
                 } else {
                     self.state.release_key(&name, &source);
+                }
+                if self.config.show_moonwalk && !self.demo_mode && !text_focused {
+                    if self.moonwalk.on_key(&name, pressed, &source, now) {
+                        self.dirty_overlays.insert(OverlayKind::Moonwalk);
+                    }
                 }
                 self.dirty_overlays.insert(OverlayKind::Input);
             }
@@ -391,6 +464,19 @@ impl HudRuntime {
             }
             PlatformEvent::GamepadAxis { axis, value } => {
                 self.state.set_gamepad_axis(axis, value);
+                if axis == "LX" {
+                    self.last_stick_l.0 = value;
+                } else if axis == "LY" {
+                    self.last_stick_l.1 = value;
+                }
+                if (axis == "LX" || axis == "LY") && self.config.show_moonwalk && !self.demo_mode {
+                    if self
+                        .moonwalk
+                        .on_stick(self.last_stick_l.0, self.last_stick_l.1, now)
+                    {
+                        self.dirty_overlays.insert(OverlayKind::Moonwalk);
+                    }
+                }
                 self.dirty_overlays.insert(OverlayKind::Input);
             }
             PlatformEvent::Hotkey {
@@ -447,6 +533,7 @@ impl HudRuntime {
                             .is_ok()
                         {
                             self.record_state.mark_started(now);
+                            self.on_recording_started(now);
                             self.dirty_overlays.insert(OverlayKind::Record);
                         }
                     } else if cmd == Some("stop") && is_rec {
@@ -455,6 +542,7 @@ impl HudRuntime {
                             .stop_recording(self.config.record_min_seconds)
                             .unwrap_or_default();
                         self.record_state.mark_stopped(now, &note);
+                        self.on_recording_stopped(now);
                         self.dirty_overlays.insert(OverlayKind::Record);
                     }
                 }
@@ -464,6 +552,7 @@ impl HudRuntime {
                         self.ocr_probe_deadlines = vec![now + 0.7, now + 1.8, now + 3.0];
                     } else if phase == "lobby_return" && self.config.show_map {
                         self.map_state.on_lobby_return();
+                        self.clip_map_name = None;
                         self.dirty_overlays.insert(OverlayKind::Map);
                         self.settings_dirty = true;
                     }
@@ -475,12 +564,30 @@ impl HudRuntime {
                     let map_name = self.catalog.realms[m.realm_idx].maps[m.map_idx].name.clone();
                     let realm_name = self.catalog.realms[m.realm_idx].short_name.clone();
                     self.map_state.apply_ocr_match(m);
+                    self.clip_map_name = Some(map_name.clone());
                     self.ocr_probe_deadlines.clear();
                     self.settings_ui.map_status_note =
                         format!("Detected: {map_name} ({realm_name})");
                     self.dirty_overlays.insert(OverlayKind::Map);
                     self.settings_dirty = true;
                 }
+            }
+            PlatformEvent::CatalogSynced { result } => {
+                match result {
+                    Ok((new_cat, variants)) => {
+                        let maps_n = new_cat.maps.len();
+                        self.catalog = new_cat.clone();
+                        self.map_state.replace_catalog(new_cat);
+                        self.settings_ui.map_status_note = format!(
+                            "Catalog synced: {maps_n} maps · {variants} variants (cached)"
+                        );
+                        self.dirty_overlays.insert(OverlayKind::Map);
+                    }
+                    Err(err) => {
+                        self.settings_ui.map_status_note = err;
+                    }
+                }
+                self.settings_dirty = true;
             }
             PlatformEvent::SettingsUi(ui_ev) => {
                 let actions = self.settings_ui.handle_event(
@@ -523,7 +630,7 @@ impl HudRuntime {
             return;
         }
 
-        // 2. Chase Stopwatch hotkeys (F6/F7/F10)
+        // 2. Chase Stopwatch hotkeys (F1/F2/F3)
         if self.config.show_chase
             && self
                 .chase
@@ -541,7 +648,7 @@ impl HudRuntime {
             self.dirty_overlays.insert(OverlayKind::Chase);
         }
 
-        // 3. Manual Recorder toggle hotkey (F9)
+        // 3. Manual Recorder toggle hotkey (F4)
         if self.config.show_recording && key == self.config.record_toggle_key {
             let was = !self.record_hk_sources.is_empty();
             if pressed {
@@ -556,6 +663,7 @@ impl HudRuntime {
                         .stop_recording(self.config.record_min_seconds)
                         .unwrap_or_default();
                     self.record_state.mark_stopped(now, &note);
+                    self.on_recording_stopped(now);
                     self.record_engine.on_manual_toggle(false);
                 } else if self
                     .system
@@ -563,13 +671,27 @@ impl HudRuntime {
                     .is_ok()
                 {
                     self.record_state.mark_started(now);
+                    self.on_recording_started(now);
                     self.record_engine.on_manual_toggle(true);
                 }
                 self.dirty_overlays.insert(OverlayKind::Record);
             }
         }
 
-        // 4. Map Picker hotkey (F5)
+        // 4. Highlight Bookmark hotkey (default F7)
+        if key == self.config.highlight_bookmark_key {
+            let was = !self.bookmark_hk_sources.is_empty();
+            if pressed {
+                self.bookmark_hk_sources.insert(source.to_string());
+            } else {
+                self.bookmark_hk_sources.remove(source);
+            }
+            if pressed && !was {
+                self.stamp_highlight_bookmark(now);
+            }
+        }
+
+        // 5. Map Picker hotkey (F5)
         if self.config.show_map
             && self
                 .map_state
@@ -579,7 +701,7 @@ impl HudRuntime {
             self.dirty_overlays.insert(OverlayKind::Map);
         }
 
-        // 5. Map Display Mode cycle hotkey (F4)
+        // 6. Map Display Mode cycle hotkey (F6)
         if self.config.show_map && key == self.config.map_mode_cycle_key {
             let was = !self.map_mode_hk_sources.is_empty();
             if pressed {
@@ -601,6 +723,176 @@ impl HudRuntime {
         }
     }
 
+    fn sync_moonwalk_config(&mut self) {
+        let is_ctrl = matches!(self.config.input_mode.as_str(), "xbox" | "playstation");
+        self.moonwalk.configure(
+            self.config.moonwalk_target_ms,
+            self.config.moonwalk_auto_hide,
+            self.config.moonwalk_only_with_s,
+            is_ctrl,
+            &self.config.key_bindings,
+        );
+        if self.demo_mode && self.config.show_moonwalk {
+            self.moonwalk.seed_demo(is_ctrl);
+        }
+    }
+
+    fn on_recording_started(&mut self, now: f64) {
+        self.active_clip_bookmarks.clear();
+        self.clip_started_utc = Some(Utc::now().to_rfc3339());
+        self.clip_started_at = Some(now);
+        self.pending_clip_tag = None;
+    }
+
+    fn on_recording_stopped(&mut self, now: f64) {
+        if !self.config.record_auto_tag_clips {
+            self.active_clip_bookmarks.clear();
+            self.clip_started_at = None;
+            return;
+        }
+        let video_dir = default_dbd_video_dir();
+        let Some(video_path) = find_latest_recording(&video_dir, 90) else {
+            self.active_clip_bookmarks.clear();
+            self.clip_started_at = None;
+            return;
+        };
+        let duration_sec = self
+            .clip_started_at
+            .map(|t0| (now - t0).max(0.0))
+            .unwrap_or(0.0);
+        let map_name = self.clip_map_name.clone().or_else(|| {
+            let m = self.map_state.snapshot(now);
+            m.map_def.map(|d| d.name)
+        });
+        let c_snap = self.chase.snapshot(now);
+        let mw_snap = self.moonwalk.snapshot(now);
+        let file_name = video_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "recording.mp4".to_string());
+        let sidecar = ClipMetadataSidecar {
+            version: "1.0",
+            recording_file: file_name,
+            started_utc: self
+                .clip_started_utc
+                .clone()
+                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            ended_utc: Utc::now().to_rfc3339(),
+            duration_sec,
+            map_name: map_name.clone(),
+            api_match_id: None,
+            api_role: None,
+            api_result: None,
+            api_kills: None,
+            api_killer_name: None,
+            chase_count: c_snap.chases.len(),
+            best_chase_sec: c_snap.best(),
+            best_moonwalk_streak: mw_snap.best_streak,
+            bookmarks: std::mem::take(&mut self.active_clip_bookmarks),
+        };
+
+        let mut target_path = video_path.clone();
+        if let Some(renamed) = build_tagged_clip_path(&video_path, map_name.as_deref(), None, None, None) {
+            if std::fs::rename(&video_path, &renamed).is_ok() {
+                target_path = renamed;
+            }
+        }
+        let mut final_sidecar = sidecar;
+        if let Some(fname) = target_path.file_name() {
+            final_sidecar.recording_file = fname.to_string_lossy().to_string();
+        }
+        let _ = write_sidecar_json(&target_path, &final_sidecar);
+        // Keep a 90s window so if Entity Tracker API syncs the match shortly after trial end,
+        // we enrich the sidecar + clip name with role / kills / result automatically!
+        self.pending_clip_tag = Some((target_path, final_sidecar, now + 90.0));
+        self.clip_started_at = None;
+    }
+
+    fn maybe_enrich_pending_clip(&mut self, now: f64) {
+        let Some(latest) = self.insights_snap.latest_match.clone() else {
+            return;
+        };
+        let is_new = self.last_seen_match_id.as_deref() != Some(latest.match_id.as_str());
+        self.last_seen_match_id = Some(latest.match_id.clone());
+        if !is_new {
+            return;
+        }
+        let Some((mut path, mut sidecar, deadline)) = self.pending_clip_tag.take() else {
+            return;
+        };
+        if now > deadline || !path.is_file() {
+            return;
+        }
+        let map_name = sidecar.map_name.clone().or(latest.map_name.clone());
+        sidecar.map_name = map_name.clone();
+        sidecar.api_match_id = Some(latest.match_id);
+        sidecar.api_role = Some(latest.role.clone());
+        sidecar.api_result = Some(latest.result.clone());
+        sidecar.api_kills = latest.kills;
+        sidecar.api_killer_name = latest.killer_name;
+
+        if let Some(renamed) = build_tagged_clip_path(
+            &path,
+            map_name.as_deref(),
+            Some(&latest.role),
+            Some(&latest.result),
+            latest.kills,
+        ) {
+            let old_sidecar = path.with_extension("meta.json");
+            if std::fs::rename(&path, &renamed).is_ok() {
+                let _ = std::fs::remove_file(old_sidecar);
+                path = renamed;
+                if let Some(fname) = path.file_name() {
+                    sidecar.recording_file = fname.to_string_lossy().to_string();
+                }
+            }
+        }
+        let _ = write_sidecar_json(&path, &sidecar);
+    }
+
+    fn stamp_highlight_bookmark(&mut self, now: f64) {
+        let offset = self
+            .clip_started_at
+            .map(|t0| (now - t0).max(0.0))
+            .unwrap_or_else(|| {
+                let rs = self.record_state.snapshot(
+                    now,
+                    self.config.record_warn_minutes,
+                    self.config.record_idle_remind_sec,
+                    self.config.record_auto_audio,
+                );
+                if rs.running { rs.elapsed } else { now }
+            });
+        let clock = format_clock(offset);
+        let map_name = self
+            .map_state
+            .snapshot(now)
+            .map_def
+            .map(|d| d.name)
+            .or_else(|| self.clip_map_name.clone());
+        let c_snap = self.chase.snapshot(now);
+        let chase_sec = if c_snap.running {
+            Some(c_snap.elapsed)
+        } else {
+            c_snap.chases.first().copied()
+        };
+        let mw_streak = self.moonwalk.snapshot(now).streak;
+        let bm = HighlightBookmark {
+            offset_sec: offset,
+            clock: clock.clone(),
+            wall_utc: Utc::now().to_rfc3339(),
+            map_name,
+            chase_sec,
+            moonwalk_streak: mw_streak,
+            label: "Highlight".to_string(),
+        };
+        let _ = append_global_bookmark_log(&default_dbd_video_dir(), &bm);
+        self.active_clip_bookmarks.push(bm);
+        self.record_state
+            .flash_status(format!("MARKED {clock}"), now, 2.5);
+        self.dirty_overlays.insert(OverlayKind::Record);
+    }
+
     fn apply_settings_action(&mut self, action: SettingsAction, _now: f64) {
         match action {
             SettingsAction::ConfigChanged(field) => {
@@ -615,6 +907,18 @@ impl HudRuntime {
                 if field == "map_custom_variants" || field == "reset" {
                     self.map_state
                         .set_include_custom_variants(self.config.map_custom_variants);
+                }
+                if matches!(
+                    field.as_str(),
+                    "show_moonwalk"
+                        | "moonwalk_target_ms"
+                        | "moonwalk_auto_hide"
+                        | "moonwalk_only_with_s"
+                        | "input_mode"
+                        | "key_bindings"
+                        | "reset"
+                ) {
+                    self.sync_moonwalk_config();
                 }
                 if matches!(
                     field.as_str(),
@@ -665,6 +969,22 @@ impl HudRuntime {
             SettingsAction::ResetChases => {
                 self.chase.reset();
                 self.dirty_overlays.insert(OverlayKind::Chase);
+            }
+            SettingsAction::ResetMoonwalkSession => {
+                self.moonwalk.reset_session();
+                self.dirty_overlays.insert(OverlayKind::Moonwalk);
+            }
+            SettingsAction::SyncMapCatalog => {
+                let cache_path = self
+                    .config_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("maps_callouts_cache.json");
+                let tx = self.event_tx.clone();
+                thread::spawn(move || {
+                    let result = sync_remote_catalog(DEFAULT_CATALOG_URL, &cache_path);
+                    let _ = tx.send(PlatformEvent::CatalogSynced { result });
+                });
             }
             SettingsAction::MapAction(kind) => {
                 if kind == "rescan" {
@@ -786,7 +1106,7 @@ impl HudRuntime {
             self.dirty_overlays.insert(OverlayKind::Input);
         }
 
-        // Active chase / recorder timers animate continuously
+        // Active chase / recorder / moonwalk timers animate continuously
         if self.config.show_chase && self.chase.snapshot(now).running {
             self.dirty_overlays.insert(OverlayKind::Chase);
         }
@@ -797,6 +1117,14 @@ impl HudRuntime {
                 self.record_state.queued_uploads = count_queued_uploads(&dir);
             }
             self.dirty_overlays.insert(OverlayKind::Record);
+        }
+        if self.config.show_moonwalk {
+            if self.demo_mode {
+                // Keep demo preview crisp without drifting into overhold
+                self.dirty_overlays.insert(OverlayKind::Moonwalk);
+            } else if self.moonwalk.tick(now) {
+                self.dirty_overlays.insert(OverlayKind::Moonwalk);
+            }
         }
 
         // Scheduled spawn-banner OCR probes (+0.7s / +1.8s / +3.0s)
@@ -810,7 +1138,7 @@ impl HudRuntime {
             self.dirty_overlays.insert(OverlayKind::Map);
         }
 
-        // Poll background API poller snapshots
+        // Poll background API poller snapshots & PlatformInsights
         if let Some(poller) = &self.poller {
             let h = poller.snapshot();
             if h != self.history_snap {
@@ -825,11 +1153,26 @@ impl HudRuntime {
                 self.stats_snap = s;
                 self.dirty_overlays.insert(OverlayKind::Stats);
             }
+            let ins = poller.insights_snapshot();
+            if ins != self.insights_snap {
+                self.insights_snap = ins;
+                self.dirty_overlays.insert(OverlayKind::Map);
+                if self.config.stats_show_matchups {
+                    self.dirty_overlays.insert(OverlayKind::Stats);
+                }
+                self.maybe_enrich_pending_clip(now);
+            }
         }
 
         // Render every visible & dirty overlay
         let mut frames = Vec::with_capacity(OverlayKind::ALL.len());
         let mon = self.active_monitor.clone();
+        let mw_eval_t = if self.demo_mode { 100.0 } else { now };
+        let mw_snap = if self.config.show_moonwalk {
+            Some(self.moonwalk.snapshot(mw_eval_t))
+        } else {
+            None
+        };
 
         for &kind in OverlayKind::ALL {
             let visible = match kind {
@@ -839,6 +1182,10 @@ impl HudRuntime {
                 OverlayKind::Chase => self.config.show_chase,
                 OverlayKind::Record => self.config.show_recording,
                 OverlayKind::Map => self.config.show_map,
+                OverlayKind::Moonwalk => {
+                    self.config.show_moonwalk
+                        && mw_snap.as_ref().map(|s| s.visible).unwrap_or(false)
+                }
             };
 
             if !visible {
@@ -904,19 +1251,21 @@ impl HudRuntime {
                 }
                 OverlayKind::Stats => {
                     let eff = self.config.effective_scale(self.config.stats_scale);
-                    let lay = build_stats_layout(
+                    let lay = build_stats_layout_ext(
                         self.config.stats_show_overall,
                         self.config.stats_show_survivor,
                         self.config.stats_show_killer,
                         self.config.stats_show_session,
                         self.config.stats_show_recent_roles,
+                        self.config.stats_show_matchups,
                         eff,
                     );
                     let mut p = new_pixmap(lay.window_width, lay.window_height);
-                    render_stats_overlay(
+                    render_stats_overlay_with_matchups(
                         &mut p,
                         &mut self.text,
                         &self.stats_snap,
+                        &self.insights_snap.killer_matchups,
                         &self.config,
                         &lay,
                     );
@@ -963,8 +1312,28 @@ impl HudRuntime {
                         m_snap.picker_items.len().max(1),
                         &self.config.map_display_mode,
                     );
+                    let map_badge = m_snap.map_def.as_ref().and_then(|md| {
+                        self.insights_snap
+                            .lookup_map(&md.name, &md.slug, &md.aliases)
+                            .map(|st| st.format_badge())
+                    });
                     let mut p = new_pixmap(lay.window_width, lay.window_height);
-                    render_map_callout_overlay(&mut p, &mut self.text, &m_snap, &self.config, &lay);
+                    render_map_callout_overlay_with_stats(
+                        &mut p,
+                        &mut self.text,
+                        &m_snap,
+                        &self.config,
+                        &lay,
+                        map_badge.as_deref(),
+                    );
+                    p
+                }
+                OverlayKind::Moonwalk => {
+                    let s = mw_snap.as_ref().unwrap();
+                    let eff = self.config.effective_scale(self.config.moonwalk_scale);
+                    let lay = build_moonwalk_layout(eff);
+                    let mut p = new_pixmap(lay.window_width, lay.window_height);
+                    render_moonwalk_overlay(&mut p, &mut self.text, s, &self.config, &lay);
                     p
                 }
             };

@@ -44,6 +44,10 @@ pub enum SettingsAction {
     ClearToken,
     /// Clear current chase session history.
     ResetChases,
+    /// Reset Moonwalk Teacher session streak & personal best.
+    ResetMoonwalkSession,
+    /// Passively sync canonical map callouts JSON from entity-tracker.com.
+    SyncMapCatalog,
     /// Map preview / override / flip / idle / rescan triggered.
     MapAction(String),
     /// User clicked "Check updates".

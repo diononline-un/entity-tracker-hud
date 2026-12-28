@@ -183,6 +183,19 @@ pub struct Config {
     pub map_mode_cycle_key: String,
     pub map_auto_detect: bool,
     pub map_custom_variants: bool,
+    pub map_show_api_stats: bool,
+    pub stats_show_matchups: bool,
+    pub show_moonwalk: bool,
+    pub moonwalk_anchor: String,
+    pub moonwalk_scale: f64,
+    pub moonwalk_margin: i32,
+    pub moonwalk_pos_x: Option<f64>,
+    pub moonwalk_pos_y: Option<f64>,
+    pub moonwalk_target_ms: i32,
+    pub moonwalk_auto_hide: bool,
+    pub moonwalk_only_with_s: bool,
+    pub highlight_bookmark_key: String,
+    pub record_auto_tag_clips: bool,
 }
 
 impl Default for Config {
@@ -270,6 +283,19 @@ impl Default for Config {
             map_mode_cycle_key: "F6".to_string(),
             map_auto_detect: true,
             map_custom_variants: true,
+            map_show_api_stats: true,
+            stats_show_matchups: false,
+            show_moonwalk: false,
+            moonwalk_anchor: "bottom-center".to_string(),
+            moonwalk_scale: 1.0,
+            moonwalk_margin: 16,
+            moonwalk_pos_x: None,
+            moonwalk_pos_y: None,
+            moonwalk_target_ms: crate::moonwalk::DEFAULT_MOONWALK_TARGET_MS,
+            moonwalk_auto_hide: false,
+            moonwalk_only_with_s: true,
+            highlight_bookmark_key: "F7".to_string(),
+            record_auto_tag_clips: true,
         }
     }
 }
@@ -653,6 +679,58 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
     if let Some(b) = tbl.get("map_custom_variants").and_then(val_bool) {
         cfg.map_custom_variants = b;
     }
+    if let Some(b) = tbl.get("map_show_api_stats").and_then(val_bool) {
+        cfg.map_show_api_stats = b;
+    }
+    if let Some(b) = tbl.get("stats_show_matchups").and_then(val_bool) {
+        cfg.stats_show_matchups = b;
+    }
+    if let Some(b) = tbl.get("show_moonwalk").and_then(val_bool) {
+        cfg.show_moonwalk = b;
+    }
+    if let Some(s) = tbl.get("moonwalk_anchor").and_then(val_str) {
+        cfg.moonwalk_anchor = if is_valid_anchor(&s) {
+            s
+        } else {
+            "bottom-center".to_string()
+        };
+    }
+    if let Some(f) = tbl.get("moonwalk_scale").and_then(val_f64) {
+        cfg.moonwalk_scale = f.clamp(0.6, 2.0);
+    }
+    if let Some(i) = tbl.get("moonwalk_margin").and_then(val_i32) {
+        cfg.moonwalk_margin = i.max(0);
+    }
+    if let (Some(x), Some(y)) = (
+        tbl.get("moonwalk_pos_x").and_then(val_f64),
+        tbl.get("moonwalk_pos_y").and_then(val_f64),
+    ) {
+        cfg.moonwalk_pos_x = Some(x.clamp(0.0, 1.0));
+        cfg.moonwalk_pos_y = Some(y.clamp(0.0, 1.0));
+    }
+    if let Some(i) = tbl.get("moonwalk_target_ms").and_then(val_i32) {
+        cfg.moonwalk_target_ms = i.clamp(
+            crate::moonwalk::MIN_MOONWALK_TARGET_MS,
+            crate::moonwalk::MAX_MOONWALK_TARGET_MS,
+        );
+    }
+    if let Some(b) = tbl.get("moonwalk_auto_hide").and_then(val_bool) {
+        cfg.moonwalk_auto_hide = b;
+    }
+    if let Some(b) = tbl.get("moonwalk_only_with_s").and_then(val_bool) {
+        cfg.moonwalk_only_with_s = b;
+    }
+    if let Some(s) = tbl.get("highlight_bookmark_key").and_then(val_str) {
+        let k = s.to_uppercase();
+        cfg.highlight_bookmark_key = if F_KEYS.contains(&k.as_str()) {
+            k
+        } else {
+            "F7".to_string()
+        };
+    }
+    if let Some(b) = tbl.get("record_auto_tag_clips").and_then(val_bool) {
+        cfg.record_auto_tag_clips = b;
+    }
 
     Ok(cfg)
 }
@@ -720,6 +798,7 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("stats_show_killer = {}", cfg.stats_show_killer),
         format!("stats_show_recent_roles = {}", cfg.stats_show_recent_roles),
         format!("stats_show_session = {}", cfg.stats_show_session),
+        format!("stats_show_matchups = {}", cfg.stats_show_matchups),
         format!("show_chase = {}", cfg.show_chase),
         format!("chase_anchor = {}", q(&cfg.chase_anchor)),
         format!("chase_scale = {}", cfg.chase_scale),
@@ -752,6 +831,8 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("record_mic = {}", q(&cfg.record_mic)),
         format!("record_auto_audio = {}", cfg.record_auto_audio),
         format!("record_auto_start = {}", q(&cfg.record_auto_start)),
+        format!("highlight_bookmark_key = {}", q(&cfg.highlight_bookmark_key)),
+        format!("record_auto_tag_clips = {}", cfg.record_auto_tag_clips),
         format!("show_map = {}", cfg.show_map),
         format!("map_anchor = {}", q(&cfg.map_anchor)),
         format!("map_scale = {}", cfg.map_scale),
@@ -768,6 +849,20 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("map_mode_cycle_key = {}", q(&cfg.map_mode_cycle_key)),
         format!("map_auto_detect = {}", cfg.map_auto_detect),
         format!("map_custom_variants = {}", cfg.map_custom_variants),
+        format!("map_show_api_stats = {}", cfg.map_show_api_stats),
+        format!("show_moonwalk = {}", cfg.show_moonwalk),
+        format!("moonwalk_anchor = {}", q(&cfg.moonwalk_anchor)),
+        format!("moonwalk_scale = {}", cfg.moonwalk_scale),
+        format!("moonwalk_margin = {}", cfg.moonwalk_margin),
+    ]);
+    if let (Some(x), Some(y)) = (cfg.moonwalk_pos_x, cfg.moonwalk_pos_y) {
+        lines.push(format!("moonwalk_pos_x = {x:.4}"));
+        lines.push(format!("moonwalk_pos_y = {y:.4}"));
+    }
+    lines.extend([
+        format!("moonwalk_target_ms = {}", cfg.moonwalk_target_ms),
+        format!("moonwalk_auto_hide = {}", cfg.moonwalk_auto_hide),
+        format!("moonwalk_only_with_s = {}", cfg.moonwalk_only_with_s),
     ]);
 
     let clean_binds = normalize_key_bindings(&cfg.key_bindings);

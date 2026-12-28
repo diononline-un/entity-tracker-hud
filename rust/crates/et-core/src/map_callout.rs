@@ -694,10 +694,73 @@ pub fn parse_map_catalog(payload: &Value) -> MapCatalog {
     }
 }
 
+pub const DEFAULT_CATALOG_URL: &str = "https://entity-tracker.com/dbd-info/maps_callouts.json";
+
 pub fn load_embedded_catalog() -> MapCatalog {
     let val: Value =
         serde_json::from_str(EMBEDDED_CATALOG_JSON).expect("Embedded maps_callouts.json must parse");
     parse_map_catalog(&val)
+}
+
+/// Load the locally cached map catalog if valid and non-empty, otherwise fall back to the embedded catalog.
+pub fn load_catalog_with_cache(cache_path: &std::path::Path) -> MapCatalog {
+    if let Ok(raw) = std::fs::read_to_string(cache_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
+            if ver == "1.0" {
+                let cat = parse_map_catalog(&val);
+                if !cat.maps.is_empty() && !cat.realms.is_empty() {
+                    return cat;
+                }
+            }
+        }
+    }
+    load_embedded_catalog()
+}
+
+/// Passively fetch the canonical `maps_callouts.json` from `entity-tracker.com`, validate it,
+/// cache it locally, and return `(catalog, variant_count)`.
+pub fn sync_remote_catalog(
+    url: &str,
+    cache_path: &std::path::Path,
+) -> Result<(MapCatalog, usize), String> {
+    let clean_url = url.trim();
+    if !clean_url.starts_with("https://") && !clean_url.starts_with("http://127.0.0.1") {
+        return Err("Catalog URL must use HTTPS.".to_string());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let resp = agent
+        .get(clean_url)
+        .set("Accept", "application/json")
+        .set("User-Agent", "entity-tracker-hud/0.10")
+        .call()
+        .map_err(|e| format!("Catalog fetch failed: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Catalog read failed: {e}"))?;
+    if body.len() > 2 * 1024 * 1024 {
+        return Err("Catalog response too large.".to_string());
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|_| "Invalid catalog JSON.".to_string())?;
+    let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    if ver != "1.0" {
+        return Err(format!("Unsupported catalog schema version: {ver}"));
+    }
+    let cat = parse_map_catalog(&val);
+    let variant_count: usize = cat.maps.iter().map(|m| m.variants.len()).sum();
+    if cat.maps.is_empty() || variant_count == 0 {
+        return Err("Remote catalog contains no maps.".to_string());
+    }
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = cache_path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| format!("Cache write failed: {e}"))?;
+    std::fs::rename(&tmp, cache_path).map_err(|e| format!("Cache commit failed: {e}"))?;
+    Ok((cat, variant_count))
 }
 
 pub fn compute_banner_crop_rect(
@@ -1488,6 +1551,28 @@ impl MapCalloutState {
             }
         }
         false
+    }
+
+    pub fn replace_catalog(&mut self, new_catalog: MapCatalog) {
+        let prev_slug = self
+            .catalog
+            .realms
+            .get(self.realm_idx)
+            .and_then(|r| r.maps.get(self.map_idx))
+            .map(|m| m.slug.clone());
+        let was_active = self.active;
+        let prev_variant = self.variant_idx;
+        self.catalog = new_catalog;
+        self.realm_idx = 0;
+        self.map_idx = 0;
+        self.variant_idx = 0;
+        if was_active {
+            if let Some(slug) = prev_slug {
+                if !self.select_by_slug(&slug, prev_variant) {
+                    self.active = false;
+                }
+            }
+        }
     }
 
     pub fn apply_ocr_match(&mut self, m: OcrMatch) -> bool {

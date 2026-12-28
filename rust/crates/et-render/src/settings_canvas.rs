@@ -25,6 +25,7 @@ pub const OVERLAY_ITEMS: &[(&str, &str, Rgb)] = &[
     ("chase", "Chase", ET_TRACKER),
     ("record", "REC", ET_BLOOD),
     ("map", "Map", ET_LEARN),
+    ("moonwalk", "Moon", et_core::colors::ET_GOOD),
 ];
 
 pub const SWATCHES: &[&str] = &[
@@ -48,6 +49,7 @@ pub fn item_enabled(config: &Config, item_id: &str) -> bool {
         "chase" => config.show_chase,
         "record" => config.show_recording,
         "map" => config.show_map,
+        "moonwalk" => config.show_moonwalk,
         _ => true,
     }
 }
@@ -60,6 +62,7 @@ pub fn set_item_enabled(config: &mut Config, item_id: &str, enabled: bool) {
         "chase" => config.show_chase = enabled,
         "record" => config.show_recording = enabled,
         "map" => config.show_map = enabled,
+        "moonwalk" => config.show_moonwalk = enabled,
         _ => {}
     }
 }
@@ -71,6 +74,7 @@ pub fn get_item_scale(config: &Config, item_id: &str) -> f64 {
         "chase" => config.chase_scale,
         "record" => config.record_scale,
         "map" => config.map_scale,
+        "moonwalk" => config.moonwalk_scale,
         _ => config.scale,
     }
 }
@@ -97,6 +101,10 @@ pub fn set_item_scale(config: &mut Config, item_id: &str, value: f64) -> &'stati
         "map" => {
             config.map_scale = v;
             "map_scale"
+        }
+        "moonwalk" => {
+            config.moonwalk_scale = v;
+            "moonwalk_scale"
         }
         _ => {
             config.scale = v;
@@ -156,6 +164,16 @@ pub fn item_origin(
             config.map_pos_x,
             config.map_pos_y,
         ),
+        "moonwalk" => resolve_origin(
+            &config.moonwalk_anchor,
+            mw,
+            mh,
+            ww,
+            wh,
+            config.moonwalk_margin,
+            config.moonwalk_pos_x,
+            config.moonwalk_pos_y,
+        ),
         _ => resolve_origin(
             &config.record_anchor,
             mw,
@@ -194,6 +212,10 @@ pub fn set_item_ratios(config: &mut Config, item_id: &str, rx: f64, ry: f64) {
         "map" => {
             config.map_pos_x = Some(rx);
             config.map_pos_y = Some(ry);
+        }
+        "moonwalk" => {
+            config.moonwalk_pos_x = Some(rx);
+            config.moonwalk_pos_y = Some(ry);
         }
         _ => {}
     }

@@ -401,6 +401,8 @@ pub struct RecordState {
     pub auto_armed: bool,
     pub audio_hint: String,
     pub status: String,
+    flash_text: String,
+    flash_until: f64,
 }
 
 impl RecordState {
@@ -414,7 +416,15 @@ impl RecordState {
             auto_armed: false,
             audio_hint: String::new(),
             status: String::new(),
+            flash_text: String::new(),
+            flash_until: 0.0,
         }
+    }
+
+    /// Briefly display a transient status chip (e.g. `MARKED 02:41`) on the Recording pill.
+    pub fn flash_status(&mut self, text: impl Into<String>, now: f64, duration_sec: f64) {
+        self.flash_text = text.into();
+        self.flash_until = now + duration_sec.max(0.2);
     }
 
     pub fn running(&self) -> bool {
@@ -500,6 +510,12 @@ impl RecordState {
         let warn_sec = warn_minutes.max(1) as f64 * 60.0;
         let remind_sec = idle_remind_seconds.max(5) as f64;
 
+        let effective_status = if !self.flash_text.is_empty() && now < self.flash_until {
+            self.flash_text.clone()
+        } else {
+            self.status.clone()
+        };
+
         if let Some(started) = self.started_at {
             let elapsed = (now - started).max(0.0);
             return RecordSnapshot {
@@ -513,7 +529,7 @@ impl RecordState {
                 auto_mode,
                 auto_armed: self.auto_armed,
                 audio_hint: self.audio_hint.clone(),
-                status: self.status.clone(),
+                status: effective_status,
             };
         }
 
@@ -539,7 +555,7 @@ impl RecordState {
             auto_mode,
             auto_armed: self.auto_armed,
             audio_hint: self.audio_hint.clone(),
-            status: self.status.clone(),
+            status: effective_status,
         }
     }
 }

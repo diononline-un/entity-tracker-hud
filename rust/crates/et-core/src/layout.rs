@@ -129,6 +129,22 @@ pub struct StatsLayout {
     pub card_rects: Vec<Rect>,
     pub survivor_strip_rect: Option<Rect>,
     pub killer_strip_rect: Option<Rect>,
+    pub matchup_strip_rect: Option<Rect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MoonwalkLayout {
+    pub scale: f64,
+    pub card_width: f64,
+    pub card_height: f64,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub header_rect: Rect,
+    pub left_tile: Rect,
+    pub right_tile: Rect,
+    pub meter_rect: Rect,
+    pub cue_rect: Rect,
+    pub footer_rect: Rect,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -566,6 +582,26 @@ pub fn build_stats_layout(
     show_recent_roles: bool,
     scale: f64,
 ) -> StatsLayout {
+    build_stats_layout_ext(
+        show_overall,
+        show_survivor,
+        show_killer,
+        show_session,
+        show_recent_roles,
+        false,
+        scale,
+    )
+}
+
+pub fn build_stats_layout_ext(
+    show_overall: bool,
+    show_survivor: bool,
+    show_killer: bool,
+    show_session: bool,
+    show_recent_roles: bool,
+    show_matchups: bool,
+    scale: f64,
+) -> StatsLayout {
     let mut keys = Vec::new();
     if show_overall {
         keys.push("overall".to_string());
@@ -589,7 +625,7 @@ pub fn build_stats_layout(
     } else {
         0.0
     };
-    let inner_w = if show_recent_roles {
+    let inner_w = if show_recent_roles || show_matchups {
         raw_top_w.max(STATS_MIN_INNER_W)
     } else {
         raw_top_w.max(STATS_CARD_W)
@@ -623,6 +659,15 @@ pub fn build_stats_layout(
         y += STATS_STRIP_H;
     }
 
+    let mut matchup_strip = None;
+    if show_matchups {
+        if count > 0 || show_recent_roles {
+            y += STATS_GAP;
+        }
+        matchup_strip = Some(Rect::new(STATS_PAD, y, inner_w, 22.0));
+        y += 22.0;
+    }
+
     let mut card_width = inner_w + STATS_PAD * 2.0;
     let mut card_height = y + STATS_PAD;
 
@@ -632,6 +677,7 @@ pub fn build_stats_layout(
         }
         surv_strip = surv_strip.map(|r| r.scaled(scale));
         kill_strip = kill_strip.map(|r| r.scaled(scale));
+        matchup_strip = matchup_strip.map(|r| r.scaled(scale));
         card_width *= scale;
         card_height *= scale;
     }
@@ -646,6 +692,41 @@ pub fn build_stats_layout(
         card_rects,
         survivor_strip_rect: surv_strip,
         killer_strip_rect: kill_strip,
+        matchup_strip_rect: matchup_strip,
+    }
+}
+
+pub fn build_moonwalk_layout(scale: f64) -> MoonwalkLayout {
+    let cw = 264.0;
+    let ch = 96.0;
+    let pad = 8.0;
+    let header_rect = Rect::new(pad, 6.0, cw - pad * 2.0, 16.0);
+    let mid_y = 26.0;
+    let tile_w = 38.0;
+    let tile_h = 38.0;
+    let left_tile = Rect::new(pad, mid_y, tile_w, tile_h);
+    let right_tile = Rect::new(cw - pad - tile_w, mid_y, tile_w, tile_h);
+    let mid_x = pad + tile_w + 6.0;
+    let mid_w = cw - (pad + tile_w + 6.0) * 2.0;
+    let meter_rect = Rect::new(mid_x, mid_y, mid_w, 16.0);
+    let cue_rect = Rect::new(mid_x, mid_y + 20.0, mid_w, 18.0);
+    let footer_rect = Rect::new(pad, 70.0, cw - pad * 2.0, 20.0);
+
+    let s = scale.clamp(0.5, 2.5);
+    let card_width = cw * s;
+    let card_height = ch * s;
+    MoonwalkLayout {
+        scale: s,
+        card_width,
+        card_height,
+        window_width: card_width + SHADOW * 2.0 * s,
+        window_height: card_height + SHADOW * 2.0 * s,
+        header_rect: header_rect.scaled(s),
+        left_tile: left_tile.scaled(s),
+        right_tile: right_tile.scaled(s),
+        meter_rect: meter_rect.scaled(s),
+        cue_rect: cue_rect.scaled(s),
+        footer_rect: footer_rect.scaled(s),
     }
 }
 

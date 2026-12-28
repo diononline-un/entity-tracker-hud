@@ -89,6 +89,7 @@ enum DropdownId {
     SettingsHotkey,
     AutoStartMode,
     RecordToggleKey,
+    HighlightBookmarkKey,
     InputMode,
     KeybindSlot(String),
     ChaseToggleKey,
@@ -114,6 +115,7 @@ enum SliderId {
     RecordIdleSeconds,
     PanelAlpha,
     ChaseLimit,
+    MoonwalkTargetMs,
     HistoryLimit,
     MapAlpha,
 }
@@ -140,9 +142,11 @@ enum HitId {
     Swatch(usize),
     ResetKeybindsBtn,
     ClearChasesBtn,
+    ResetMoonwalkBtn,
     MapFlipBtn,
     MapIdleBtn,
     MapRescanBtn,
+    SyncCatalogBtn,
     ResetDefaultsBtn,
     QuitBtn,
     DoneBtn,
@@ -328,7 +332,14 @@ impl SettingsUi {
             ),
             DropdownId::RecordToggleKey => (
                 F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.record_toggle_key).unwrap_or(8),
+                F_KEYS.iter().position(|&k| k == config.record_toggle_key).unwrap_or(3),
+            ),
+            DropdownId::HighlightBookmarkKey => (
+                F_KEYS.iter().map(|s| s.to_string()).collect(),
+                F_KEYS
+                    .iter()
+                    .position(|&k| k == config.highlight_bookmark_key)
+                    .unwrap_or(6),
             ),
             DropdownId::InputMode => (
                 INPUT_MODE_LABELS.iter().map(|s| s.to_string()).collect(),
@@ -487,6 +498,12 @@ impl SettingsUi {
                 if let Some(&k) = F_KEYS.get(sel) {
                     config.record_toggle_key = k.to_string();
                     actions.push(SettingsAction::ConfigChanged("record_toggle_key".to_string()));
+                }
+            }
+            DropdownId::HighlightBookmarkKey => {
+                if let Some(&k) = F_KEYS.get(sel) {
+                    config.highlight_bookmark_key = k.to_string();
+                    actions.push(SettingsAction::ConfigChanged("highlight_bookmark_key".to_string()));
                 }
             }
             DropdownId::InputMode => {
@@ -675,6 +692,16 @@ impl SettingsUi {
                     actions.push(SettingsAction::ConfigChanged("chase_limit".to_string()));
                 }
             }
+            SliderId::MoonwalkTargetMs => {
+                let min_v = et_core::moonwalk::MIN_MOONWALK_TARGET_MS as f64;
+                let max_v = et_core::moonwalk::MAX_MOONWALK_TARGET_MS as f64;
+                let raw = min_v + frac * (max_v - min_v);
+                let val = (((raw / 5.0).round() * 5.0).clamp(min_v, max_v)) as i32;
+                if config.moonwalk_target_ms != val {
+                    config.moonwalk_target_ms = val;
+                    actions.push(SettingsAction::ConfigChanged("moonwalk_target_ms".to_string()));
+                }
+            }
             SliderId::HistoryLimit => {
                 let val = (5.0 + frac * 40.0).round().clamp(5.0, 45.0) as i32;
                 if config.history_limit != val {
@@ -719,8 +746,24 @@ impl SettingsUi {
                 config.show_map = !config.show_map;
                 true
             }
+            "show_moonwalk" => {
+                config.show_moonwalk = !config.show_moonwalk;
+                true
+            }
+            "moonwalk_auto_hide" => {
+                config.moonwalk_auto_hide = !config.moonwalk_auto_hide;
+                true
+            }
+            "moonwalk_only_with_s" => {
+                config.moonwalk_only_with_s = !config.moonwalk_only_with_s;
+                true
+            }
             "record_auto_audio" => {
                 config.record_auto_audio = !config.record_auto_audio;
+                true
+            }
+            "record_auto_tag_clips" => {
+                config.record_auto_tag_clips = !config.record_auto_tag_clips;
                 true
             }
             "show_numbers" => {
@@ -775,12 +818,20 @@ impl SettingsUi {
                 config.stats_show_session = !config.stats_show_session;
                 true
             }
+            "stats_show_matchups" => {
+                config.stats_show_matchups = !config.stats_show_matchups;
+                true
+            }
             "map_auto_detect" => {
                 config.map_auto_detect = !config.map_auto_detect;
                 true
             }
             "map_custom_variants" => {
                 config.map_custom_variants = !config.map_custom_variants;
+                true
+            }
+            "map_show_api_stats" => {
+                config.map_show_api_stats = !config.map_show_api_stats;
                 true
             }
             _ => false,
@@ -1094,6 +1145,7 @@ impl SettingsUi {
                         config.chase_scale = 1.0;
                         config.record_scale = 1.0;
                         config.map_scale = 1.0;
+                        config.moonwalk_scale = 1.0;
                         actions.push(SettingsAction::ConfigChanged("all_scales".to_string()));
                     }
                     HitId::Swatch(idx) => {
@@ -1109,6 +1161,9 @@ impl SettingsUi {
                     }
                     HitId::ClearChasesBtn => {
                         actions.push(SettingsAction::ResetChases);
+                    }
+                    HitId::ResetMoonwalkBtn => {
+                        actions.push(SettingsAction::ResetMoonwalkSession);
                     }
                     HitId::MapFlipBtn => {
                         if let Some(st) = map_state.as_deref_mut() {
@@ -1129,6 +1184,10 @@ impl SettingsUi {
                         Self::enable_map_if_needed(config, &mut actions);
                         self.map_status_note = "Scanning bottom-left trial banner…".to_string();
                         actions.push(SettingsAction::MapAction("rescan".to_string()));
+                    }
+                    HitId::SyncCatalogBtn => {
+                        self.map_status_note = "Syncing callout catalog from entity-tracker.com…".to_string();
+                        actions.push(SettingsAction::SyncMapCatalog);
                     }
                     HitId::ResetDefaultsBtn => {
                         *config = Config::default();
@@ -1932,7 +1991,9 @@ impl SettingsUi {
         let space_start = y;
         let canvas_w = CANVAS_WIDTH.min((w as u32).saturating_sub(32));
         let canvas_h = canvas_height_for_monitor(self.monitor_size.0, self.monitor_size.1, canvas_w);
-        let space_h = 32.0 + 12.0 + canvas_h as f32 + 12.0 + 76.0 + 12.0;
+        let grid_rows = (OVERLAY_ITEMS.len() + 2) / 3;
+        let grid_h = grid_rows as f32 * 34.0 + (grid_rows.saturating_sub(1)) as f32 * 4.0;
+        let space_h = 32.0 + 12.0 + canvas_h as f32 + 12.0 + grid_h + 12.0;
         c.fill_rect(0.0, space_start, w, space_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
         draw_space_header(
             c,
@@ -1970,18 +2031,19 @@ impl SettingsUi {
         });
         y += canvas_h as f32 + 12.0;
 
-        // 3×2 Overlay selector tiles + live visibility switches
+        // 3-column Overlay selector tiles + live visibility switches
         let grid_w = w - 32.0;
         let gap = 4.0_f32;
         let cell_w = ((grid_w - gap * 2.0) / 3.0).floor();
         let cell_h = 34.0_f32;
-        let toggle_map: [(&str, &'static str); 6] = [
+        let toggle_map: [(&str, &'static str); 7] = [
             ("input", "show_input"),
             ("history", "show_history"),
             ("stats", "show_stats"),
             ("chase", "show_chase"),
             ("record", "show_recording"),
             ("map", "show_map"),
+            ("moonwalk", "show_moonwalk"),
         ];
         for (idx, &(item_id, label_text, _rgb)) in OVERLAY_ITEMS.iter().enumerate() {
             let col = (idx % 3) as f32;
@@ -2174,11 +2236,11 @@ impl SettingsUi {
         y = s1_start + s1_h;
         c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
-        // Space 2: Manual override & duration cues
+        // Space 2: Manual override, bookmarks & duration cues
         let s2_start = y;
-        let s2_h = 32.0 + 12.0 + 36.0 * 3.0 + 14.0;
+        let s2_h = 32.0 + 12.0 + 36.0 * 4.0 + 34.0 + 14.0;
         c.fill_rect(0.0, s2_start, w, s2_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Manual override & duration cues", None, false, font);
+        draw_space_header(c, 0.0, y, w, 32.0, "Manual override, bookmarks & duration cues", None, false, font);
         y += 44.0;
 
         y = self.draw_dropdown_row(
@@ -2192,6 +2254,28 @@ impl SettingsUi {
             config,
             None,
             None,
+            font,
+        );
+        y = self.draw_dropdown_row(
+            c,
+            y,
+            w,
+            "Highlight bookmark hotkey (stamps clip time)",
+            DropdownId::HighlightBookmarkKey,
+            92.0,
+            None,
+            config,
+            None,
+            None,
+            font,
+        );
+        y = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Auto-tag clips with OCR map & API result (.meta.json)",
+            "record_auto_tag_clips",
+            config.record_auto_tag_clips,
             font,
         );
         y = self.draw_slider_row(
@@ -2525,7 +2609,84 @@ impl SettingsUi {
             font,
         );
 
-        let end = s3_start + s3_h;
+        y = s3_start + s3_h;
+        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+
+        // Space 4: Moonwalk Teacher / Rhythm Coach (100% passive timing indicator)
+        let s4_start = y;
+        let s4_h = 32.0 + 12.0 + 34.0 * 3.0 + 36.0 + 36.0 + 12.0;
+        c.fill_rect(0.0, s4_start, w, s4_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        draw_space_header(
+            c,
+            0.0,
+            y,
+            w,
+            32.0,
+            "Moonwalk Teacher · passive A↔D / stick rhythm coach",
+            None,
+            false,
+            font,
+        );
+        y += 44.0;
+
+        y = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Show Moonwalk Coach overlay",
+            "show_moonwalk",
+            config.show_moonwalk,
+            font,
+        );
+        y = self.draw_slider_row(
+            c,
+            y,
+            w,
+            "Target hold per side (ms)",
+            SliderId::MoonwalkTargetMs,
+            config.moonwalk_target_ms as f64,
+            et_core::moonwalk::MIN_MOONWALK_TARGET_MS as f64,
+            et_core::moonwalk::MAX_MOONWALK_TARGET_MS as f64,
+            &format!("{} ms", config.moonwalk_target_ms),
+            None,
+            font,
+        );
+        y = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Auto-hide overlay when idle (shows on S + strafe)",
+            "moonwalk_auto_hide",
+            config.moonwalk_auto_hide,
+            font,
+        );
+        y = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Require S key held (off = dry A↔D practice)",
+            "moonwalk_only_with_s",
+            config.moonwalk_only_with_s,
+            font,
+        );
+
+        let reset_mw_r = Rect::new(16.0, y + 2.0, 148.0, 28.0);
+        draw_button(
+            c,
+            reset_mw_r,
+            "Reset Moonwalk PB",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(reset_mw_r, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: reset_mw_r,
+            id: HitId::ResetMoonwalkBtn,
+            in_scroll_body: true,
+        });
+
+        let end = s4_start + s4_h;
         c.fill_rect(0.0, end - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
         end
     }
@@ -2710,7 +2871,7 @@ impl SettingsUi {
 
         // Space 3: Home stats & streaks board
         let s3_start = y;
-        let s3_h = 32.0 + 12.0 + 34.0 * 6.0 + 36.0 + 12.0;
+        let s3_h = 32.0 + 12.0 + 34.0 * 7.0 + 36.0 + 12.0;
         c.fill_rect(0.0, s3_start, w, s3_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
         draw_space_header(c, 0.0, y, w, 32.0, "Home stats & streaks board", None, false, font);
         y += 44.0;
@@ -2773,13 +2934,22 @@ impl SettingsUi {
             config.stats_show_recent_roles,
             font,
         );
-        let _ = self.draw_switch_row(
+        y = self.draw_switch_row(
             c,
             y,
             w,
             "Today's session card (W–L · Best run)",
             "stats_show_session",
             config.stats_show_session,
+            font,
+        );
+        let _ = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Top Killer matchups strip (from API matches)",
+            "stats_show_matchups",
+            config.stats_show_matchups,
             font,
         );
 
@@ -2803,7 +2973,7 @@ impl SettingsUi {
 
         // Space 1: Comp clock callout overlay
         let s1_start = y;
-        let s1_h = 32.0 + 12.0 + 34.0 * 3.0 + 36.0 * 4.0 + 12.0;
+        let s1_h = 32.0 + 12.0 + 34.0 * 4.0 + 36.0 * 4.0 + 12.0;
         c.fill_rect(0.0, s1_start, w, s1_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
         draw_space_header(c, 0.0, y, w, 32.0, "Comp clock callout overlay", None, false, font);
         y += 44.0;
@@ -2825,6 +2995,15 @@ impl SettingsUi {
             "Include Custom / Comp map variants",
             "map_custom_variants",
             config.map_custom_variants,
+            font,
+        );
+        y = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Show personal API map winrate badge in header",
+            "map_show_api_stats",
+            config.map_show_api_stats,
             font,
         );
         y = self.draw_dropdown_row(
@@ -2930,9 +3109,10 @@ impl SettingsUi {
             font,
         );
 
-        let flip_r = Rect::new(16.0, y, 108.0, 28.0);
-        let idle_r = Rect::new(flip_r.x + flip_r.w + 8.0, y, 126.0, 28.0);
-        let scan_r = Rect::new(idle_r.x + idle_r.w + 8.0, y, 140.0, 28.0);
+        let flip_r = Rect::new(16.0, y, 98.0, 28.0);
+        let idle_r = Rect::new(flip_r.x + flip_r.w + 8.0, y, 114.0, 28.0);
+        let scan_r = Rect::new(idle_r.x + idle_r.w + 8.0, y, 134.0, 28.0);
+        let sync_r = Rect::new(scan_r.x + scan_r.w + 8.0, y, 126.0, 28.0);
         draw_button(
             c,
             flip_r,
@@ -2960,6 +3140,15 @@ impl SettingsUi {
             self.is_hovered(scan_r, true),
             true,
         );
+        draw_button(
+            c,
+            sync_r,
+            "Sync catalog",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(sync_r, true),
+            true,
+        );
         self.hit_regions.push(HitRegion {
             rect: flip_r,
             id: HitId::MapFlipBtn,
@@ -2973,6 +3162,11 @@ impl SettingsUi {
         self.hit_regions.push(HitRegion {
             rect: scan_r,
             id: HitId::MapRescanBtn,
+            in_scroll_body: true,
+        });
+        self.hit_regions.push(HitRegion {
+            rect: sync_r,
+            id: HitId::SyncCatalogBtn,
             in_scroll_body: true,
         });
 
