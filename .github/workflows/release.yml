@@ -1,0 +1,122 @@
+name: Release HUD
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.7.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install system Cairo & zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-cairo python3-pip python3-setuptools python3-wheel zip
+
+      - name: Run unit & headless Cairo test suite
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Build wheel, Linux tarball, Windows zip & SHA256SUMS
+        run: |
+          set -euo pipefail
+          rm -rf dist stage
+          mkdir -p dist stage/entity-tracker-hud
+
+          /usr/bin/python3 -m pip wheel --no-deps --no-build-isolation -w dist .
+
+          cp AGENTS.md CHANGELOG.md CLAUDE.md LICENSE README.md config.example.toml install.sh pyproject.toml run.sh stage/entity-tracker-hud/
+          cp -r dbd_overlay docs scripts stage/entity-tracker-hud/
+          find stage -name '__pycache__' -type d -exec rm -rf {} +
+          find stage -name '*.pyc' -delete
+          chmod +x stage/entity-tracker-hud/install.sh stage/entity-tracker-hud/run.sh stage/entity-tracker-hud/scripts/*.sh stage/entity-tracker-hud/scripts/*.py
+
+          tar -C stage -czf dist/entity-tracker-hud-linux-x86_64.tar.gz entity-tracker-hud
+          cp dist/entity-tracker-hud-linux-x86_64.tar.gz dist/dbd-input-overlay-linux-x86_64.tar.gz
+
+          cp scripts/run-windows.bat stage/entity-tracker-hud/run-windows.bat
+          (cd stage && zip -rq ../dist/entity-tracker-hud-windows-x64.zip entity-tracker-hud)
+          cp dist/entity-tracker-hud-windows-x64.zip dist/dbd-input-overlay-windows-x64.zip
+
+          (cd dist && sha256sum \
+            entity_tracker_hud-*.whl \
+            entity-tracker-hud-linux-x86_64.tar.gz \
+            entity-tracker-hud-windows-x64.zip \
+            dbd-input-overlay-linux-x86_64.tar.gz \
+            dbd-input-overlay-windows-x64.zip > SHA256SUMS.txt)
+
+          cat dist/SHA256SUMS.txt
+
+      - name: Verify updater extraction & SHA-256 self-test
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from dbd_overlay import updater
+
+          dist = Path('dist')
+          sums = updater.parse_sha256sums((dist / 'SHA256SUMS.txt').read_text(encoding='utf-8'))
+          for name in ('entity-tracker-hud-linux-x86_64.tar.gz', 'entity-tracker-hud-windows-x64.zip'):
+              archive = dist / name
+              assert sums[name] == updater.sha256_file(archive), f'SHA mismatch for {name}'
+              with tempfile.TemporaryDirectory() as td:
+                  tmp = Path(td)
+                  ext = tmp / 'extract'
+                  inst = tmp / 'install'
+                  (inst / '.venv').mkdir(parents=True)
+                  (inst / 'config.toml').write_text('keep = true\n')
+                  if name.endswith('.zip'):
+                      updater._safe_extract_zip(archive, ext)
+                  else:
+                      updater._safe_extract_tar(archive, ext)
+                  updater.apply_extracted_update(updater._locate_extracted_root(ext), inst)
+                  assert (inst / 'config.toml').read_text() == 'keep = true\n'
+                  assert (inst / 'dbd_overlay' / 'updater.py').is_file()
+                  print(f'Verified {name}')
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TITLE=$(/usr/bin/python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          tag = os.environ['TAG_NAME']
+          text = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          m = re.search(rf'^##\s+({re.escape(tag)}\b.*)$', text, re.MULTILINE)
+          print(m.group(1).strip() if m else f'Entity Tracker HUD {tag}')
+          PY
+          )
+          /usr/bin/python3 - <<'PY' > release-notes.md
+          import os, re
+          from pathlib import Path
+          tag = os.environ['TAG_NAME']
+          text = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          m = re.search(rf'^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)', text, re.MULTILINE | re.DOTALL)
+          body = m.group(1).strip() if m else f'Release {tag}'
+          print(f'## What\'s New in {tag}\n\n{body}\n\n### Verification\n- All unit & headless Cairo tests passing in CI.\n- All release archives verified with `SHA256SUMS.txt`.')
+          PY
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+            gh release edit "$TAG_NAME" --title "$TITLE" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG_NAME" dist/* --title "$TITLE" --notes-file release-notes.md --latest
+          fi
