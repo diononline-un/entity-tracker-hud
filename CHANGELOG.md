@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.0 (2026-12-28) — 1-Click GitHub Updater, Transparent Map Modes (`F6`) & Killer + Survivor Keybinds
+- **1-Click GitHub Release Updater (`dbd_overlay/updater.py`):** Check installed `__version__` directly against the latest GitHub Release (`diononline-un/entity-tracker-hud/releases/latest`) from Linux GTK4 Settings and Windows Tkinter Settings — enforces HTTPS + GitHub host allowlist, verifies `SHA256SUMS.txt`, blocks Zip-Slip/Tar traversal, swaps `dbd_overlay/` & `scripts/` atomically while preserving `config.toml` & `.venv/`, and relaunches in 1 click
+- **Transparent Callout Map Modes (`map_alpha` + `F6`):** Added dedicated Callout Map transparency (`map_alpha`, `0.25–1.00`) and 3 display modes cycleable live via `F6` (`box` full panel, `clock` frameless transparent map + 1–12 clock dial, and `minimal` ultra-clean tactical schematic without box frame)
+- **Killer + Survivor QWERTY Layout & Live Custom `[key_bindings]`:** Expanded default Input HUD keycaps to `Q W E R / SHIFT A S D F / CTRL ALT SPACE` + `1–5` (covering Killer power/secondary/ability binds alongside Survivor vault/crouch/sprint) with live key-remapping editors in both Linux and Windows Settings
+- **Enhanced 5-Button Mouse Widget:** Added `LMB`, `RMB`, `M4`, `M5`, `M3` indicators and scroll-wheel directional chevrons (`▲`/`▼`) with live active states
+- **Expanded Verification:** **93 unit & headless Cairo tests** passing across updater security, map transparency/modes, custom keybinds, and 59-variant callout integrity
+
 ## v0.6.1 (2026-12-20) — Possible Exit Gate Perimeter Spawn Ticks Across All 59 Map Variants
 - **Accurate Procedural & Fixed Exit Gate Spawns (`maps_callouts.json`):** Replaced arbitrary 3/9 o'clock placeholder gate markers on procedural maps with all valid perimeter `Escape`-tile spawn slots across all 46 maps and 59 variants (respecting corner clearances, `>= 4 T` wall lengths, flush Main/Shack obstructions, and Azarov's North/South zone split), while pinning the 5 fixed-gate indoor maps (*Midwich*, *The Game* Upper, *Hawkins*, *RPD East Wing*, *RPD West Wing*) to their exact 2 permanent doors
 - **Clean Green Perimeter Border Ticks (`MapCalloutRenderer`):** Rendered Exit Gate spawn slots as sharp `0 px` `--good` (`#4fd08a`) border bars flush along the outer perimeter wall instead of numbered badges
