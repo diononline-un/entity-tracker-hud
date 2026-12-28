@@ -1,0 +1,11 @@
+[package]
+name = "et-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform pure-Rust 0px Seamless Tiling Obsidian Settings UI built directly on et-render."
+
+[dependencies]
+et-core = { path = "../et-core" }
+et-render = { path = "../et-render" }
+tiny-skia.workspace = true

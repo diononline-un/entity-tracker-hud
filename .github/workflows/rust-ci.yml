@@ -1,0 +1,89 @@
+name: Rust HUD CI & Parity Validation
+
+on:
+  push:
+    branches:
+      - rust-v2
+  pull_request:
+    paths:
+      - "rust/**"
+      - "dbd_overlay/**"
+      - ".github/workflows/rust-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  linux-rust:
+    name: Linux Native Rust + Python Parity + Xvfb Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python Cairo & Xvfb for parity and display smoke tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb python3-cairo python3-gi gir1.2-pango-1.0
+
+      - name: Run Rust workspace unit & headless render tests
+        working-directory: rust
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build stripped release binary
+        working-directory: rust
+        run: |
+          cargo build --release -p et-hud
+          ls -lh target/release/entity-tracker-hud
+          ldd target/release/entity-tracker-hud
+
+      - name: Verify zero GTK / X11 / Wayland / xkbcommon shared-library deps
+        working-directory: rust
+        run: |
+          LIBS="$(ldd target/release/entity-tracker-hud)"
+          echo "$LIBS"
+          ! echo "$LIBS" | grep -E "libgtk|libgdk|libpango|libcairo|libwayland|libX11|libxkbcommon"
+
+      - name: Differential parity & dimension check vs Python v0.10.0
+        working-directory: rust
+        run: |
+          python3 tests/validate_parity_vs_python.py \
+            --rust-bin target/release/entity-tracker-hud \
+            --out-dir /tmp/parity_out
+
+      - name: Live Linux display smoke test (Xvfb, overlays + Settings)
+        working-directory: rust
+        run: |
+          xvfb-run -a -s "-screen 0 1920x1080x24" \
+            ./target/release/entity-tracker-hud --demo --map --chase --history --stats --recording --no-settings --quit-after 0.5
+          xvfb-run -a -s "-screen 0 1920x1080x24" \
+            ./target/release/entity-tracker-hud --demo --map --stats --quit-after 0.5
+
+  windows-rust:
+    name: Windows 11 Native Rust (MSVC + WinRT OCR + Win32 Smoke)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust workspace unit & headless render tests
+        working-directory: rust
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build stripped Windows release binary
+        working-directory: rust
+        run: |
+          cargo build --release -p et-hud
+          Get-Item target\release\entity-tracker-hud.exe | Select-Object Name, Length
+
+      - name: Run --doctor, --parity-dump, --render-previews & live Win32 smoke test
+        working-directory: rust
+        run: |
+          .\target\release\entity-tracker-hud.exe --version
+          .\target\release\entity-tracker-hud.exe --doctor
+          .\target\release\entity-tracker-hud.exe --parity-dump "$env:TEMP\win_parity.json"
+          .\target\release\entity-tracker-hud.exe --render-previews "$env:TEMP\win_previews"
+          .\target\release\entity-tracker-hud.exe --demo --map --chase --history --stats --recording --no-settings --quit-after 0.6
+          .\target\release\entity-tracker-hud.exe --demo --map --stats --quit-after 0.6

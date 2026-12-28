@@ -1,0 +1,12 @@
+[package]
+name = "et-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared pure-Rust 2D vector HUD renderer (tiny-skia + cosmic-text) for Entity Tracker HUD on Linux & Windows."
+
+[dependencies]
+et-core = { path = "../et-core" }
+tiny-skia.workspace = true
+cosmic-text.workspace = true
+png.workspace = true

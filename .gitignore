@@ -10,3 +10,4 @@ dist/
 !packaging/**/*.spec
 .pytest_cache/
 .ruff_cache/
+rust/target/

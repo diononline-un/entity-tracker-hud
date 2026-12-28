@@ -1,0 +1,141 @@
+//! OS platform abstraction layer (strictly passive user-mode OS APIs per AGENTS.md).
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+use et_settings::events::UiEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayKind {
+    Input,
+    History,
+    Stats,
+    Chase,
+    Record,
+    Map,
+}
+
+impl OverlayKind {
+    pub const ALL: &'static [OverlayKind] = &[
+        OverlayKind::Input,
+        OverlayKind::History,
+        OverlayKind::Stats,
+        OverlayKind::Chase,
+        OverlayKind::Record,
+        OverlayKind::Map,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            OverlayKind::Input => "input",
+            OverlayKind::History => "history",
+            OverlayKind::Stats => "stats",
+            OverlayKind::Chase => "chase",
+            OverlayKind::Record => "record",
+            OverlayKind::Map => "map",
+        }
+    }
+
+    pub fn namespace(self) -> &'static str {
+        match self {
+            OverlayKind::Input => "entity-tracker-hud-input",
+            OverlayKind::History => "entity-tracker-hud-history",
+            OverlayKind::Stats => "entity-tracker-hud-stats",
+            OverlayKind::Chase => "entity-tracker-hud-chase",
+            OverlayKind::Record => "entity-tracker-hud-record",
+            OverlayKind::Map => "entity-tracker-hud-map",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub is_primary: bool,
+}
+
+impl Default for MonitorInfo {
+    fn default() -> Self {
+        Self {
+            name: "Primary".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum PlatformEvent {
+    /// Passive keyboard key press/release (`Q`, `W`, `E`, `SPACE`, `SHIFT_L`, `1`..`5`, etc.)
+    Key { name: String, pressed: bool, source: String },
+    /// Passive F-key hotkey press/release (`F1`..`F12`)
+    Hotkey { key: String, pressed: bool, source: String },
+    /// Passive modifier press/release (`CTRL_L`, `ALT_L`, `META_L`, etc.)
+    Modifier { name: String, pressed: bool, source: String },
+    /// Passive mouse button (`M1`..`M5`)
+    MouseButton { name: String, pressed: bool, source: String },
+    /// Passive relative mouse movement
+    MouseMotion { dx: f64, dy: f64 },
+    /// Passive mouse scroll notch (+1 up, -1 down)
+    MouseScroll { direction: i32 },
+    /// Passive gamepad button (`SOUTH`, `EAST`, `WEST`, `NORTH`, `LB`, `RB`, `L3`, `R3`, `BACK`, `START`, `DPAD_*`)
+    GamepadButton { name: String, pressed: bool, source: String },
+    /// Passive gamepad D-pad hat axis (`"X"` or `"Y"`, `-1 | 0 | 1`)
+    GamepadHat { axis: &'static str, value: i32, source: String },
+    /// Passive gamepad analog stick / trigger axis (`LX`, `LY`, `RX`, `RY`, `LT`, `RT`)
+    GamepadAxis { axis: &'static str, value: f64 },
+    /// Passive numpad blind-grid keydown (`KP0`..`KP9`, `KPDOT`, `KPENTER`)
+    Numpad { key: String },
+    /// Passive letter/control keydown for open F5 map picker (`A`..`Z`, `BACKSPACE`, `ENTER`, `ESC`)
+    PickerKey { key: String },
+    /// Passive per-app Dead by Daylight audio peak/RMS level in dBFS
+    AudioSample { dbd_running: bool, level_db: f64, steam_overlay_open: bool },
+    /// Completed passive bottom-left screen banner OCR result
+    OcrBannerText { text: String },
+    /// Settings window UI event
+    SettingsUi(UiEvent),
+    /// System tray or hotkey requested toggling Settings window
+    ToggleSettings,
+    /// System tray or OS signal requested clean application quit
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub struct OverlayFrame {
+    pub kind: OverlayKind,
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied BGRA pixels (`width * height * 4`), empty when `visible == false` or unchanged.
+    pub bgra: Vec<u8>,
+    pub pixels_dirty: bool,
+}
+
+pub trait PlatformSystem: Send + Sync {
+    fn is_linux(&self) -> bool;
+    fn read_token(&self) -> (String, bool);
+    fn save_token(&self, token: &str) -> (bool, String);
+    fn clear_token(&self) -> (bool, String);
+    fn check_input_access(&self) -> (bool, String);
+    fn grant_input_access(&self) -> (bool, String);
+    fn detect_monitors(&self) -> Vec<MonitorInfo>;
+    fn active_monitor_name(&self) -> String;
+    #[allow(dead_code)]
+    fn is_dbd_focused(&self) -> bool;
+    fn capture_banner_ocr(&self, monitor: &MonitorInfo) -> Option<String>;
+    fn start_recording(&self, min_seconds: i32) -> Result<String, String>;
+    fn stop_recording(&self, min_seconds: i32) -> Result<String, String>;
+    fn is_recording(&self) -> bool;
+}

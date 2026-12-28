@@ -1,0 +1,554 @@
+//! Linux OS integrations: libsecret keyring (`secret-tool`), multi-compositor monitor/focus,
+//! passive PipeWire audio monitor (`parec`), passive banner OCR (`grim`/`import` + `tesseract`),
+//! `gpu-screen-recorder`, desktop launcher installer, and `--doctor`.
+
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use et_core::map_callout::{compute_banner_crop_rect, prepare_raw_banner_png_for_ocr};
+use et_core::recorder::{default_dbd_video_dir, rms_dbfs_s16le, SteamOverlayTracker};
+
+use crate::platform::linux::evdev_input;
+use crate::platform::{MonitorInfo, PlatformEvent, PlatformSystem};
+
+fn which(cmd: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {cmd} >/dev/null 2>&1")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn matches_dbd(s: &str) -> bool {
+    let low = s.to_lowercase();
+    low.contains("381210") || low.contains("deadbydaylight") || low.contains("dead by daylight")
+}
+
+struct GsrSession {
+    child: Child,
+    output_path: PathBuf,
+    started_at: Instant,
+}
+
+pub struct LinuxSystem {
+    recorder: Mutex<Option<GsrSession>>,
+}
+
+impl Default for LinuxSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxSystem {
+    pub fn new() -> Self {
+        Self {
+            recorder: Mutex::new(None),
+        }
+    }
+}
+
+impl PlatformSystem for LinuxSystem {
+    fn is_linux(&self) -> bool {
+        true
+    }
+
+    fn read_token(&self) -> (String, bool) {
+        if let Ok(env_tok) = env::var("ENTITY_TRACKER_TOKEN") {
+            let t = env_tok.trim().to_string();
+            if !t.is_empty() {
+                return (t, true);
+            }
+        }
+        if !which("secret-tool") {
+            return (String::new(), false);
+        }
+        let out = Command::new("secret-tool")
+            .args(["lookup", "service", "entity-tracker-hud", "account", "api-token"])
+            .output();
+        match out {
+            Ok(res) if res.status.success() => {
+                (String::from_utf8_lossy(&res.stdout).trim().to_string(), true)
+            }
+            _ => (String::new(), true),
+        }
+    }
+
+    fn save_token(&self, token: &str) -> (bool, String) {
+        if !which("secret-tool") {
+            return (
+                false,
+                "secret-tool not found — set ENTITY_TRACKER_TOKEN in your environment".to_string(),
+            );
+        }
+        let mut child = match Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Entity Tracker HUD API Token",
+                "service",
+                "entity-tracker-hud",
+                "account",
+                "api-token",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return (false, format!("Keyring error: {e}")),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(token.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(out) if out.status.success() => (
+                true,
+                "Saved to system keyring via libsecret — never written to config.toml".to_string(),
+            ),
+            Ok(out) => (
+                false,
+                format!(
+                    "Keyring store failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ),
+            Err(e) => (false, format!("Keyring error: {e}")),
+        }
+    }
+
+    fn clear_token(&self) -> (bool, String) {
+        if !which("secret-tool") {
+            return (false, "secret-tool unavailable".to_string());
+        }
+        let _ = Command::new("secret-tool")
+            .args(["clear", "service", "entity-tracker-hud", "account", "api-token"])
+            .status();
+        (true, "Removed API token from system keyring".to_string())
+    }
+
+    fn check_input_access(&self) -> (bool, String) {
+        evdev_input::check_input_access()
+    }
+
+    fn grant_input_access(&self) -> (bool, String) {
+        evdev_input::grant_input_access_udev()
+    }
+
+    fn detect_monitors(&self) -> Vec<MonitorInfo> {
+        // 1. niri JSON outputs
+        if env::var_os("NIRI_SOCKET").is_some() && which("niri") {
+            if let Ok(res) = Command::new("niri").args(["msg", "-j", "outputs"]).output() {
+                if res.status.success() {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+                        if let Some(map) = val.as_object() {
+                            let mut out = Vec::new();
+                            for (name, obj) in map {
+                                if let Some(logical) = obj.get("logical") {
+                                    let w = logical["width"].as_i64().unwrap_or(0) as i32;
+                                    let h = logical["height"].as_i64().unwrap_or(0) as i32;
+                                    if w > 0 && h > 0 {
+                                        out.push(MonitorInfo {
+                                            name: name.clone(),
+                                            x: logical["x"].as_i64().unwrap_or(0) as i32,
+                                            y: logical["y"].as_i64().unwrap_or(0) as i32,
+                                            width: w,
+                                            height: h,
+                                            is_primary: out.is_empty(),
+                                        });
+                                    }
+                                }
+                            }
+                            if !out.is_empty() {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hyprland JSON monitors
+        if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl") {
+            if let Ok(res) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
+                if res.status.success() {
+                    if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&res.stdout) {
+                        let out: Vec<MonitorInfo> = arr
+                            .iter()
+                            .filter_map(|m| {
+                                let w = m["width"].as_i64()? as i32;
+                                let h = m["height"].as_i64()? as i32;
+                                if w <= 0 || h <= 0 {
+                                    return None;
+                                }
+                                Some(MonitorInfo {
+                                    name: m["name"].as_str().unwrap_or("Monitor").to_string(),
+                                    x: m["x"].as_i64().unwrap_or(0) as i32,
+                                    y: m["y"].as_i64().unwrap_or(0) as i32,
+                                    width: w,
+                                    height: h,
+                                    is_primary: m["focused"].as_bool().unwrap_or(false),
+                                })
+                            })
+                            .collect();
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. xrandr fallback (X11 / XWayland / Xvfb)
+        if env::var_os("DISPLAY").is_some() && which("xrandr") {
+            if let Ok(res) = Command::new("xrandr").arg("--query").output() {
+                if res.status.success() {
+                    let stdout = String::from_utf8_lossy(&res.stdout);
+                    let mut out = Vec::new();
+                    for line in stdout.lines() {
+                        if !line.contains(" connected") {
+                            continue;
+                        }
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        let name = parts.first().copied().unwrap_or("Display").to_string();
+                        let is_primary = parts.contains(&"primary");
+                        for tok in &parts[2..] {
+                            if let Some((wh, xy)) = tok.split_once('+') {
+                                if let Some((ws, hs)) = wh.split_once('x') {
+                                    if let (Ok(w), Ok(h)) = (ws.parse::<i32>(), hs.parse::<i32>()) {
+                                        let mut xy_it = xy.split('+');
+                                        let x = xy_it
+                                            .next()
+                                            .and_then(|v| v.parse::<i32>().ok())
+                                            .unwrap_or(0);
+                                        let y = xy_it
+                                            .next()
+                                            .and_then(|v| v.parse::<i32>().ok())
+                                            .unwrap_or(0);
+                                        out.push(MonitorInfo {
+                                            name,
+                                            x,
+                                            y,
+                                            width: w,
+                                            height: h,
+                                            is_primary,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+
+        vec![MonitorInfo::default()]
+    }
+
+    fn active_monitor_name(&self) -> String {
+        if env::var_os("NIRI_SOCKET").is_some() && which("niri") {
+            if let Ok(res) = Command::new("niri").args(["msg", "-j", "focused-output"]).output() {
+                if res.status.success() {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+                        if let Some(n) = v["name"].as_str() {
+                            return n.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl") {
+            if let Ok(res) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
+                if res.status.success() {
+                    if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&res.stdout) {
+                        for m in arr {
+                            if m["focused"].as_bool().unwrap_or(false) {
+                                if let Some(n) = m["name"].as_str() {
+                                    return n.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn is_dbd_focused(&self) -> bool {
+        if env::var_os("NIRI_SOCKET").is_some() && which("niri") {
+            if let Ok(res) = Command::new("niri").args(["msg", "-j", "focused-window"]).output() {
+                if res.status.success() {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+                        let a = v["app_id"].as_str().unwrap_or("");
+                        let t = v["title"].as_str().unwrap_or("");
+                        return matches_dbd(a) || matches_dbd(t);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn capture_banner_ocr(&self, monitor: &MonitorInfo) -> Option<String> {
+        let (gx, gy, rw, rh, exclude) =
+            compute_banner_crop_rect(monitor.x, monitor.y, monitor.width, monitor.height, None);
+
+        // 1. Passive screen copy of bottom-left banner region ONLY
+        let png_bytes = if env::var_os("WAYLAND_DISPLAY").is_some() && which("grim") {
+            Command::new("grim")
+                .args(["-g", &format!("{gx},{gy} {rw}x{rh}"), "-"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success() && o.stdout.starts_with(b"\x89PNG"))
+                .map(|o| o.stdout)
+        } else if env::var_os("DISPLAY").is_some() && which("import") {
+            let sx = if gx >= 0 { format!("+{gx}") } else { gx.to_string() };
+            let sy = if gy >= 0 { format!("+{gy}") } else { gy.to_string() };
+            Command::new("import")
+                .args([
+                    "-window",
+                    "root",
+                    "-crop",
+                    &format!("{rw}x{rh}{sx}{sy}"),
+                    "+repage",
+                    "png:-",
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success() && o.stdout.starts_with(b"\x89PNG"))
+                .map(|o| o.stdout)
+        } else {
+            None
+        }?;
+
+        if !which("tesseract") {
+            return None;
+        }
+        let processed = prepare_raw_banner_png_for_ocr(&png_bytes, &exclude);
+        let mut child = Command::new("tesseract")
+            .args(["stdin", "stdout", "--psm", "6", "-l", "eng+deu"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("tesseract")
+                    .args(["stdin", "stdout", "--psm", "6", "-l", "eng"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&processed);
+        }
+        let out = child.wait_with_output().ok()?;
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            None
+        }
+    }
+
+    fn start_recording(&self, _min_seconds: i32) -> Result<String, String> {
+        let mut guard = self.recorder.lock().unwrap();
+        if guard.is_some() {
+            return Ok("Already recording".to_string());
+        }
+        if !which("gpu-screen-recorder") {
+            return Err("gpu-screen-recorder not installed".to_string());
+        }
+        let dir = default_dbd_video_dir();
+        let _ = fs::create_dir_all(&dir);
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let out_path = dir.join(format!("DBD_{stamp}.mp4"));
+        let child = Command::new("gpu-screen-recorder")
+            .args([
+                "-w",
+                "screen",
+                "-f",
+                "60",
+                "-a",
+                "default_output",
+                "-o",
+                &out_path.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed starting gpu-screen-recorder: {e}"))?;
+        *guard = Some(GsrSession {
+            child,
+            output_path: out_path.clone(),
+            started_at: Instant::now(),
+        });
+        Ok(format!("Recording to {}", out_path.display()))
+    }
+
+    fn stop_recording(&self, min_seconds: i32) -> Result<String, String> {
+        let mut guard = self.recorder.lock().unwrap();
+        let Some(mut sess) = guard.take() else {
+            return Ok("Not recording".to_string());
+        };
+        let elapsed = sess.started_at.elapsed().as_secs_f64();
+        unsafe {
+            libc::kill(sess.child.id() as libc::pid_t, libc::SIGINT);
+        }
+        let _ = sess.child.wait();
+        if min_seconds > 0 && elapsed < min_seconds as f64 {
+            let _ = fs::remove_file(&sess.output_path);
+            return Ok(format!(
+                "Deleted short clip ({:.0}s < {min_seconds}s)",
+                elapsed
+            ));
+        }
+        Ok(format!("Saved clip ({:.0}s)", elapsed))
+    }
+
+    fn is_recording(&self) -> bool {
+        let mut guard = self.recorder.lock().unwrap();
+        if let Some(sess) = guard.as_mut() {
+            if let Ok(Some(_)) = sess.child.try_wait() {
+                *guard = None;
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Passive PipeWire per-app audio RMS monitor (`pactl list sink-inputs` + `parec --monitor-stream`).
+pub fn spawn_pipewire_audio_monitor(tx: Sender<PlatformEvent>, stop: Arc<AtomicBool>) {
+    if !which("pactl") || !which("parec") {
+        return;
+    }
+    thread::Builder::new()
+        .name("et-pipewire-audio".to_string())
+        .spawn(move || {
+            let mut steam = SteamOverlayTracker::new(None, true);
+            let t0 = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                let Some(sink_idx) = find_dbd_sink_input() else {
+                    let _ = tx.send(PlatformEvent::AudioSample {
+                        dbd_running: false,
+                        level_db: -120.0,
+                        steam_overlay_open: false,
+                    });
+                    thread::sleep(Duration::from_millis(1200));
+                    continue;
+                };
+
+                let Ok(mut child) = Command::new("parec")
+                    .args([
+                        "--monitor-stream",
+                        &sink_idx.to_string(),
+                        "--format=s16le",
+                        "--rate=16000",
+                        "--channels=1",
+                        "--latency-msec=80",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                };
+
+                if let Some(mut stdout) = child.stdout.take() {
+                    let mut buf = vec![0u8; 3200]; // 100 ms @ 16 kHz mono s16le
+                    while !stop.load(Ordering::Relaxed) {
+                        match stdout.read_exact(&mut buf) {
+                            Ok(()) => {
+                                let db = rms_dbfs_s16le(&buf);
+                                let now_s = t0.elapsed().as_secs_f64();
+                                if db > -55.0 {
+                                    steam.notify_active_audio(now_s);
+                                }
+                                let ov = steam.is_active(now_s);
+                                let _ = tx.send(PlatformEvent::AudioSample {
+                                    dbd_running: true,
+                                    level_db: db,
+                                    steam_overlay_open: ov,
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })
+        .ok();
+}
+
+fn find_dbd_sink_input() -> Option<u32> {
+    let res = Command::new("pactl").args(["list", "sink-inputs"]).output().ok()?;
+    if !res.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&res.stdout);
+    let mut current_id: Option<u32> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            current_id = rest.trim().parse::<u32>().ok();
+        } else if let Some(id) = current_id {
+            if matches_dbd(trimmed) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+pub fn install_desktop_entry() -> Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|e| format!("Failed resolving exe: {e}"))?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("Cannot locate HOME")?;
+    let apps_dir = home.join(".local/share/applications");
+    fs::create_dir_all(&apps_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let desktop_path = apps_dir.join("entity-tracker-hud.desktop");
+    let body = format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Entity Tracker HUD\n\
+Comment=Passive Dead by Daylight HUD — Input, Callout Maps, Chase & Form\n\
+Exec=\"{}\"\n\
+Terminal=false\n\
+Categories=Game;Utility;\n",
+        exe.display()
+    );
+    fs::write(&desktop_path, body).map_err(|e| format!("Write desktop file failed: {e}"))?;
+    Ok(desktop_path)
+}
+
+pub fn run_doctor() {
+    println!("=== Entity Tracker HUD v{} (Native Rust · Linux) ===", et_core::VERSION);
+    println!("WAYLAND_DISPLAY : {}", env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "(unset)".into()));
+    println!("DISPLAY         : {}", env::var("DISPLAY").unwrap_or_else(|_| "(unset)".into()));
+    let (ok, msg) = evdev_input::check_input_access();
+    println!("Passive evdev   : {} ({msg})", if ok { "OK" } else { "ACTION NEEDED" });
+    println!("secret-tool     : {}", if which("secret-tool") { "OK" } else { "missing (use ENTITY_TRACKER_TOKEN)" });
+    println!("grim            : {}", if which("grim") { "OK" } else { "missing" });
+    println!("tesseract       : {}", if which("tesseract") { "OK" } else { "missing (auto map OCR disabled)" });
+    println!("pactl / parec   : {} / {}", if which("pactl") { "OK" } else { "missing" }, if which("parec") { "OK" } else { "missing" });
+    println!("gpu-screen-rec  : {}", if which("gpu-screen-recorder") { "OK" } else { "missing" });
+}
