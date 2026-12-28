@@ -24,7 +24,7 @@ jobs:
       - name: Install Python Cairo & Xvfb for parity and display smoke tests
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb python3-cairo python3-gi gir1.2-pango-1.0
+          sudo apt-get install -y -qq xvfb python3-cairo python3-gi gir1.2-pango-1.0 fonts-dejavu-core
 
       - name: Run Rust workspace unit & headless render tests
         working-directory: rust
@@ -37,12 +37,12 @@ jobs:
           ls -lh target/release/entity-tracker-hud
           ldd target/release/entity-tracker-hud
 
-      - name: Verify zero GTK / X11 / Wayland / xkbcommon shared-library deps
+      - name: Verify zero GTK / X11 / xcb / Wayland / xkbcommon shared-library deps
         working-directory: rust
         run: |
           LIBS="$(ldd target/release/entity-tracker-hud)"
           echo "$LIBS"
-          ! echo "$LIBS" | grep -E "libgtk|libgdk|libpango|libcairo|libwayland|libX11|libxkbcommon"
+          ! echo "$LIBS" | grep -E "libgtk|libgdk|libpango|libcairo|libwayland|libX11|libxcb|libxkbcommon"
 
       - name: Differential parity & dimension check vs Python v0.10.0
         working-directory: rust
