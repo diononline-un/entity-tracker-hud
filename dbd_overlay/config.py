@@ -163,6 +163,7 @@ class Config:
     panel_alpha: float = 0.28
     accent: str = "#ff334b"
     font: str = "Sans"
+    show_input: bool = True
     show_numbers: bool = True
     show_extra_keys: bool = True
     show_mouse: bool = True
@@ -273,6 +274,8 @@ def load_config(path: Path) -> Config:
         cfg.accent = str(data["accent"])
     if "font" in data:
         cfg.font = str(data["font"])
+    if "show_input" in data:
+        cfg.show_input = bool(data["show_input"])
     if "show_numbers" in data:
         cfg.show_numbers = bool(data["show_numbers"])
     if "show_extra_keys" in data:
@@ -420,6 +423,7 @@ def save_config(path: Path, cfg: Config) -> None:
             f"panel_alpha = {cfg.panel_alpha:g}",
             f"accent = {json.dumps(cfg.accent)}",
             f"font = {json.dumps(cfg.font)}",
+            f"show_input = {str(cfg.show_input).lower()}",
             f"show_numbers = {str(cfg.show_numbers).lower()}",
             f"show_extra_keys = {str(cfg.show_extra_keys).lower()}",
             f"show_mouse = {str(cfg.show_mouse).lower()}",

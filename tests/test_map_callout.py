@@ -205,6 +205,96 @@ class MapCalloutTests(unittest.TestCase):
         self.assertIsNone(match_ocr_banner("BACK [ESC] THROW", cat))
         self.assertIsNone(match_ocr_banner("", cat))
 
+    def test_universal_lower_third_crop_self_mask_and_false_positive_rejection(self):
+        import io
+        from dbd_overlay.map_callout import (
+            compute_banner_crop_rect,
+            preprocess_banner_png_for_ocr,
+        )
+
+        # 1. Universal lower-third crop across resolutions & self-overlay masking
+        cx, cy, cw, ch, excl = compute_banner_crop_rect(
+            0, 0, 2560, 1440, overlay_rect=(200, 1000, 320, 360)
+        )
+        self.assertEqual(cx, 0)
+        self.assertGreaterEqual(cy, int(1440 * 0.55))
+        self.assertLessEqual(cy, int(1440 * 0.62))
+        self.assertGreaterEqual(cw, int(2560 * 0.65))
+        self.assertEqual(len(excl), 1)
+        # Overlay in top-right never overlaps lower-left/center crop
+        _, _, _, _, excl_none = compute_banner_crop_rect(
+            0, 0, 1920, 1080, overlay_rect=(1500, 40, 360, 400)
+        )
+        self.assertEqual(excl_none, ())
+
+        # 2. Preprocessing produces valid PNGs and strips excluded overlay pixels
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 120)
+        cr = cairo.Context(surf)
+        # Green Autohaven fog background
+        cr.set_source_rgb(0.18, 0.36, 0.22)
+        cr.paint()
+        # Bright white text stroke inside crop + white box inside excluded region
+        cr.set_source_rgb(0.95, 0.95, 0.95)
+        cr.rectangle(20, 40, 80, 16)
+        cr.rectangle(220, 40, 60, 40)
+        cr.fill()
+        buf = io.BytesIO()
+        surf.write_to_png(buf)
+        p1, p2 = preprocess_banner_png_for_ocr(buf.getvalue(), exclude_rects=((215, 35, 70, 50),))
+        self.assertTrue(p1.startswith(b"\x89PNG"))
+        self.assertTrue(p2.startswith(b"\x89PNG"))
+
+        # 3. Hardened OCR matching on full shipped catalog (46 maps / 59 variants)
+        full_cat = load_map_catalog()
+        by_slug = {}
+        for r_idx, realm in enumerate(full_cat.realms):
+            for m_idx, mdef in enumerate(realm.maps):
+                by_slug[mdef.slug] = (r_idx, m_idx)
+
+        # False positives from slang/killer aliases, GPU overlays, and "GAME"/"SPIEL" MUST be None
+        for noise in (
+            "GAME",
+            "SPIEL",
+            "AMD Software Game Overlay Ready",
+            "NVIDIA GeForce Experience",
+            "doctor",
+            "spirit",
+            "shop",
+            "ward",
+            "corn",
+            "unknown",
+            "england",
+            "haiti",
+            "Survivor123  Press SPACE to struggle",
+            "ZURÜCK [ESC]  BEREIT",
+        ):
+            self.assertIsNone(
+                match_ocr_banner(noise, full_cat),
+                f"Expected None for noisy OCR text: {noise!r}",
+            )
+
+        # Official German & English localized titles
+        cases = [
+            ("BENZINPARADIES\nAUTOHAVEN-SCHROTTPLATZ", "gas-heaven"),
+            ("SPRITHIMMEL | AUTOHAVEN-SCHROTTPLATZ", "gas-heaven"),
+            ("ELENDE WERKSTATT | AUTOHAVEN-SCHROTTPLATZ", "wretched-shop"),
+            ("BLUTLODGE | AUTOHAVEN-SCHROTTPLATZ", "blood-lodge"),
+            ("BLUTHÜTTE | AUTOHAVEN-SCHROTTPLATZ", "blood-lodge"),
+            ("SCHROTTPLATZ | AUTOHAVEN-SCHROTTPLATZ", "wreckers-yard"),
+            ("AZAROVS RUHESTÄTTE | AUTOHAVEN-SCHROTTPLATZ", "azarovs-resting-place"),
+            ("VATER CAMPBELLS KAPELLE | CROTUS-PRENN-ANSTALT", "father-campbells-chapel"),
+            ("KOHLENTURM | DAS MACMILLAN-ANWESEN", "coal-tower"),
+            ("SKIRESORT AM MOUNT ORMOND | ORMOND", "mount-ormond-resort"),
+            ("THE GAME | GIDEON MEAT PLANT", "the-game"),
+            ("DAS SPIEL | GIDEON-FLEISCHFABRIK", "the-game"),
+        ]
+        for text, expected_slug in cases:
+            m = match_ocr_banner(text, full_cat)
+            self.assertIsNotNone(m, f"Expected match for {text!r}")
+            assert m is not None
+            self.assertFalse(m.realm_only, f"Expected exact map match for {text!r}")
+            self.assertEqual((m.realm_idx, m.map_idx), by_slug[expected_slug], f"Mismatch for {text!r}")
+
     def test_flip_180_rotates_geometry_cardinals_and_clock_numbers(self):
         self.assertEqual(rotate_clock_180(12), 6)
         self.assertEqual(rotate_clock_180(6), 12)

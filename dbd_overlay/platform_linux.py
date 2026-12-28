@@ -268,16 +268,46 @@ def capture_banner_png(
     return b""
 
 
-def ocr_png_bytes(png_bytes: bytes) -> str:
-    """Pipe PNG bytes into tesseract stdin->stdout (English uppercase DBD banner)."""
-    if not png_bytes or shutil.which("tesseract") is None:
-        return ""
+_TESS_LANG_CACHE: str | None = None
+
+
+def _detect_tesseract_lang() -> str:
+    global _TESS_LANG_CACHE
+    if _TESS_LANG_CACHE is not None:
+        return _TESS_LANG_CACHE
+    if shutil.which("tesseract") is None:
+        _TESS_LANG_CACHE = "eng"
+        return _TESS_LANG_CACHE
     try:
         res = subprocess.run(
-            ["tesseract", "stdin", "stdout", "--psm", "6", "-l", "eng"],
+            ["tesseract", "--list-langs"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        langs = {ln.strip().lower() for ln in res.stdout.splitlines() if ln.strip()}
+        if "deu" in langs and "eng" in langs:
+            _TESS_LANG_CACHE = "deu+eng"
+        elif "deu" in langs:
+            _TESS_LANG_CACHE = "deu"
+        else:
+            _TESS_LANG_CACHE = "eng"
+    except (OSError, subprocess.TimeoutExpired):
+        _TESS_LANG_CACHE = "eng"
+    return _TESS_LANG_CACHE
+
+
+def ocr_png_bytes(png_bytes: bytes, *, psm: str = "11") -> str:
+    """Pipe PNG bytes into tesseract stdin->stdout (English + German DBD banner)."""
+    if not png_bytes or shutil.which("tesseract") is None:
+        return ""
+    lang = _detect_tesseract_lang()
+    try:
+        res = subprocess.run(
+            ["tesseract", "stdin", "stdout", "--psm", psm, "-l", lang],
             input=png_bytes,
             capture_output=True,
-            timeout=3.5,
+            timeout=4.0,
         )
         if res.returncode == 0:
             return res.stdout.decode("utf-8", errors="replace").strip()
@@ -292,8 +322,497 @@ def capture_and_ocr_banner(
     w: int,
     h: int,
     output_name: str = "",
+    *,
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
 ) -> str:
+    from .map_callout import preprocess_banner_png_for_ocr
+
     png = capture_banner_png(x, y, w, h, output_name=output_name)
     if not png:
         return ""
-    return ocr_png_bytes(png)
+    pass1_png, pass2_png = preprocess_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+    txt1 = ocr_png_bytes(pass1_png, psm="11") if pass1_png else ""
+    if txt1:
+        return txt1
+    return ocr_png_bytes(pass2_png or png, psm="6")
+
+
+def capture_and_match_banner(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    catalog,
+    *,
+    output_name: str = "",
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
+):
+    """Capture lower-third region, run preprocessed bright-text OCR + fallback, and match map."""
+    from .map_callout import match_ocr_banner, preprocess_banner_png_for_ocr
+
+    png = capture_banner_png(x, y, w, h, output_name=output_name)
+    if not png:
+        return "", None
+    pass1_png, pass2_png = preprocess_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+
+    best_raw = ""
+    best_match = None
+    for img_bytes, psm in ((pass1_png, "11"), (pass2_png, "6")):
+        if not img_bytes:
+            continue
+        raw = ocr_png_bytes(img_bytes, psm=psm)
+        if not raw:
+            continue
+        if not best_raw:
+            best_raw = raw
+        match = match_ocr_banner(raw, catalog)
+        if match is not None:
+            if not match.realm_only:
+                return raw, match
+            if best_match is None:
+                best_raw = raw
+                best_match = match
+    return best_raw, best_match
+
+
+def install_desktop_entry(app_root: Path | None = None, *, home: Path | None = None) -> tuple[bool, Path]:
+    """Install/repair the Linux freedesktop .desktop launcher, icons & KDE/GNOME/Noctalia caches."""
+    base_home = home or Path.home()
+    root = (app_root or Path(__file__).resolve().parent.parent).resolve()
+
+    bin_dir = base_home / ".local" / "bin"
+    apps_dir = base_home / ".local" / "share" / "applications"
+    icon_svg_dir = base_home / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+    icon_png_dir = base_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    pixmaps_dir = base_home / ".local" / "share" / "pixmaps"
+    for d in (bin_dir, apps_dir, icon_svg_dir, icon_png_dir, pixmaps_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Ensure hicolor index.theme exists so launchers resolve custom icons reliably
+    hicolor_root = base_home / ".local" / "share" / "icons" / "hicolor"
+    index_theme = hicolor_root / "index.theme"
+    if not index_theme.exists():
+        for sys_theme in (
+            Path("/usr/share/icons/hicolor/index.theme"),
+            Path("/usr/local/share/icons/hicolor/index.theme"),
+        ):
+            if sys_theme.is_file():
+                try:
+                    shutil.copy2(sys_theme, index_theme)
+                except OSError:
+                    pass
+                break
+
+    svg_src = root / "dbd_overlay" / "data" / "logo.svg"
+    if svg_src.is_file():
+        shutil.copy2(svg_src, icon_svg_dir / "entity-tracker-hud.svg")
+        shutil.copy2(svg_src, pixmaps_dir / "entity-tracker-hud.svg")
+    png_src = root / "docs" / "logo.png"
+    if png_src.is_file():
+        shutil.copy2(png_src, icon_png_dir / "entity-tracker-hud.png")
+        shutil.copy2(png_src, pixmaps_dir / "entity-tracker-hud.png")
+
+    bin_path = bin_dir / "entity-tracker-hud"
+    legacy_bin = bin_dir / "dbd-input-overlay"
+    run_sh = root / "run.sh"
+    if run_sh.is_file():
+        wrapper = f'#!/usr/bin/env bash\nexec "{run_sh}" "$@"\n'
+    else:
+        import sys as _sys
+
+        wrapper = f'#!/usr/bin/env bash\nexec "{_sys.executable}" -m dbd_overlay "$@"\n'
+    for target in (bin_path, legacy_bin):
+        target.write_text(wrapper, encoding="utf-8")
+        target.chmod(0o755)
+
+    legacy_desktop = apps_dir / "dbd-input-overlay.desktop"
+    if legacy_desktop.exists():
+        try:
+            legacy_desktop.unlink()
+        except OSError:
+            pass
+
+    desktop_path = apps_dir / "entity-tracker-hud.desktop"
+    icon_value = (
+        str(icon_svg_dir / "entity-tracker-hud.svg")
+        if (icon_svg_dir / "entity-tracker-hud.svg").is_file()
+        else "entity-tracker-hud"
+    )
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Version=1.0\n"
+        "Type=Application\n"
+        "Name=Entity Tracker HUD\n"
+        "GenericName=Dead by Daylight Overlay\n"
+        "Comment=Click-through Dead by Daylight HUD, Callout Maps, Chase Timer & Auto-Recorder\n"
+        f'Exec="{bin_path}"\n'
+        f"TryExec={bin_path}\n"
+        f"Icon={icon_value}\n"
+        "StartupWMClass=io.github.entitytracker.EntityTrackerHud\n"
+        "StartupNotify=true\n"
+        "Terminal=false\n"
+        "NoDisplay=false\n"
+        "Categories=Game;Utility;\n"
+        "Keywords=dbd;dead by daylight;overlay;hud;callout;map;entity tracker;\n"
+        "Actions=Stop;\n\n"
+        "[Desktop Action Stop]\n"
+        "Name=Quit Entity Tracker HUD\n"
+        "Exec=pkill -f dbd_overlay\n"
+    )
+    desktop_path.write_text(desktop_content, encoding="utf-8")
+    desktop_path.chmod(0o644)
+
+    # Refresh desktop/icon caches across KDE Plasma 6 (CachyOS/Noctalia), GNOME, Rofi, Fuzzel, etc.
+    for cmd in (
+        ["update-desktop-database", str(apps_dir)],
+        ["gtk-update-icon-cache", "-q", "-f", "-t", str(hicolor_root)],
+        ["kbuildsycoca6", "--noincremental"],
+        ["kbuildsycoca5", "--noincremental"],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    return True, desktop_path
+
+
+_SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <method name="Activate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="ContextMenu">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewStatus">
+      <arg name="status" type="s"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+_DBUSMENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <method name="GetLayout">
+      <arg name="parentId" type="i" direction="in"/>
+      <arg name="recursionDepth" type="i" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="revision" type="u" direction="out"/>
+      <arg name="layout" type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="properties" type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="eventId" type="s" direction="in"/>
+      <arg name="data" type="v" direction="in"/>
+      <arg name="timestamp" type="u" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg name="events" type="a(isvu)" direction="in"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="needUpdate" type="b" direction="out"/>
+    </method>
+    <signal name="LayoutUpdated">
+      <arg name="revision" type="u"/>
+      <arg name="parent" type="i"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+class LinuxTrayIcon:
+    """Zero-dependency org.kde.StatusNotifierItem + dbusmenu System Tray icon over Gio.DBus.
+
+    Works natively in KDE Plasma 6 (CachyOS / Noctalia), Waybar, Hyprpanel, and GNOME AppIndicator.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_open_settings,
+        on_toggle_overlay,
+        on_quit,
+        get_toggles,
+    ) -> None:
+        self._on_open_settings = on_open_settings
+        self._on_toggle_overlay = on_toggle_overlay
+        self._on_quit = on_quit
+        self._get_toggles = get_toggles
+        self._bus = None
+        self._sni_reg_id = 0
+        self._menu_reg_id = 0
+        self._name_owner_id = 0
+        self._revision = 1
+
+    def start(self) -> bool:
+        try:
+            from gi.repository import Gio, GLib  # type: ignore[import-not-found]
+        except Exception:
+            return False
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except Exception:
+            return False
+        self._bus = bus
+
+        sni_info = Gio.DBusNodeInfo.new_for_xml(_SNI_XML)
+        menu_info = Gio.DBusNodeInfo.new_for_xml(_DBUSMENU_XML)
+        self._sni_reg_id = bus.register_object(
+            "/StatusNotifierItem",
+            sni_info.interfaces[0],
+            self._on_sni_call,
+            self._on_sni_get_prop,
+            None,
+        )
+        self._menu_reg_id = bus.register_object(
+            "/MenuBar",
+            menu_info.interfaces[0],
+            self._on_menu_call,
+            self._on_menu_get_prop,
+            None,
+        )
+        bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self._name_owner_id = Gio.bus_own_name_on_connection(
+            bus,
+            bus_name,
+            Gio.BusNameOwnerFlags.NONE,
+            lambda _conn, name: self._register_watcher(name),
+            None,
+        )
+        return True
+
+    def _register_watcher(self, bus_name: str) -> None:
+        if self._bus is None:
+            return
+        try:
+            from gi.repository import Gio, GLib  # type: ignore[import-not-found]
+
+            self._bus.call(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (bus_name,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def notify_menu_changed(self) -> None:
+        if self._bus is None or not self._menu_reg_id:
+            return
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            self._revision += 1
+            self._bus.emit_signal(
+                None,
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+                "LayoutUpdated",
+                GLib.Variant("(ui)", (self._revision, 0)),
+            )
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        try:
+            from gi.repository import Gio  # type: ignore[import-not-found]
+
+            if self._bus is not None:
+                if self._sni_reg_id:
+                    self._bus.unregister_object(self._sni_reg_id)
+                    self._sni_reg_id = 0
+                if self._menu_reg_id:
+                    self._bus.unregister_object(self._menu_reg_id)
+                    self._menu_reg_id = 0
+            if self._name_owner_id:
+                Gio.bus_unown_name(self._name_owner_id)
+                self._name_owner_id = 0
+        except Exception:
+            pass
+
+    def _icon_theme_path(self) -> str:
+        local_icons = Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+        if (local_icons / "entity-tracker-hud.svg").is_file():
+            return str(local_icons)
+        return str(Path(__file__).resolve().parent / "data")
+
+    def _icon_name(self) -> str:
+        local_icons = Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+        if (local_icons / "entity-tracker-hud.svg").is_file():
+            return "entity-tracker-hud"
+        return "logo"
+
+    def _on_sni_get_prop(self, _conn, _sender, _path, _iface, prop_name: str):
+        from gi.repository import GLib  # type: ignore[import-not-found]
+
+        if prop_name == "Category":
+            return GLib.Variant("s", "ApplicationStatus")
+        if prop_name == "Id":
+            return GLib.Variant("s", "entity-tracker-hud")
+        if prop_name == "Title":
+            return GLib.Variant("s", "Entity Tracker HUD")
+        if prop_name == "Status":
+            return GLib.Variant("s", "Active")
+        if prop_name == "IconName":
+            return GLib.Variant("s", self._icon_name())
+        if prop_name == "IconThemePath":
+            return GLib.Variant("s", self._icon_theme_path())
+        if prop_name == "ItemIsMenu":
+            return GLib.Variant("b", False)
+        if prop_name == "Menu":
+            return GLib.Variant("o", "/MenuBar")
+        if prop_name == "ToolTip":
+            return GLib.Variant(
+                "(sa(iiay)ss)",
+                (self._icon_name(), [], "Entity Tracker HUD", "Click to open Settings · Right-click for menu"),
+            )
+        return None
+
+    def _on_sni_call(self, _conn, _sender, _path, _iface, method_name: str, _params, invocation):
+        if method_name in ("Activate", "SecondaryActivate"):
+            self._on_open_settings()
+        invocation.return_value(None)
+
+    def _menu_items(self) -> list[tuple[int, dict]]:
+        toggles = self._get_toggles()
+        return [
+            (1, {"label": "Open Settings", "enabled": True, "visible": True}),
+            (2, {"type": "separator", "visible": True}),
+            (3, {"label": "Input & Mouse HUD", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_input", True) else 0, "enabled": True, "visible": True}),
+            (4, {"label": "Callout Map Overlay", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_map", False) else 0, "enabled": True, "visible": True}),
+            (5, {"label": "Chase Timer", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_chase", False) else 0, "enabled": True, "visible": True}),
+            (6, {"label": "Recent Form Strip", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_history", False) else 0, "enabled": True, "visible": True}),
+            (7, {"label": "Recording Badge", "toggle-type": "checkmark", "toggle-state": 1 if toggles.get("show_recording", False) else 0, "enabled": True, "visible": True}),
+            (8, {"type": "separator", "visible": True}),
+            (9, {"label": "Quit Entity Tracker HUD", "enabled": True, "visible": True}),
+        ]
+
+    @staticmethod
+    def _props_to_variant_dict(props: dict):
+        from gi.repository import GLib  # type: ignore[import-not-found]
+
+        out = {}
+        for k, v in props.items():
+            if isinstance(v, bool):
+                out[k] = GLib.Variant("b", v)
+            elif isinstance(v, int):
+                out[k] = GLib.Variant("i", v)
+            else:
+                out[k] = GLib.Variant("s", str(v))
+        return out
+
+    def _on_menu_get_prop(self, _conn, _sender, _path, _iface, prop_name: str):
+        from gi.repository import GLib  # type: ignore[import-not-found]
+
+        if prop_name == "Version":
+            return GLib.Variant("u", 3)
+        if prop_name == "Status":
+            return GLib.Variant("s", "normal")
+        if prop_name == "TextDirection":
+            return GLib.Variant("s", "ltr")
+        return None
+
+    def _on_menu_call(self, _conn, _sender, _path, _iface, method_name: str, params, invocation):
+        from gi.repository import GLib  # type: ignore[import-not-found]
+
+        if method_name == "GetLayout":
+            children = [
+                GLib.Variant("(ia{sv}av)", (item_id, self._props_to_variant_dict(props), []))
+                for item_id, props in self._menu_items()
+            ]
+            root_layout = (0, {"children-display": GLib.Variant("s", "submenu")}, children)
+            invocation.return_value(GLib.Variant("(u(ia{sv}av))", (self._revision, root_layout)))
+            return
+        if method_name == "GetGroupProperties":
+            ids = set(params.unpack()[0])
+            res = [
+                (item_id, self._props_to_variant_dict(props))
+                for item_id, props in self._menu_items()
+                if not ids or item_id in ids
+            ]
+            invocation.return_value(GLib.Variant("(a(ia{sv}))", (res,)))
+            return
+        if method_name == "GetProperty":
+            item_id, name = params.unpack()
+            for iid, props in self._menu_items():
+                if iid == item_id and name in props:
+                    v = self._props_to_variant_dict({name: props[name]})[name]
+                    invocation.return_value(GLib.Variant("(v)", (v,)))
+                    return
+            invocation.return_value(GLib.Variant("(v)", (GLib.Variant("s", ""),)))
+            return
+        if method_name == "AboutToShow":
+            invocation.return_value(GLib.Variant("(b)", (True,)))
+            return
+        if method_name == "Event":
+            item_id, event_id, _data, _ts = params.unpack()
+            if event_id == "clicked":
+                self._dispatch_menu_click(int(item_id))
+            invocation.return_value(None)
+            return
+        if method_name == "EventGroup":
+            for item_id, event_id, _data, _ts in params.unpack()[0]:
+                if event_id == "clicked":
+                    self._dispatch_menu_click(int(item_id))
+            invocation.return_value(GLib.Variant("(ai)", ([],)))
+            return
+        invocation.return_value(None)
+
+    def _dispatch_menu_click(self, item_id: int) -> None:
+        if item_id == 1:
+            self._on_open_settings()
+        elif item_id == 3:
+            self._on_toggle_overlay("show_input")
+        elif item_id == 4:
+            self._on_toggle_overlay("show_map")
+        elif item_id == 5:
+            self._on_toggle_overlay("show_chase")
+        elif item_id == 6:
+            self._on_toggle_overlay("show_history")
+        elif item_id == 7:
+            self._on_toggle_overlay("show_recording")
+        elif item_id == 9:
+            self._on_quit()

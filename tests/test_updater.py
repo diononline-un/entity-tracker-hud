@@ -42,16 +42,27 @@ class UpdaterTests(unittest.TestCase):
                 "size": 2048,
             },
             {
+                "name": "EntityTrackerHUD-x64.msi",
+                "browser_download_url": "https://github.com/diononline-un/entity-tracker-hud/releases/download/v0.8.0/EntityTrackerHUD-x64.msi",
+                "size": 4096,
+            },
+            {
                 "name": "SHA256SUMS.txt",
-                "browser_download_url": "https://github.com/diononline-un/entity-tracker-hud/releases/download/v0.7.0/SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/diononline-un/entity-tracker-hud/releases/download/v0.8.0/SHA256SUMS.txt",
                 "size": 256,
             },
         ]
-        win_asset, win_sha = select_platform_asset(assets, platform="win32")
+        win_asset, win_sha = select_platform_asset(assets, platform="win32", frozen_win=False)
         self.assertIsNotNone(win_asset)
         assert win_asset is not None
         self.assertEqual(win_asset["name"], "entity-tracker-hud-windows-x64.zip")
         self.assertTrue(win_sha.endswith("SHA256SUMS.txt"))
+
+        msi_asset, msi_sha = select_platform_asset(assets, platform="win32", frozen_win=True)
+        self.assertIsNotNone(msi_asset)
+        assert msi_asset is not None
+        self.assertEqual(msi_asset["name"], "EntityTrackerHUD-x64.msi")
+        self.assertTrue(msi_sha.endswith("SHA256SUMS.txt"))
 
         lin_asset, lin_sha = select_platform_asset(assets, platform="linux")
         self.assertIsNotNone(lin_asset)

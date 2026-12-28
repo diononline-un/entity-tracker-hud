@@ -58,13 +58,19 @@ from .layout import (  # noqa: E402
     build_record_layout,
 )
 from .map_callout import (  # noqa: E402
+    SPAWN_OCR_DELAYS_MS,
     MapCalloutSnapshot,
     MapCalloutState,
     OcrMatch,
+    compute_banner_crop_rect,
     load_map_catalog,
-    match_ocr_banner,
 )
-from .platform_linux import active_output_name, capture_and_ocr_banner  # noqa: E402
+from .platform_linux import (  # noqa: E402
+    LinuxTrayIcon,
+    active_output_name,
+    capture_and_match_banner,
+    install_desktop_entry,
+)
 from .position import ANCHORS, resolve_origin  # noqa: E402
 from .recorder import (  # noqa: E402
     AudioAutoMonitor,
@@ -156,6 +162,9 @@ class DbdOverlayApp:
         self._chase_size: tuple[int, int] = (0, 0)
         self._record_size: tuple[int, int] = (0, 0)
         self._map_size: tuple[int, int] = (0, 0)
+        self._map_screen_rect: tuple[int, int, int, int] | None = None
+        self.tray_icon: LinuxTrayIcon | None = None
+        self._app_held = False
         self._last_tick = time.monotonic()
         self._last_rec_poll = 0.0
         self._last_rec_second = -1
@@ -189,11 +198,12 @@ class DbdOverlayApp:
             app.quit()
             return
 
-        if self.window is None:
+        if not self._runtime_started:
             self._ensure_runtime()
-            if not self._create_overlay(app):
-                app.quit()
-                return
+            if self.config.show_input:
+                if not self._create_overlay(app):
+                    app.quit()
+                    return
             if self.config.show_history:
                 self._create_history_overlay(app)
             if self.config.show_chase:
@@ -223,10 +233,34 @@ class DbdOverlayApp:
             self.record_state.auto_armed = False
             self.record_state.audio_hint = ""
 
+    def _toggle_from_tray(self, field: str) -> None:
+        cur = bool(getattr(self.config, field, False))
+        setattr(self.config, field, not cur)
+        self._on_settings_change(field)
+        if self.settings is not None:
+            self.settings.sync_toggles_from_config()
+
     def _ensure_runtime(self) -> None:
         if self._runtime_started:
             return
         self._runtime_started = True
+        if not self._app_held:
+            self._app.hold()
+            self._app_held = True
+        if not self.quit_after:
+            self.tray_icon = LinuxTrayIcon(
+                on_open_settings=lambda: GLib.idle_add(self._show_settings, self._app),
+                on_toggle_overlay=lambda field: GLib.idle_add(self._toggle_from_tray, field),
+                on_quit=lambda: GLib.idle_add(self._quit),
+                get_toggles=lambda: {
+                    "show_input": self.config.show_input,
+                    "show_map": self.config.show_map,
+                    "show_chase": self.config.show_chase,
+                    "show_history": self.config.show_history,
+                    "show_recording": self.config.show_recording,
+                },
+            )
+            self.tray_icon.start()
         if self.demo:
             self.chase_state.seed_demo()
             self.record_state.seed_demo()
@@ -254,6 +288,9 @@ class DbdOverlayApp:
         GLib.timeout_add(16, self._tick)
 
     def _create_overlay(self, app: Gtk.Application) -> bool:
+        if not self.config.show_input:
+            self._destroy_overlay()
+            return True
         display = Gdk.Display.get_default()
         if display is None:
             return False
@@ -439,7 +476,8 @@ class DbdOverlayApp:
         self._app.hold()
         try:
             self._destroy_overlay()
-            self._create_overlay(self._app)
+            if self.config.show_input:
+                self._create_overlay(self._app)
         finally:
             self._app.release()
         return GLib.SOURCE_REMOVE
@@ -841,7 +879,7 @@ class DbdOverlayApp:
         window.set_child(area)
 
         monitor = self._resolve_monitor(display, self.config.output)
-        self._place_overlay_window(
+        mx, my = self._place_overlay_window(
             window,
             "entity-tracker-hud-map",
             monitor,
@@ -852,6 +890,11 @@ class DbdOverlayApp:
             self.config.map_pos_x,
             self.config.map_pos_y,
         )
+        if monitor is not None:
+            geom = monitor.get_geometry()
+            self._map_screen_rect = (geom.x + mx, geom.y + my, window_width, window_height)
+        else:
+            self._map_screen_rect = (mx, my, window_width, window_height)
 
         self.map_window = window
         self.map_area = area
@@ -869,6 +912,7 @@ class DbdOverlayApp:
         self.map_area = None
         self.map_renderer = None
         self._map_size = (0, 0)
+        self._map_screen_rect = None
 
     def _rebuild_map_overlay(self) -> bool:
         self._map_rebuild_source = 0
@@ -925,7 +969,9 @@ class DbdOverlayApp:
                     self.settings.refresh_map_preview()
         return GLib.SOURCE_REMOVE
 
-    def _banner_crop_geometry(self) -> tuple[int, int, int, int, str] | None:
+    def _banner_crop_geometry(
+        self,
+    ) -> tuple[int, int, int, int, tuple[tuple[int, int, int, int], ...], str] | None:
         display = Gdk.Display.get_default()
         if display is None:
             return None
@@ -933,17 +979,20 @@ class DbdOverlayApp:
         if monitor is None:
             return None
         geom = monitor.get_geometry()
-        x = geom.x
-        y = geom.y + int(geom.height * 0.68)
-        w = int(geom.width * 0.50)
-        h = int(geom.height * 0.28)
+        x, y, w, h, exclude_rects = compute_banner_crop_rect(
+            geom.x,
+            geom.y,
+            geom.width,
+            geom.height,
+            overlay_rect=self._map_screen_rect,
+        )
         out_name = monitor.get_connector() or self.config.output or ""
-        return x, y, w, h, out_name
+        return x, y, w, h, exclude_rects, out_name
 
     def _start_spawn_ocr_burst(self) -> None:
         self._ocr_gen += 1
         gen = self._ocr_gen
-        for delay_ms in (700, 1800, 3000):
+        for delay_ms in SPAWN_OCR_DELAYS_MS:
             GLib.timeout_add(delay_ms, self._fire_ocr_shot, gen, False)
 
     def _trigger_single_ocr_scan(self) -> None:
@@ -958,11 +1007,18 @@ class DbdOverlayApp:
         crop = self._banner_crop_geometry()
         if crop is None:
             return GLib.SOURCE_REMOVE
-        x, y, w, h, out_name = crop
+        x, y, w, h, exclude_rects, out_name = crop
 
         def _worker() -> None:
-            raw_text = capture_and_ocr_banner(x, y, w, h, output_name=out_name)
-            match = match_ocr_banner(raw_text, self.map_catalog) if raw_text else None
+            raw_text, match = capture_and_match_banner(
+                x,
+                y,
+                w,
+                h,
+                self.map_catalog,
+                output_name=out_name,
+                exclude_rects=exclude_rects,
+            )
             GLib.idle_add(self._on_ocr_result, gen, raw_text, match, manual)
 
         threading.Thread(target=_worker, name="dbd-map-ocr", daemon=True).start()
@@ -990,7 +1046,7 @@ class DbdOverlayApp:
                 if self.settings is not None:
                     self.settings.refresh_map_preview()
         elif manual and self.settings is not None:
-            note = "No trial banner detected in bottom-left region"
+            note = "No trial banner detected in lower-third region"
             if not shutil.which("tesseract"):
                 note = "tesseract-ocr not installed (needed for spawn banner OCR)"
             self.settings.refresh_map_preview(note)
@@ -1168,6 +1224,8 @@ class DbdOverlayApp:
         win, anchor, margin, px, py = entry
         w, h = dims[kind]
         x, y = resolve_origin(anchor, geom.width, geom.height, w, h, margin, px, py)
+        if kind == "map":
+            self._map_screen_rect = (geom.x + x, geom.y + y, w, h)
         if _use_layer_shell():
             Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.LEFT, x)
             Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.TOP, y)
@@ -1417,6 +1475,15 @@ class DbdOverlayApp:
             self._schedule_map_rebuild()
         else:
             self._schedule_rebuild()
+        if self.tray_icon is not None and field in (
+            "show_input",
+            "show_map",
+            "show_chase",
+            "show_history",
+            "show_recording",
+            "reset",
+        ):
+            self.tray_icon.notify_menu_changed()
         self._schedule_save()
 
     def _schedule_save(self) -> None:
@@ -1629,7 +1696,7 @@ class DbdOverlayApp:
                         modes = ("box", "clock", "minimal")
                         cur = modes.index(self.config.map_display_mode) if self.config.map_display_mode in modes else 0
                         self.config.map_display_mode = modes[(cur + 1) % len(modes)]
-                        self._on_setting_changed("map_display_mode")
+                        self._on_settings_change("map_display_mode")
                     else:
                         map_hk = self.map_state.handle_hotkey(
                             action[1],
@@ -1660,16 +1727,25 @@ class DbdOverlayApp:
             GLib.source_remove(self._save_source)
             self._save_source = 0
             self._save_config()
+        if self.tray_icon is not None:
+            self.tray_icon.stop()
+            self.tray_icon = None
         if self.reader is not None:
             self.reader.stop()
         if self.history_poller is not None:
             self.history_poller.stop()
         self.audio_monitor.stop()
         self.gsr_recorder.stop(wait=True)
+        if self._app_held:
+            self._app_held = False
+            self._app.release()
         self._app.quit()
         return GLib.SOURCE_REMOVE
 
     def _on_shutdown(self, app: Gtk.Application) -> None:
+        if self.tray_icon is not None:
+            self.tray_icon.stop()
+            self.tray_icon = None
         if self.reader is not None:
             self.reader.stop()
             self.reader.join(timeout=1.0)
@@ -1710,6 +1786,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--margin", type=int, help="Distance from the screen edge in pixels")
     parser.add_argument("--panel-alpha", type=float, help="Panel opacity from 0.0 to 1.0")
     parser.add_argument("--accent", help="Pressed-key accent color, for example #c2414b")
+    parser.add_argument("--no-input", action="store_true", help="Hide the Keyboard & Mouse Input HUD")
     parser.add_argument("--no-numbers", action="store_true", help="Hide the 1-5 row")
     parser.add_argument("--no-mouse", action="store_true", help="Hide the mouse cluster")
     parser.add_argument("--no-m4", action="store_true", help="Hide the M4 button in the mouse cluster")
@@ -1725,6 +1802,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="Show scripted input instead of evdev input")
     parser.add_argument("--quit-after", type=float, help="Quit after N seconds, useful for screenshots")
     parser.add_argument("--list-devices", action="store_true", help="List input devices and exit")
+    parser.add_argument(
+        "--install-desktop",
+        action="store_true",
+        help="Install/repair the Linux Start Menu .desktop entry, icons & caches and exit",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -1732,6 +1814,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.install_desktop:
+        ok, desktop_path = install_desktop_entry()
+        if ok:
+            print(f"Installed desktop entry: {desktop_path}")
+            return 0
+        return 1
 
     if args.list_devices:
         return list_devices()
@@ -1781,6 +1870,8 @@ def main(argv: list[str] | None = None) -> int:
         config.panel_alpha = max(0.0, min(1.0, args.panel_alpha))
     if args.accent is not None:
         config.accent = args.accent
+    if args.no_input:
+        config.show_input = False
     if args.no_numbers:
         config.show_numbers = False
     if args.no_mouse:

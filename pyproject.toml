@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "entity-tracker-hud"
-version = "0.7.0"
+version = "0.8.0"
 description = "Entity Tracker HUD — click-through desktop overlays for Dead by Daylight (Input HUD, Recent Form, Chase Timer, Auto-Recording, Comp Clock Callout Maps) on Linux & Windows 10/11."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,13 +18,15 @@ dependencies = [
 linux = [
     "PyGObject>=3.44",
     "mss>=9.0",
+    "Pillow>=10.0",
 ]
 windows = [
     "mss>=9.0",
+    "Pillow>=10.0",
     "pycaw>=20230407",
     "comtypes>=1.2",
     "keyring>=24.0",
-    "winocr>=0.0.1; sys_platform == 'win32'",
+    "winocr>=0.0.1; sys_platform == 'win32' and python_version < '3.13'",
 ]
 build = [
     "pyinstaller>=6.3",

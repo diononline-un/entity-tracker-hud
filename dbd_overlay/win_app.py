@@ -2,30 +2,29 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import os
+import math
 import queue
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import cairo
 
 from . import __version__
-from .chase import ChaseState, F_KEYS
+from .chase import ChaseState
 from .colors import parse_hex_color
 from .config import (
-    BINDABLE_KEYS,
     Config,
-    REBINDABLE_SLOTS,
     load_config,
-    normalize_key_bindings,
     resolve_default_config_path,
     save_config,
 )
 from .demo import DemoSource
 from .history import (
     HistoryPoller,
+    HistorySnapshot,
     PALETTES,
     clear_api_token,
     has_keyring,
@@ -33,6 +32,7 @@ from .history import (
     store_api_token,
 )
 from .layout import (
+    SHADOW,
     build_chase_layout,
     build_history_layout,
     build_layout,
@@ -43,16 +43,20 @@ from .map_callout import (
     MapCalloutSnapshot,
     MapCalloutState,
     OcrMatch,
+    SPAWN_OCR_DELAYS_MS,
+    compute_banner_crop_rect,
     load_map_catalog,
-    match_ocr_banner,
 )
 from .obs_recorder import ObsRecorder
 from .platform_windows import (
     WinAudioAutoMonitor,
     WinMonitor,
-    capture_and_ocr_banner,
+    WinTrayIcon,
+    capture_and_match_banner,
     decode_win_raw_key,
     decode_win_raw_mouse,
+    enable_dpi_awareness,
+    get_cursor_state,
     list_monitors,
 )
 from .position import ANCHORS, resolve_origin
@@ -62,12 +66,6 @@ from .recorder import (
     count_queued_uploads,
     format_min_threshold_badge,
 )
-from .updater import (
-    UpdateInfo,
-    check_for_update,
-    download_and_apply_update,
-    relaunch_hud,
-)
 from .render import (
     ChaseRenderer,
     HistoryRenderer,
@@ -76,10 +74,24 @@ from .render import (
     RecordRenderer,
 )
 from .state import OverlayState
+from .win_settings import WinSettingsWindow
+
+CLOSE_PADDING = 5.0
 
 
 def default_win_config_path() -> Path:
     return resolve_default_config_path(win32=True)
+
+
+def _resolve_icon_path() -> Path | None:
+    candidates = [Path(__file__).resolve().parent / "data" / "icon.ico"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "dbd_overlay" / "data" / "icon.ico")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 def build_win_parser() -> argparse.ArgumentParser:
@@ -94,6 +106,7 @@ def build_win_parser() -> argparse.ArgumentParser:
     parser.add_argument("--margin", type=int, help="Distance from the screen edge in pixels")
     parser.add_argument("--panel-alpha", type=float, help="Panel opacity from 0.0 to 1.0")
     parser.add_argument("--accent", help="Pressed-key accent color, for example #ff334b")
+    parser.add_argument("--no-input", action="store_true", help="Hide the Keyboard & Mouse input overlay")
     parser.add_argument("--no-numbers", action="store_true", help="Hide the 1-5 row")
     parser.add_argument("--no-mouse", action="store_true", help="Hide the mouse cluster")
     parser.add_argument("--no-m4", action="store_true", help="Hide the M4 button")
@@ -125,6 +138,12 @@ if sys.platform == "win32":
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_NOACTIVATE = 0x08000000
 
+    GWL_EXSTYLE = -20
+    HWND_TOPMOST = wintypes.HWND(-1)
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
+
     ULW_ALPHA = 0x00000002
     AC_SRC_OVER = 0x00
     AC_SRC_ALPHA = 0x01
@@ -133,6 +152,10 @@ if sys.platform == "win32":
 
     WM_INPUT = 0x00FF
     WM_DESTROY = 0x0002
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDOWN = 0x0201
+    WM_MOUSEACTIVATE = 0x0021
+    MA_NOACTIVATE = 3
     RIDEV_INPUTSINK = 0x00000100
     RID_INPUT = 0x10000003
     RIM_TYPEMOUSE = 0
@@ -240,18 +263,30 @@ if sys.platform == "win32":
 
 
 class LayeredOverlaySurface:
-    """Click-through topmost Win32 layered window backed by a Cairo ARGB32 ImageSurface."""
+    """Click-through topmost Win32 layered window backed by a Cairo ARGB32 ImageSurface + cached DIB."""
 
     _class_registered = False
     _wndproc_ref = None
+    _click_handlers: dict[int, Callable[[int, int], None]] = {}
 
-    def __init__(self, title: str) -> None:
+    def __init__(
+        self,
+        title: str,
+        *,
+        on_click: Callable[[int, int], None] | None = None,
+    ) -> None:
         self.title = title
         self.hwnd = 0
         self.visible = False
+        self._click_through = True
         self._width = 0
         self._height = 0
         self._surface: cairo.ImageSurface | None = None
+        self._hdc_mem = 0
+        self._hbmp = 0
+        self._old_bmp = 0
+        self._bits = ctypes.c_void_p()
+        self._last_topmost = 0.0
         if sys.platform == "win32":
             self._ensure_class()
             ex_style = (
@@ -275,6 +310,8 @@ class LayeredOverlaySurface:
                 kernel32.GetModuleHandleW(None),
                 None,
             )
+            if self.hwnd and on_click is not None:
+                self._click_handlers[int(self.hwnd)] = on_click
 
     @classmethod
     def _ensure_class(cls) -> None:
@@ -282,6 +319,15 @@ class LayeredOverlaySurface:
             return
 
         def _def_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE
+            if msg == WM_LBUTTONUP:
+                cb = cls._click_handlers.get(int(hwnd))
+                if cb is not None:
+                    lx = ctypes.c_short(lparam & 0xFFFF).value
+                    ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                    cb(int(lx), int(ly))
+                return 0
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
         cls._wndproc_ref = WNDPROC(_def_proc)
@@ -293,13 +339,72 @@ class LayeredOverlaySurface:
         user32.RegisterClassExW(ctypes.byref(wc))
         cls._class_registered = True
 
+    def set_click_through(self, enabled: bool) -> None:
+        """Toggle WS_EX_TRANSPARENT cleanly (used only while cursor hovers the close button)."""
+        flag = bool(enabled)
+        if flag == self._click_through:
+            return
+        self._click_through = flag
+        if sys.platform == "win32" and self.hwnd:
+            style = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+            if flag:
+                style |= WS_EX_TRANSPARENT
+            else:
+                style &= ~WS_EX_TRANSPARENT
+            user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, style)
+
+    def _release_dib(self) -> None:
+        if sys.platform != "win32":
+            return
+        if self._hdc_mem:
+            if self._old_bmp:
+                gdi32.SelectObject(self._hdc_mem, self._old_bmp)
+                self._old_bmp = 0
+            if self._hbmp:
+                gdi32.DeleteObject(self._hbmp)
+                self._hbmp = 0
+            gdi32.DeleteDC(self._hdc_mem)
+            self._hdc_mem = 0
+            self._bits = ctypes.c_void_p()
+
+    def _ensure_dib(self, w: int, h: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        if self._hdc_mem and self._hbmp and self._width == w and self._height == h:
+            return True
+        self._release_dib()
+        hdc_screen = user32.GetDC(None)
+        try:
+            self._hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h  # Top-down DIB matches Cairo's top-to-bottom stride
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0  # BI_RGB
+            self._bits = ctypes.c_void_p()
+            self._hbmp = gdi32.CreateDIBSection(
+                self._hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(self._bits), None, 0
+            )
+            if not self._hbmp or not self._bits.value:
+                self._release_dib()
+                return False
+            self._old_bmp = gdi32.SelectObject(self._hdc_mem, self._hbmp)
+            return True
+        finally:
+            user32.ReleaseDC(None, hdc_screen)
+
     def hide(self) -> None:
+        self.set_click_through(True)
         if sys.platform == "win32" and self.hwnd and self.visible:
             user32.ShowWindow(self.hwnd, SW_HIDE)
             self.visible = False
 
     def destroy(self) -> None:
+        self._release_dib()
         if sys.platform == "win32" and self.hwnd:
+            self._click_handlers.pop(int(self.hwnd), None)
             user32.DestroyWindow(self.hwnd)
             self.hwnd = 0
             self.visible = False
@@ -307,8 +412,11 @@ class LayeredOverlaySurface:
     def render_and_blit(self, renderer, x: int, y: int, width: int, height: int) -> None:
         w = max(2, int(width))
         h = max(2, int(height))
-        if self._surface is None or self._width != w or self._height != h:
+        size_changed = self._surface is None or self._width != w or self._height != h
+        if size_changed:
             self._surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            if sys.platform == "win32":
+                self._release_dib()
             self._width = w
             self._height = h
 
@@ -319,35 +427,26 @@ class LayeredOverlaySurface:
         if sys.platform != "win32" or not self.hwnd:
             return
 
+        just_shown = False
         if not self.visible:
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             self.visible = True
+            just_shown = True
+
+        if not self._ensure_dib(w, h):
+            return
 
         hdc_screen = user32.GetDC(None)
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h  # Top-down DIB matches Cairo's top-to-bottom stride
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = 0  # BI_RGB
-
-        bits = ctypes.c_void_p()
-        hbmp = gdi32.CreateDIBSection(
-            hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
-        )
-        old_bmp = gdi32.SelectObject(hdc_mem, hbmp)
         try:
             buf = self._surface.get_data()
             stride = self._surface.get_stride()
             row_bytes = w * 4
             if stride == row_bytes:
-                ctypes.memmove(bits.value, ctypes.addressof(ctypes.c_char.from_buffer(buf)), row_bytes * h)
+                ctypes.memmove(self._bits.value, ctypes.addressof(ctypes.c_char.from_buffer(buf)), row_bytes * h)
             else:
                 src_base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
                 for row in range(h):
-                    ctypes.memmove(bits.value + row * row_bytes, src_base + row * stride, row_bytes)
+                    ctypes.memmove(self._bits.value + row * row_bytes, src_base + row * stride, row_bytes)
 
             pt_dst = POINT(int(x), int(y))
             sz = SIZE(w, h)
@@ -358,16 +457,19 @@ class LayeredOverlaySurface:
                 hdc_screen,
                 ctypes.byref(pt_dst),
                 ctypes.byref(sz),
-                hdc_mem,
+                self._hdc_mem,
                 ctypes.byref(pt_src),
                 0,
                 ctypes.byref(blend),
                 ULW_ALPHA,
             )
+            now = time.monotonic()
+            if just_shown or (now - self._last_topmost) >= 2.5:
+                self._last_topmost = now
+                user32.SetWindowPos(
+                    self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                )
         finally:
-            gdi32.SelectObject(hdc_mem, old_bmp)
-            gdi32.DeleteObject(hbmp)
-            gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(None, hdc_screen)
 
 
@@ -455,7 +557,7 @@ class WinRawInputThread(threading.Thread):
 
 
 class WinDbdOverlayApp:
-    """Windows 10/11 runtime driving all 5 Cairo renderers + tkinter settings window."""
+    """Windows 10/11 runtime driving all 5 Cairo overlays, Obsidian Settings UI & System Tray."""
 
     def __init__(
         self,
@@ -484,6 +586,7 @@ class WinDbdOverlayApp:
         self.ui_calls: queue.Queue = queue.Queue()
         self.demo_source = DemoSource() if demo else None
         self.raw_reader: WinRawInputThread | None = None
+        self.tray_icon: WinTrayIcon | None = None
 
         self.audio_monitor = WinAudioAutoMonitor(
             is_recording=lambda: self.record_state.running,
@@ -496,18 +599,26 @@ class WinDbdOverlayApp:
             token=load_api_token(),
             limit=self.config.history_limit,
             api_url=self.config.history_api_url,
-            on_update=lambda: self.ui_calls.put(self._mark_dirty),
+            on_update=lambda: self.ui_calls.put(self._on_history_update),
             demo=demo,
         )
 
         self._surfaces: dict[str, LayeredOverlaySurface] = {}
         self._dirty = True
+        self._input_layout_sig: tuple | None = None
+        self._in_renderer: OverlayRenderer | None = None
+        self._in_base_layout = None
+        self._in_screen_origin: tuple[int, int] = (0, 0)
+        self._map_screen_rect: tuple[int, int, int, int] | None = None
+        self._hover_close = False
         self._last_tick = time.monotonic()
         self._last_rec_poll = 0.0
+        self._last_rec_second = -1
         self._ocr_gen = 0
         self._ocr_matched_gen = -1
         self._root = None
-        self._settings_win = None
+        self._settings_win: WinSettingsWindow | None = None
+        self._quitting = False
 
     def _mark_dirty(self) -> None:
         self._dirty = True
@@ -523,26 +634,130 @@ class WinDbdOverlayApp:
                 return m
         return mons[0]
 
+    def _monitor_size(self) -> tuple[int, int]:
+        mon = self._resolve_monitor()
+        return mon.width, mon.height
+
     def _wants_audio(self) -> bool:
         return (self.config.show_recording and self.config.record_auto_audio) or (
             self.config.show_map and self.config.map_auto_detect
         )
 
+    def _close_hit_rect_local(self) -> tuple[float, float, float, float] | None:
+        if self._in_base_layout is None:
+            return None
+        rect = self._in_base_layout.close_button
+        scale = self.config.effective_scale(self.config.scale)
+        return (
+            (SHADOW + rect.x - CLOSE_PADDING) * scale,
+            (SHADOW + rect.y - CLOSE_PADDING) * scale,
+            (rect.w + CLOSE_PADDING * 2.0) * scale,
+            (rect.h + CLOSE_PADDING * 2.0) * scale,
+        )
+
+    def _on_input_surface_click(self, lx: int, ly: int) -> None:
+        hit = self._close_hit_rect_local()
+        if hit is None:
+            return
+        hx, hy, hw, hh = hit
+        if hx <= lx <= hx + hw and hy <= ly <= hy + hh:
+            self.ui_calls.put(self.quit)
+
+    def overlay_dimensions(self) -> dict[str, tuple[int, int]]:
+        in_layout = build_layout(
+            self.config.effective_scale(self.config.scale),
+            self.config.show_numbers,
+            self.config.show_mouse,
+            self.config.show_m4,
+            self.config.show_m5,
+            self.config.show_extra_keys,
+        )
+        hist_cells = self.history_poller.snapshot().cells
+        hist_layout = build_history_layout(
+            hist_cells,
+            self.config.effective_scale(self.config.history_scale),
+            self.config.history_header,
+        )
+        chase_snap = self.chase_state.snapshot()
+        chase_layout = build_chase_layout(
+            min(chase_snap.count, self.config.chase_limit),
+            self.config.effective_scale(self.config.chase_scale),
+            self.config.chase_stats or chase_snap.count == 0,
+        )
+        r_snap = self.record_state.snapshot(
+            warn_minutes=self.config.record_warn_minutes,
+            idle_remind_seconds=self.config.record_idle_remind_sec,
+            auto_mode=self.config.record_auto_audio,
+        )
+        rec_badge = bool(r_snap.status or r_snap.audio_hint or r_snap.queued_uploads > 0)
+        rec_layout = build_record_layout(
+            self.config.effective_scale(self.config.record_scale),
+            rec_badge,
+        )
+        map_snap = self.map_state.snapshot()
+        if map_snap.mode == "hidden":
+            map_layout = build_map_layout(
+                "active",
+                1,
+                False,
+                self.config.effective_scale(self.config.map_scale),
+                display_mode=self.config.map_display_mode,
+            )
+        else:
+            floors = max(1, len(map_snap.floors)) if map_snap.mode == "active" else 1
+            p_rows = max(1, len(map_snap.picker_items)) if map_snap.picker_open else 4
+            map_layout = build_map_layout(
+                map_snap.mode,
+                floors,
+                map_snap.picker_open,
+                self.config.effective_scale(self.config.map_scale),
+                p_rows,
+                display_mode=self.config.map_display_mode,
+            )
+        return {
+            "input": (int(round(in_layout.window_width)), int(round(in_layout.window_height))),
+            "history": (int(round(hist_layout.window_width)), int(round(hist_layout.window_height))),
+            "chase": (int(round(chase_layout.window_width)), int(round(chase_layout.window_height))),
+            "record": (int(round(rec_layout.window_width)), int(round(rec_layout.window_height))),
+            "map": (int(round(map_layout.window_width)), int(round(map_layout.window_height))),
+        }
+
     def run(self) -> int:
+        enable_dpi_awareness()
         import tkinter as tk
 
         self._root = tk.Tk()
         self._root.withdraw()
         self._root.title("Entity Tracker HUD")
-        ico_path = Path(__file__).resolve().parent / "data" / "icon.ico"
-        if ico_path.is_file():
+        ico_path = _resolve_icon_path()
+        if ico_path is not None:
             try:
                 self._root.iconbitmap(default=str(ico_path))
             except Exception:
                 pass
 
-        for key in ("input", "history", "chase", "record", "map"):
-            self._surfaces[key] = LayeredOverlaySurface(f"dbd-overlay-{key}")
+        self._surfaces["input"] = LayeredOverlaySurface(
+            "entity-tracker-hud-input", on_click=self._on_input_surface_click
+        )
+        for key in ("history", "chase", "record", "map"):
+            self._surfaces[key] = LayeredOverlaySurface(f"entity-tracker-hud-{key}")
+
+        if sys.platform == "win32":
+            self.tray_icon = WinTrayIcon(
+                icon_path=ico_path,
+                tooltip=f"Entity Tracker HUD v{__version__}",
+                on_open_settings=lambda: self.ui_calls.put(self._open_settings),
+                on_toggle_overlay=lambda field: self.ui_calls.put(lambda f=field: self._toggle_from_tray(f)),
+                on_quit=lambda: self.ui_calls.put(self.quit),
+                get_toggles=lambda: {
+                    "show_input": self.config.show_input,
+                    "show_map": self.config.show_map,
+                    "show_chase": self.config.show_chase,
+                    "show_history": self.config.show_history,
+                    "show_recording": self.config.show_recording,
+                },
+            )
+            self.tray_icon.start()
 
         if self.demo:
             self.chase_state.seed_demo()
@@ -570,11 +785,26 @@ class WinDbdOverlayApp:
         self._root.mainloop()
         return 0
 
+    def _toggle_from_tray(self, field: str) -> None:
+        cur = bool(getattr(self.config, field, False))
+        setattr(self.config, field, not cur)
+        self._on_settings_change(field)
+        if self._settings_win is not None:
+            self._settings_win.sync_toggles_from_config()
+
+    def _on_history_update(self) -> None:
+        snap = self.history_poller.snapshot()
+        if self._settings_win is not None:
+            self._settings_win.set_history_status(snap.status, snap.has_token)
+        self._dirty = True
+
     def _schedule_tick(self) -> None:
-        if self._root is not None:
+        if self._root is not None and not self._quitting:
             self._root.after(16, self._tick)
 
     def _tick(self) -> None:
+        if self._quitting:
+            return
         now = time.monotonic()
         dt = min(0.1, now - self._last_tick)
         self._last_tick = now
@@ -585,6 +815,8 @@ class WinDbdOverlayApp:
             except queue.Empty:
                 break
             fn()
+            if self._quitting:
+                return
 
         self._drain_events(now)
         if self.demo_source is not None:
@@ -604,6 +836,28 @@ class WinDbdOverlayApp:
             self.record_state.auto_armed = (
                 self.audio_monitor.is_connected() if self.config.record_auto_audio else False
             )
+            self._dirty = True
+
+        # Update hover state & click-through for the Input HUD × close button
+        if self.config.show_input and self._in_base_layout is not None and sys.platform == "win32":
+            cur_vis, cx, cy = get_cursor_state()
+            hit = self._close_hit_rect_local()
+            hovering = False
+            if cur_vis and hit is not None:
+                ox, oy = self._in_screen_origin
+                lx = cx - ox
+                ly = cy - oy
+                hx, hy, hw, hh = hit
+                hovering = hx <= lx <= hx + hw and hy <= ly <= hy + hh
+            if hovering != self._hover_close:
+                self._hover_close = hovering
+                self._surfaces["input"].set_click_through(not hovering)
+                if self._in_renderer is not None:
+                    self._in_renderer.hover_close = hovering
+                self._dirty = True
+        elif self._hover_close:
+            self._hover_close = False
+            self._surfaces["input"].set_click_through(True)
 
         self._render_all(dt, now)
         self._dirty = False
@@ -612,64 +866,85 @@ class WinDbdOverlayApp:
     def _render_all(self, dt: float, now: float) -> None:
         mon = self._resolve_monitor()
 
-        # 1. Input overlay
-        eff_in = self.config.effective_scale(self.config.scale)
-        base_in = build_layout(
-            1.0,
-            self.config.show_numbers,
-            self.config.show_mouse,
-            self.config.show_m4,
-            self.config.show_m5,
-            self.config.show_extra_keys,
-        )
-        scaled_in = build_layout(
-            eff_in,
-            self.config.show_numbers,
-            self.config.show_mouse,
-            self.config.show_m4,
-            self.config.show_m5,
-            self.config.show_extra_keys,
-        )
-        if not hasattr(self, "_in_renderer") or self._in_renderer.scale != eff_in or self._dirty:
-            self._in_renderer = OverlayRenderer(self.state, self.config, base_in, eff_in)
-        self._in_renderer.tick(dt)
-        iw, ih = int(round(scaled_in.window_width)), int(round(scaled_in.window_height))
-        ix, iy = resolve_origin(
-            self.config.anchor, mon.width, mon.height, iw, ih, self.config.margin, self.config.pos_x, self.config.pos_y
-        )
-        self._surfaces["input"].render_and_blit(self._in_renderer, mon.x + ix, mon.y + iy, iw, ih)
-
-        # 2. Recent form history
-        if self.config.show_history:
-            h_snap = self.history_poller.snapshot()
-            eff_h = self.config.effective_scale(self.config.history_scale)
-            base_h = build_history_layout(h_snap.cells, 1.0, self.config.history_header)
-            scaled_h = build_history_layout(h_snap.cells, eff_h, self.config.history_header)
-            hr = HistoryRenderer(h_snap, self.config, base_h, eff_h)
-            hw, hh = int(round(scaled_h.window_width)), int(round(scaled_h.window_height))
-            hx, hy = resolve_origin(
-                self.config.history_anchor, mon.width, mon.height, hw, hh,
-                self.config.history_margin, self.config.history_pos_x, self.config.history_pos_y,
+        # 1. Input overlay (now fully toggleable via show_input!)
+        if self.config.show_input:
+            eff_in = self.config.effective_scale(self.config.scale)
+            sig = (
+                eff_in,
+                self.config.show_numbers,
+                self.config.show_mouse,
+                self.config.show_m4,
+                self.config.show_m5,
+                self.config.show_extra_keys,
             )
-            self._surfaces["history"].render_and_blit(hr, mon.x + hx, mon.y + hy, hw, hh)
+            if self._in_renderer is None or self._input_layout_sig != sig:
+                base_in = build_layout(
+                    1.0,
+                    self.config.show_numbers,
+                    self.config.show_mouse,
+                    self.config.show_m4,
+                    self.config.show_m5,
+                    self.config.show_extra_keys,
+                )
+                self._in_base_layout = base_in
+                self._in_renderer = OverlayRenderer(self.state, self.config, base_in, eff_in)
+                self._input_layout_sig = sig
+            else:
+                self._in_renderer.config = self.config
+                self._in_renderer.accent = parse_hex_color(self.config.accent)
+            self._in_renderer.hover_close = self._hover_close
+            self._in_renderer.tick(dt)
+            scaled_in = build_layout(
+                eff_in,
+                self.config.show_numbers,
+                self.config.show_mouse,
+                self.config.show_m4,
+                self.config.show_m5,
+                self.config.show_extra_keys,
+            )
+            iw, ih = int(round(scaled_in.window_width)), int(round(scaled_in.window_height))
+            ix, iy = resolve_origin(
+                self.config.anchor, mon.width, mon.height, iw, ih,
+                self.config.margin, self.config.pos_x, self.config.pos_y,
+            )
+            self._in_screen_origin = (mon.x + ix, mon.y + iy)
+            self._surfaces["input"].render_and_blit(self._in_renderer, mon.x + ix, mon.y + iy, iw, ih)
+        else:
+            self._surfaces["input"].hide()
+
+        # 2. Recent form history (only re-blit when dirty or first shown)
+        if self.config.show_history:
+            if self._dirty or not self._surfaces["history"].visible:
+                h_snap = self.history_poller.snapshot()
+                eff_h = self.config.effective_scale(self.config.history_scale)
+                base_h = build_history_layout(h_snap.cells, 1.0, self.config.history_header)
+                scaled_h = build_history_layout(h_snap.cells, eff_h, self.config.history_header)
+                hr = HistoryRenderer(h_snap, self.config, base_h, eff_h)
+                hw, hh = int(round(scaled_h.window_width)), int(round(scaled_h.window_height))
+                hx, hy = resolve_origin(
+                    self.config.history_anchor, mon.width, mon.height, hw, hh,
+                    self.config.history_margin, self.config.history_pos_x, self.config.history_pos_y,
+                )
+                self._surfaces["history"].render_and_blit(hr, mon.x + hx, mon.y + hy, hw, hh)
         else:
             self._surfaces["history"].hide()
 
         # 3. Chase stopwatch
         if self.config.show_chase:
             c_snap = self.chase_state.snapshot(now)
-            chips = min(c_snap.count, self.config.chase_limit)
-            show_info = self.config.chase_stats or c_snap.count == 0
-            eff_c = self.config.effective_scale(self.config.chase_scale)
-            base_c = build_chase_layout(chips, 1.0, show_info)
-            scaled_c = build_chase_layout(chips, eff_c, show_info)
-            cr_rend = ChaseRenderer(c_snap, self.config, base_c, eff_c)
-            cw, ch = int(round(scaled_c.window_width)), int(round(scaled_c.window_height))
-            cx, cy = resolve_origin(
-                self.config.chase_anchor, mon.width, mon.height, cw, ch,
-                self.config.chase_margin, self.config.chase_pos_x, self.config.chase_pos_y,
-            )
-            self._surfaces["chase"].render_and_blit(cr_rend, mon.x + cx, mon.y + cy, cw, ch)
+            if self._dirty or c_snap.running or not self._surfaces["chase"].visible:
+                chips = min(c_snap.count, self.config.chase_limit)
+                show_info = self.config.chase_stats or c_snap.count == 0
+                eff_c = self.config.effective_scale(self.config.chase_scale)
+                base_c = build_chase_layout(chips, 1.0, show_info)
+                scaled_c = build_chase_layout(chips, eff_c, show_info)
+                cr_rend = ChaseRenderer(c_snap, self.config, base_c, eff_c)
+                cw, ch = int(round(scaled_c.window_width)), int(round(scaled_c.window_height))
+                cx, cy = resolve_origin(
+                    self.config.chase_anchor, mon.width, mon.height, cw, ch,
+                    self.config.chase_margin, self.config.chase_pos_x, self.config.chase_pos_y,
+                )
+                self._surfaces["chase"].render_and_blit(cr_rend, mon.x + cx, mon.y + cy, cw, ch)
         else:
             self._surfaces["chase"].hide()
 
@@ -681,17 +956,26 @@ class WinDbdOverlayApp:
                 idle_remind_seconds=self.config.record_idle_remind_sec,
                 auto_mode=self.config.record_auto_audio,
             )
-            badge = bool(r_snap.status or r_snap.audio_hint or r_snap.queued_uploads > 0)
-            eff_r = self.config.effective_scale(self.config.record_scale)
-            base_r = build_record_layout(1.0, badge)
-            scaled_r = build_record_layout(eff_r, badge)
-            rr = RecordRenderer(r_snap, self.config, base_r, eff_r)
-            rw, rh = int(round(scaled_r.window_width)), int(round(scaled_r.window_height))
-            rx, ry = resolve_origin(
-                self.config.record_anchor, mon.width, mon.height, rw, rh,
-                self.config.record_margin, self.config.record_pos_x, self.config.record_pos_y,
+            sec = int(r_snap.elapsed) if r_snap.running else -1
+            needs_rec_draw = (
+                self._dirty
+                or not self._surfaces["record"].visible
+                or r_snap.idle_pulsing
+                or (r_snap.running and sec != self._last_rec_second)
             )
-            self._surfaces["record"].render_and_blit(rr, mon.x + rx, mon.y + ry, rw, rh)
+            if needs_rec_draw:
+                self._last_rec_second = sec
+                badge = bool(r_snap.status or r_snap.audio_hint or r_snap.queued_uploads > 0)
+                eff_r = self.config.effective_scale(self.config.record_scale)
+                base_r = build_record_layout(1.0, badge)
+                scaled_r = build_record_layout(eff_r, badge)
+                rr = RecordRenderer(r_snap, self.config, base_r, eff_r)
+                rw, rh = int(round(scaled_r.window_width)), int(round(scaled_r.window_height))
+                rx, ry = resolve_origin(
+                    self.config.record_anchor, mon.width, mon.height, rw, rh,
+                    self.config.record_margin, self.config.record_pos_x, self.config.record_pos_y,
+                )
+                self._surfaces["record"].render_and_blit(rr, mon.x + rx, mon.y + ry, rw, rh)
         else:
             self._surfaces["record"].hide()
 
@@ -700,7 +984,8 @@ class WinDbdOverlayApp:
             m_snap: MapCalloutSnapshot = self.map_state.snapshot(now)
             if m_snap.mode == "hidden" and not m_snap.picker_open:
                 self._surfaces["map"].hide()
-            else:
+                self._map_screen_rect = None
+            elif self._dirty or m_snap.picker_open or not self._surfaces["map"].visible:
                 floors = max(1, len(m_snap.floors)) if m_snap.mode == "active" else 1
                 p_rows = max(1, len(m_snap.picker_items)) if m_snap.picker_open else 4
                 eff_m = self.config.effective_scale(self.config.map_scale)
@@ -718,12 +1003,14 @@ class WinDbdOverlayApp:
                     self.config.map_anchor, mon.width, mon.height, mw, mh,
                     self.config.map_margin, self.config.map_pos_x, self.config.map_pos_y,
                 )
+                self._map_screen_rect = (mon.x + mx, mon.y + my, mw, mh)
                 self._surfaces["map"].render_and_blit(mr, mon.x + mx, mon.y + my, mw, mh)
         else:
             self._surfaces["map"].hide()
+            self._map_screen_rect = None
 
     def _drain_events(self, now: float) -> None:
-        settings_open = bool(self._settings_win is not None and self._settings_win.winfo_exists())
+        settings_open = bool(self._settings_win is not None and self._settings_win.is_visible())
         while True:
             try:
                 source, action = self.events.get_nowait()
@@ -742,7 +1029,10 @@ class WinDbdOverlayApp:
                         and self.map_state.picker_open
                         and (name == "SPACE" or (len(name) == 1 and name.isalnum()))
                     ):
-                        self.map_state.handle_picker_input(name, now)
+                        if self.map_state.handle_picker_input(name, now):
+                            self._dirty = True
+                            if self._settings_win is not None:
+                                self._settings_win.refresh_map_preview()
                 else:
                     self.state.release_key(name, source)
             elif kind == "button":
@@ -764,7 +1054,7 @@ class WinDbdOverlayApp:
                 self.map_state.handle_modifier(action[1], action[2], source)
             elif kind == "hotkey":
                 if not action[2] or (self.config.show_chase and not settings_open):
-                    self.chase_state.handle_hotkey(
+                    out_c = self.chase_state.handle_hotkey(
                         action[1],
                         action[2],
                         source,
@@ -773,30 +1063,42 @@ class WinDbdOverlayApp:
                         reset_key=self.config.chase_reset_key,
                         now=now,
                     )
+                    if out_c is not None:
+                        self._dirty = True
                 if not action[2] or (self.config.show_recording and not settings_open):
                     rec_act = self.record_state.handle_hotkey(
                         action[1], action[2], source, toggle_key=self.config.record_toggle_key
                     )
                     if rec_act is not None:
                         self._toggle_recording(rec_act)
+                        self._dirty = True
                 if not action[2] or (self.config.show_map and not settings_open):
                     if action[2] and action[1] == self.config.map_mode_cycle_key:
                         modes = ("box", "clock", "minimal")
                         cur = modes.index(self.config.map_display_mode) if self.config.map_display_mode in modes else 0
                         self.config.map_display_mode = modes[(cur + 1) % len(modes)]
-                        self._save_now()
+                        self._on_settings_change("map_display_mode")
                     else:
-                        self.map_state.handle_hotkey(
+                        out_m = self.map_state.handle_hotkey(
                             action[1], action[2], source, picker_key=self.config.map_picker_key, now=now
                         )
+                        if out_m is not None:
+                            self._dirty = True
             elif kind == "numpad":
                 if self.config.show_map and not settings_open:
                     out = self.map_state.handle_numpad(action[1], now)
                     if out == "rescan":
                         self._trigger_single_ocr()
+                    elif out is not None:
+                        self._dirty = True
+                        if self._settings_win is not None:
+                            self._settings_win.refresh_map_preview()
             elif kind == "picker_key":
                 if self.config.show_map and not settings_open and self.map_state.picker_open:
-                    self.map_state.handle_picker_input(action[1], now)
+                    if self.map_state.handle_picker_input(action[1], now):
+                        self._dirty = True
+                        if self._settings_win is not None:
+                            self._settings_win.refresh_map_preview()
 
     def _on_auto_record_trigger(self, action: str) -> None:
         if not self.config.show_recording or not self.config.record_auto_audio:
@@ -805,6 +1107,7 @@ class WinDbdOverlayApp:
             self._toggle_recording("start", manual=False)
         elif action == "stop" and self.record_state.running:
             self._toggle_recording("stop", manual=False)
+        self._dirty = True
 
     def _toggle_recording(self, action: str, *, manual: bool = True) -> None:
         if self.demo:
@@ -812,6 +1115,7 @@ class WinDbdOverlayApp:
                 self.record_state.mark_started()
             else:
                 self.record_state.mark_stopped()
+            self._dirty = True
             return
         if action == "start":
             ok, err = self.obs_recorder.start(min_seconds=self.config.record_min_seconds)
@@ -836,6 +1140,7 @@ class WinDbdOverlayApp:
                 self.record_state.audio_hint = badge
             if manual:
                 self.audio_monitor.notify_manual_toggle(False)
+        self._dirty = True
 
     def _on_audio_phase(self, phase: str) -> None:
         if not self.config.show_map or not self.config.map_auto_detect:
@@ -844,11 +1149,14 @@ class WinDbdOverlayApp:
             self._ocr_gen += 1
             gen = self._ocr_gen
             if self._root is not None:
-                for delay_ms in (700, 1800, 3000):
+                for delay_ms in SPAWN_OCR_DELAYS_MS:
                     self._root.after(delay_ms, lambda g=gen: self._fire_ocr_shot(g, False))
         elif phase == "lobby_return":
             self._ocr_gen += 1
-            self.map_state.on_lobby_return()
+            if self.map_state.on_lobby_return():
+                self._dirty = True
+                if self._settings_win is not None:
+                    self._settings_win.refresh_map_preview()
 
     def _trigger_single_ocr(self) -> None:
         self._ocr_gen += 1
@@ -858,26 +1166,78 @@ class WinDbdOverlayApp:
         if gen != self._ocr_gen or (not manual and self._ocr_matched_gen == gen):
             return
         mon = self._resolve_monitor()
-        x = mon.x
-        y = mon.y + int(mon.height * 0.68)
-        w = int(mon.width * 0.50)
-        h = int(mon.height * 0.28)
+        x, y, w, h, exclude = compute_banner_crop_rect(
+            mon.x,
+            mon.y,
+            mon.width,
+            mon.height,
+            overlay_rect=self._map_screen_rect,
+        )
 
         def _worker() -> None:
-            raw = capture_and_ocr_banner(x, y, w, h, output_name=mon.name)
-            match = match_ocr_banner(raw, self.map_catalog) if raw else None
-            self.ui_calls.put(lambda: self._apply_ocr(gen, match))
+            raw, match = capture_and_match_banner(
+                x, y, w, h, self.map_catalog, output_name=mon.name, exclude_rects=exclude
+            )
+            self.ui_calls.put(lambda: self._apply_ocr(gen, raw, match, manual))
 
         threading.Thread(target=_worker, name="win-map-ocr", daemon=True).start()
 
-    def _apply_ocr(self, gen: int, match: OcrMatch | None) -> None:
-        if gen != self._ocr_gen or match is None:
+    def _apply_ocr(self, gen: int, raw: str, match: OcrMatch | None, manual: bool) -> None:
+        if gen != self._ocr_gen:
             return
-        if not match.realm_only:
-            self._ocr_matched_gen = gen
-            self.map_state.apply_ocr_match(match)
-        elif self._ocr_matched_gen != gen:
-            self.map_state.apply_ocr_match(match)
+        if match is not None:
+            if not match.realm_only:
+                self._ocr_matched_gen = gen
+                self.map_state.apply_ocr_match(match)
+                self._dirty = True
+                if self._settings_win is not None:
+                    self._settings_win.refresh_map_preview()
+            elif self._ocr_matched_gen != gen:
+                self.map_state.apply_ocr_match(match)
+                self._dirty = True
+                if self._settings_win is not None:
+                    self._settings_win.refresh_map_preview()
+        elif manual and self._settings_win is not None:
+            self._settings_win.refresh_map_preview(
+                "No trial map banner detected in lower-third scan region"
+            )
+
+    def _on_save_token(self, raw_token: str) -> tuple[bool, str]:
+        if not store_api_token(raw_token):
+            return False, "Windows Credential Manager unavailable (fallback: ENTITY_TRACKER_TOKEN)."
+        clean = load_api_token()
+        if clean and not self.config.show_history:
+            self.config.show_history = True
+        if self.config.show_history:
+            self.history_poller.start()
+        self.history_poller.configure(token=clean)
+        self._save_now()
+        if clean:
+            return True, "Saved to Windows Credential Manager · Loading matches…"
+        return True, "Token removed from Windows Credential Manager."
+
+    def _on_clear_token(self) -> tuple[bool, str]:
+        clear_api_token()
+        self.history_poller.configure(token=load_api_token())
+        self._save_now()
+        return True, "Token removed from Windows Credential Manager."
+
+    def _on_reset_chases(self) -> None:
+        self.chase_state.reset()
+        self._dirty = True
+
+    def _on_map_action(self, action: str) -> None:
+        if action == "rescan":
+            self._trigger_single_ocr()
+            return
+        self._dirty = True
+
+    def _on_settings_change(self, field: str) -> None:
+        if field == "record_auto_start":
+            self.audio_monitor.set_start_mode(self.config.record_auto_start)
+        elif field == "history_limit":
+            self.history_poller.configure(limit=self.config.history_limit)
+        self._save_now()
 
     def _save_now(self) -> None:
         try:
@@ -890,435 +1250,68 @@ class WinDbdOverlayApp:
             self.audio_monitor.stop()
         if self.config.show_history:
             self.history_poller.start()
+            self.history_poller.configure(limit=self.config.history_limit)
         self.map_state.set_include_custom_variants(self.config.map_custom_variants)
         self._dirty = True
 
     def _open_settings(self) -> None:
-        import tkinter as tk
-        from tkinter import ttk
-
-        if self._settings_win is not None and self._settings_win.winfo_exists():
-            self._settings_win.lift()
+        if self._root is None:
+            return
+        if self._settings_win is not None and self._settings_win.window.winfo_exists():
+            self._settings_win.present()
             return
 
-        win = tk.Toplevel(self._root)
-        win.title("Entity Tracker HUD")
-        win.configure(bg="#09090b")
-        win.geometry("560x760")
-        self._settings_win = win
-
-        style = ttk.Style(win)
-        style.theme_use("clam")
-        style.configure("ET.TFrame", background="#111114")
-        style.configure("ET.TLabel", background="#111114", foreground="#dedee3", font=("Segoe UI", 10))
-        style.configure("ETHead.TLabel", background="#09090b", foreground="#f7f7f9", font=("Segoe UI", 13, "bold"))
-
-        topbar = tk.Frame(win, bg="#0a0a0c", padx=16, pady=10, highlightbackground="#26262c", highlightthickness=1)
-        topbar.pack(fill="x")
-        tk.Label(topbar, text="◈", bg="#0a0a0c", fg="#ff334b", font=("Segoe UI", 12, "bold")).pack(side="left", padx=(0, 6))
-        tk.Label(topbar, text="ENTITY", bg="#0a0a0c", fg="#f7f7f9", font=("Segoe UI", 11, "bold")).pack(side="left")
-        tk.Label(topbar, text="TRACKER", bg="#0a0a0c", fg="#ff334b", font=("Segoe UI", 11, "bold")).pack(side="left", padx=(4, 8))
-        tk.Label(topbar, text=" HUD ", bg="#18181c", fg="#f7f7f9", font=("Segoe UI", 9, "bold"), highlightbackground="#666670", highlightthickness=1).pack(side="left")
-
-        upd_state: dict = {"info": None, "busy": False}
-        upd_btn_text = tk.StringVar(value=f"v{__version__} · Check updates")
-        upd_bar = tk.Frame(win, bg="#18181c", padx=16, pady=6, highlightbackground="#4fd08a", highlightthickness=1)
-        upd_lbl_var = tk.StringVar(value="")
-        tk.Label(upd_bar, textvariable=upd_lbl_var, bg="#18181c", fg="#f7f7f9", font=("Segoe UI", 9), anchor="w").pack(side="left", fill="x", expand=True)
-        upd_apply_btn = tk.Button(
-            upd_bar,
-            text="Update & Restart",
-            bg="#4fd08a",
-            fg="#0b0b0d",
-            relief="flat",
-            padx=10,
-            pady=2,
-            font=("Segoe UI", 9, "bold"),
+        snap: HistorySnapshot = self.history_poller.snapshot()
+        mon_names = [m.name for m in list_monitors()]
+        self._settings_win = WinSettingsWindow(
+            self._root,
+            self.config,
+            monitor_size=self._monitor_size,
+            monitor_names=mon_names,
+            overlay_dimensions=self.overlay_dimensions,
+            on_change=self._on_settings_change,
+            on_quit=self.quit,
+            on_save_token=self._on_save_token,
+            on_clear_token=self._on_clear_token,
+            on_reset_chases=self._on_reset_chases,
+            keyring_available=has_keyring(),
+            initial_history_status=snap.status,
+            has_saved_token=snap.has_token,
+            map_catalog=self.map_catalog,
+            map_state=self.map_state,
+            on_map_action=self._on_map_action,
+            ui_dispatch=lambda fn: self.ui_calls.put(fn),
         )
-        upd_apply_btn.pack(side="right", padx=(8, 0))
-
-        def _do_apply_update():
-            info: UpdateInfo | None = upd_state["info"]
-            if upd_state["busy"] or info is None or not info.update_available:
-                return
-            upd_state["busy"] = True
-            upd_apply_btn.configure(state="disabled", text="Updating…")
-
-            def _prog(stage: str, _pct: float):
-                self.ui_calls.put(lambda s=stage: win.winfo_exists() and upd_lbl_var.set(s))
-
-            def _worker():
-                ok, msg = download_and_apply_update(info, on_progress=_prog)
-
-                def _finish():
-                    upd_state["busy"] = False
-                    if win.winfo_exists():
-                        upd_lbl_var.set(msg)
-                    if ok:
-                        if relaunch_hud():
-                            self.quit()
-                        elif win.winfo_exists():
-                            upd_apply_btn.configure(text="Restart HUD")
-                    elif win.winfo_exists():
-                        upd_apply_btn.configure(state="normal", text="Retry update")
-
-                self.ui_calls.put(_finish)
-
-            threading.Thread(target=_worker, name="win-hud-update-apply", daemon=True).start()
-
-        upd_apply_btn.configure(command=_do_apply_update)
-
-        def _do_check_update(manual: bool = False):
-            if upd_state["busy"]:
-                return
-            upd_state["busy"] = True
-            upd_btn_text.set(f"v{__version__} · Checking…")
-
-            def _worker():
-                info = check_for_update()
-
-                def _finish():
-                    upd_state["busy"] = False
-                    upd_state["info"] = info
-                    if not win.winfo_exists():
-                        return
-                    if info.error:
-                        upd_btn_text.set(f"v{__version__} · Check updates")
-                        if manual:
-                            upd_lbl_var.set(info.error)
-                            upd_apply_btn.pack_forget()
-                            upd_bar.pack(fill="x", after=topbar)
-                    elif info.update_available:
-                        upd_btn_text.set(f"v{__version__} → v{info.latest_version}")
-                        upd_lbl_var.set(f"GitHub Release v{info.latest_version} available (SHA-256 verified)")
-                        upd_apply_btn.configure(text=f"Update to v{info.latest_version}", state="normal")
-                        upd_apply_btn.pack(side="right", padx=(8, 0))
-                        upd_bar.pack(fill="x", after=topbar)
-                    else:
-                        upd_btn_text.set(f"v{__version__} · Up to date")
-                        if manual:
-                            upd_lbl_var.set(f"Up to date with GitHub Release v{info.latest_version}.")
-                            upd_apply_btn.pack_forget()
-                            upd_bar.pack(fill="x", after=topbar)
-
-                self.ui_calls.put(_finish)
-
-            threading.Thread(target=_worker, name="win-hud-update-check", daemon=True).start()
-
-        tk.Button(
-            topbar,
-            textvariable=upd_btn_text,
-            command=lambda: _do_check_update(manual=True),
-            bg="#18181c",
-            fg="#dedee3",
-            relief="flat",
-            padx=8,
-            pady=2,
-            font=("Segoe UI", 8),
-        ).pack(side="right")
-        win.after(800, lambda: _do_check_update(manual=False))
-
-        card = tk.Frame(win, bg="#111114", padx=16, pady=10, highlightbackground="#26262c", highlightthickness=1)
-        card.pack(fill="both", expand=True, padx=0, pady=0)
-
-        toggles = [
-            ("Killer & extra keys (Q · R · CTRL · ALT)", "show_extra_keys"),
-            ("Mouse thumb buttons (M4 / M5) & Scroll wheel", "show_scroll"),
-            ("Show thumb button M4 (Back)", "show_m4"),
-            ("Show thumb button M5 (Forward)", "show_m5"),
-            ("Show Recent Form strip (Entity Tracker API)", "show_history"),
-            ("Show Chase Timer stopwatch", "show_chase"),
-            ("Show Match Recording badge (OBS WebSocket v5)", "show_recording"),
-            ("Auto-record trials via DBD WASAPI audio", "record_auto_audio"),
-            ("Show Comp Clock Callout Map overlay", "show_map"),
-            ("Auto-detect map banner on trial spawn", "map_auto_detect"),
-            ("Include Custom / Comp map variants", "map_custom_variants"),
-        ]
-        for label_txt, field in toggles:
-            var = tk.BooleanVar(value=bool(getattr(self.config, field)))
-
-            def _on_tog(f=field, v=var):
-                setattr(self.config, f, bool(v.get()))
-                self._save_now()
-
-            cb = tk.Checkbutton(
-                card,
-                text=label_txt,
-                variable=var,
-                command=_on_tog,
-                bg="#111114",
-                fg="#dedee3",
-                selectcolor="#18181c",
-                activebackground="#111114",
-                activeforeground="#f7f7f9",
-                anchor="w",
-            )
-            cb.pack(fill="x", pady=1)
-
-        # Custom keybinds editor (compact 2-column grid)
-        binds_head = tk.Frame(card, bg="#111114")
-        binds_head.pack(fill="x", pady=(6, 2))
-        tk.Label(
-            binds_head,
-            text="Custom Keybinds",
-            bg="#111114",
-            fg="#f7f7f9",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side="left")
-        bind_vars: dict[str, tk.StringVar] = {}
-
-        def _reset_binds():
-            self.config.key_bindings = {}
-            for slot_key, var_ref in bind_vars.items():
-                var_ref.set(slot_key)
-            self._save_now()
-
-        tk.Button(
-            binds_head,
-            text="Reset binds",
-            command=_reset_binds,
-            bg="#18181c",
-            fg="#dedee3",
-            relief="flat",
-            padx=8,
-            font=("Segoe UI", 8),
-        ).pack(side="right")
-
-        binds_grid = tk.Frame(card, bg="#111114")
-        binds_grid.pack(fill="x", pady=(0, 4))
-        for idx, slot in enumerate(REBINDABLE_SLOTS):
-            cell = tk.Frame(binds_grid, bg="#111114")
-            cell.grid(row=idx // 4, column=idx % 4, sticky="ew", padx=(0, 6), pady=2)
-            binds_grid.columnconfigure(idx % 4, weight=1)
-            tk.Label(cell, text=f"{slot}:", bg="#111114", fg="#9d9da9", width=6, anchor="w").pack(side="left")
-            sv = tk.StringVar(value=self.config.bound_key(slot))
-            bind_vars[slot] = sv
-            combo = ttk.Combobox(cell, values=list(BINDABLE_KEYS), textvariable=sv, state="readonly", width=6)
-            combo.pack(side="left", fill="x", expand=True)
-
-            def _on_bind(_evt=None, s=slot, v=sv):
-                updated = dict(self.config.key_bindings)
-                target = v.get().strip().upper()
-                if target == s:
-                    updated.pop(s, None)
-                else:
-                    updated[s] = target
-                self.config.key_bindings = normalize_key_bindings(updated)
-                self._save_now()
-
-            combo.bind("<<ComboboxSelected>>", _on_bind)
-
-        # Map display mode selector
-        mode_row = tk.Frame(card, bg="#111114")
-        mode_row.pack(fill="x", pady=(8, 2))
-        tk.Label(mode_row, text="Map style:", bg="#111114", fg="#9d9da9").pack(side="left")
-        mode_var = tk.StringVar(value=self.config.map_display_mode)
-
-        def _on_map_mode(_=None):
-            val = mode_var.get()
-            if val in ("box", "clock", "minimal"):
-                self.config.map_display_mode = val
-                self._save_now()
-
-        for val, lbl in (("box", "Box"), ("clock", "Map + Clock"), ("minimal", "Minimal")):
-            tk.Radiobutton(
-                mode_row,
-                text=lbl,
-                value=val,
-                variable=mode_var,
-                command=_on_map_mode,
-                bg="#111114",
-                fg="#dedee3",
-                selectcolor="#18181c",
-                activebackground="#111114",
-                activeforeground="#f7f7f9",
-            ).pack(side="left", padx=(8, 0))
-
-        # Map backdrop opacity slider
-        tk.Label(card, text="Map backdrop opacity", bg="#111114", fg="#9d9da9", anchor="w").pack(fill="x", pady=(6, 0))
-        ma_var = tk.DoubleVar(value=self.config.map_alpha)
-
-        def _on_ma(val):
-            self.config.map_alpha = round(float(val), 2)
-            self._save_now()
-
-        tk.Scale(
-            card,
-            from_=0.0,
-            to=1.0,
-            resolution=0.02,
-            orient="horizontal",
-            variable=ma_var,
-            command=_on_ma,
-            bg="#111114",
-            fg="#f7f7f9",
-            troughcolor="#232328",
-            highlightthickness=0,
-        ).pack(fill="x")
-
-        # Master scale slider
-        tk.Label(card, text="Master scale", bg="#111114", fg="#9d9da9", anchor="w").pack(fill="x", pady=(8, 0))
-        sc_var = tk.DoubleVar(value=self.config.master_scale)
-
-        def _on_sc(val):
-            self.config.master_scale = round(float(val), 2)
-            self._save_now()
-
-        tk.Scale(
-            card,
-            from_=0.6,
-            to=2.0,
-            resolution=0.05,
-            orient="horizontal",
-            variable=sc_var,
-            command=_on_sc,
-            bg="#111114",
-            fg="#f7f7f9",
-            troughcolor="#232328",
-            highlightthickness=0,
-        ).pack(fill="x")
-
-        # Short-recording auto-delete threshold (minutes)
-        tk.Label(
-            card,
-            text="Auto-delete clips shorter than (minutes, 0 = off)",
-            bg="#111114",
-            fg="#9d9da9",
-            anchor="w",
-        ).pack(fill="x", pady=(8, 0))
-        min_rec_var = tk.DoubleVar(value=round(self.config.record_min_seconds / 60.0, 1))
-
-        def _on_min_rec(val):
-            self.config.record_min_seconds = int(round(float(val) * 60.0))
-            self._save_now()
-
-        tk.Scale(
-            card,
-            from_=0.0,
-            to=10.0,
-            resolution=0.5,
-            orient="horizontal",
-            variable=min_rec_var,
-            command=_on_min_rec,
-            bg="#111114",
-            fg="#f7f7f9",
-            troughcolor="#232328",
-            highlightthickness=0,
-        ).pack(fill="x")
-
-        # Quick Map Override + Scan
-        tk.Label(card, text="Callout Map Override & Numpad Controls", bg="#111114", fg="#f7f7f9", font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(12, 4))
-        map_choices = [
-            f"{m.name} ({r.short_name})"
-            for r in self.map_catalog.realms
-            for m in r.maps
-        ]
-        map_coords = [
-            (ri, mi)
-            for ri, r in enumerate(self.map_catalog.realms)
-            for mi, _m in enumerate(r.maps)
-        ]
-        map_combo = ttk.Combobox(card, values=map_choices, state="readonly")
-        if map_choices:
-            map_combo.current(0)
-        map_combo.pack(fill="x", pady=2)
-
-        def _on_pick_map(_evt=None):
-            idx = map_combo.current()
-            if 0 <= idx < len(map_coords):
-                ri, mi = map_coords[idx]
-                self.map_state.select_map(ri, mi, 0)
-                self.config.show_map = True
-                self._save_now()
-
-        map_combo.bind("<<ComboboxSelected>>", _on_pick_map)
-
-        btn_row = tk.Frame(card, bg="#111114")
-        btn_row.pack(fill="x", pady=6)
-        tk.Button(
-            btn_row,
-            text="180° Flip (KP5)",
-            command=lambda: (self.map_state.handle_numpad("KP5"), self._mark_dirty()),
-            bg="#18181c",
-            fg="#f7f7f9",
-            relief="flat",
-            padx=10,
-        ).pack(side="left", padx=(0, 6))
-        tk.Button(
-            btn_row,
-            text="Scan Banner (KP8)",
-            command=self._trigger_single_ocr,
-            bg="#18181c",
-            fg="#2ccfb8",
-            relief="flat",
-            padx=10,
-        ).pack(side="left", padx=(0, 6))
-        tk.Button(
-            btn_row,
-            text="Waiting (KP2)",
-            command=lambda: (self.map_state.reset_idle(), self._mark_dirty()),
-            bg="#18181c",
-            fg="#dedee3",
-            relief="flat",
-            padx=10,
-        ).pack(side="left")
-
-        tk.Label(
-            card,
-            text="In-game: KP7/9 Realm · KP4/6 Map · KP1/3 Variant · KP5 Flip · KP0 Hide · F5 Type-to-Filter",
-            bg="#111114",
-            fg="#9d9da9",
-            wraplength=480,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(6, 4))
-
-        # Entity Tracker API Token
-        if has_keyring():
-            tk.Label(card, text="Entity Tracker API Token (et_…)", bg="#111114", fg="#9d9da9", anchor="w").pack(fill="x", pady=(8, 2))
-            tok_row = tk.Frame(card, bg="#111114")
-            tok_row.pack(fill="x")
-            tok_ent = tk.Entry(tok_row, show="•", bg="#18181c", fg="#f7f7f9", insertbackground="#f7f7f9")
-            tok_ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-            def _save_tok():
-                raw_t = tok_ent.get().strip()
-                if raw_t and store_api_token(raw_t):
-                    tok_ent.delete(0, "end")
-                    self.config.show_history = True
-                    self.history_poller.configure(token=load_api_token())
-                    self._save_now()
-
-            tk.Button(tok_row, text="Save", command=_save_tok, bg="#18181c", fg="#f7f7f9", relief="flat", padx=10).pack(side="left", padx=(0, 4))
-            tk.Button(
-                tok_row,
-                text="Clear",
-                command=lambda: (clear_api_token(), self.history_poller.configure(token="")),
-                bg="#18181c",
-                fg="#ff6b76",
-                relief="flat",
-                padx=8,
-            ).pack(side="left")
-
-        foot = tk.Frame(win, bg="#111114", padx=16, pady=10, highlightbackground="#26262c", highlightthickness=1)
-        foot.pack(fill="x")
-        tk.Button(foot, text="Quit Overlay", command=self.quit, bg="#3d1018", fg="#f7f7f9", relief="flat", padx=12, pady=4).pack(side="right", padx=(8, 0))
-        tk.Button(foot, text="Hide Settings", command=win.destroy, bg="#18181c", fg="#dedee3", relief="flat", padx=12, pady=4).pack(side="right")
+        self._settings_win.present()
 
     def quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
         self._save_now()
+        if self.tray_icon is not None:
+            self.tray_icon.stop()
+            self.tray_icon.join(timeout=0.6)
         if self.raw_reader is not None:
             self.raw_reader.stop()
         self.audio_monitor.stop()
         self.history_poller.stop()
-        self.obs_recorder.stop(wait=True)
+        self.obs_recorder.stop(wait=False)
         for surf in self._surfaces.values():
             surf.destroy()
+        if self._settings_win is not None:
+            self._settings_win.destroy()
+            self._settings_win = None
         if self._root is not None:
-            self._root.quit()
+            try:
+                self._root.quit()
+                self._root.destroy()
+            except Exception:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
+    enable_dpi_awareness()
     parser = build_win_parser()
     args = parser.parse_args(argv)
     try:
@@ -1339,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
         config.panel_alpha = max(0.0, min(1.0, args.panel_alpha))
     if args.accent is not None:
         config.accent = parse_hex_color(args.accent) and args.accent
+    if args.no_input:
+        config.show_input = False
     if args.no_numbers:
         config.show_numbers = False
     if args.no_mouse:

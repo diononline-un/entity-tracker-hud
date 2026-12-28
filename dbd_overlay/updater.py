@@ -79,20 +79,48 @@ def validate_release_url(url: str) -> str:
     return parsed.geturl()
 
 
+def is_frozen_windows() -> bool:
+    """Return True when running from the standalone PyInstaller/MSI Windows executable."""
+    return bool(getattr(sys, "frozen", False) and sys.platform == "win32")
+
+
 def select_platform_asset(
     assets: list[dict],
     *,
     platform: str | None = None,
+    frozen_win: bool | None = None,
 ) -> tuple[dict | None, str]:
-    """Pick the matching release archive for Linux or Windows plus optional SHA256SUMS.txt URL."""
+    """Pick the matching release package for Linux or Windows plus optional SHA256SUMS.txt URL."""
     plat = platform or sys.platform
     is_win = plat == "win32"
-
-    preferred = (
-        ("entity-tracker-hud-windows-x64.zip", "dbd-input-overlay-windows-x64.zip")
-        if is_win
-        else ("entity-tracker-hud-linux-x86_64.tar.gz", "dbd-input-overlay-linux-x86_64.tar.gz")
+    use_msi = (
+        is_frozen_windows()
+        if (frozen_win is None and platform is None)
+        else bool(frozen_win)
     )
+
+    if is_win and use_msi:
+        preferred = (
+            "EntityTrackerHUD-x64.msi",
+            "entity-tracker-hud-x64.msi",
+            "entity-tracker-hud-windows-x64.zip",
+            "dbd-input-overlay-windows-x64.zip",
+        )
+        fallback_suffixes = (".msi", ".zip")
+    elif is_win:
+        preferred = (
+            "entity-tracker-hud-windows-x64.zip",
+            "dbd-input-overlay-windows-x64.zip",
+            "EntityTrackerHUD-x64.msi",
+        )
+        fallback_suffixes = (".zip", ".msi")
+    else:
+        preferred = (
+            "entity-tracker-hud-linux-x86_64.tar.gz",
+            "dbd-input-overlay-linux-x86_64.tar.gz",
+        )
+        fallback_suffixes = (".tar.gz",)
+
     by_name = {str(a.get("name") or ""): a for a in assets if isinstance(a, dict)}
     sha_asset = by_name.get("SHA256SUMS.txt")
     sha_url = str(sha_asset.get("browser_download_url") or "") if sha_asset else ""
@@ -101,11 +129,10 @@ def select_platform_asset(
         if name in by_name:
             return by_name[name], sha_url
 
-    # Fallback: match any .zip on Windows or .tar.gz on Linux
-    suffix = ".zip" if is_win else ".tar.gz"
-    for name, asset in by_name.items():
-        if name.lower().endswith(suffix):
-            return asset, sha_url
+    for suffix in fallback_suffixes:
+        for name, asset in by_name.items():
+            if name.lower().endswith(suffix):
+                return asset, sha_url
 
     return None, sha_url
 
@@ -286,7 +313,7 @@ def download_and_apply_update(
     on_progress: ProgressCallback | None = None,
     timeout: float = 30.0,
 ) -> tuple[bool, str]:
-    """Download the GitHub Release asset, verify SHA-256, and install in-place."""
+    """Download the GitHub Release asset, verify SHA-256, and install in-place (or launch MSI)."""
     if not info.asset_url or not info.asset_name:
         return False, "No matching platform download asset found in this GitHub Release."
 
@@ -294,8 +321,9 @@ def download_and_apply_update(
         if on_progress is not None:
             on_progress(stage, max(0.0, min(1.0, pct)))
 
+    is_msi = info.asset_name.lower().endswith(".msi")
     root = target_root or install_root_dir()
-    if not os.access(root, os.W_OK):
+    if not is_msi and not os.access(root, os.W_OK):
         return False, f"Install directory is not writable ({root}). Download manually from GitHub Releases."
 
     try:
@@ -341,6 +369,18 @@ def download_and_apply_update(
                             f"SHA-256 mismatch for {info.asset_name} (expected {expected[:12]}…, got {actual[:12]}…).",
                         )
 
+            if is_msi:
+                _prog(f"Launching MSI installer for v{info.latest_version}…", 0.90)
+                staged_msi = Path(tempfile.gettempdir()) / f"EntityTrackerHUD-{info.latest_version}.msi"
+                shutil.copy2(archive_path, staged_msi)
+                if sys.platform == "win32":
+                    subprocess.Popen(
+                        ["msiexec", "/i", str(staged_msi), "/qb"],
+                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
+                    )
+                _prog(f"MSI installer launched for v{info.latest_version}", 1.0)
+                return True, f"MSI installer launched for v{info.latest_version} — completing upgrade…"
+
             _prog("Extracting release archive…", 0.82)
             extract_dir = tmp / "extracted"
             extract_dir.mkdir(parents=True, exist_ok=True)
@@ -352,6 +392,21 @@ def download_and_apply_update(
             src_root = _locate_extracted_root(extract_dir)
             _prog("Installing updated HUD files…", 0.92)
             apply_extracted_update(src_root, root)
+
+            # On real Linux installs, keep Start Menu .desktop entry & caches fresh after every update
+            if target_root is None and sys.platform != "win32":
+                installer = root / "install.sh"
+                if installer.is_file():
+                    try:
+                        subprocess.run(
+                            ["bash", str(installer), "--repair-entry"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=6.0,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+
             _prog(f"Updated to v{info.latest_version} — restarting…", 1.0)
             return True, f"Updated to v{info.latest_version}"
     except Exception as exc:
@@ -360,11 +415,16 @@ def download_and_apply_update(
 
 def relaunch_hud(extra_args: list[str] | None = None) -> bool:
     """Spawn a fresh Entity Tracker HUD process so the newly installed version takes over."""
-    args = [sys.executable, "-m", "dbd_overlay"]
+    if is_frozen_windows():
+        args = [sys.executable]
+        cwd = str(Path(sys.executable).resolve().parent)
+    else:
+        args = [sys.executable, "-m", "dbd_overlay"]
+        cwd = str(install_root_dir())
     if extra_args:
         args.extend(extra_args)
     try:
-        kwargs: dict = {"cwd": str(install_root_dir())}
+        kwargs: dict = {"cwd": cwd}
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         else:

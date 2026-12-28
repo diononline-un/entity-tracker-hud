@@ -47,7 +47,9 @@ _CARDINAL_FLIP: dict[str, str] = {
     "SE": "NW",
 }
 _UI_NOISE_RE = re.compile(
-    r"\b(?:BACK|ESC|THROW|DROP|RESUME|LEAVE|MATCH|DETAILS|OFFERINGS|SETTINGS|PING|FPS|PRESS|HOLD)\b",
+    r"\b(?:BACK|ESC|THROW|DROP|RESUME|LEAVE|MATCH|DETAILS|OFFERINGS|SETTINGS|PING|FPS|PRESS|HOLD|"
+    r"ZURUECK|WEITER|VERLASSEN|EINSTELLUNGEN|OPFERGABEN|BLUTPUNKTE|OVERLAY|GESTARTET|DRUECKE|HALTE|"
+    r"AMD|NVIDIA|STEAM|RADEON|GEFORCE)\b",
     re.IGNORECASE,
 )
 _PIPE_LIKE_RE = re.compile(r"(?:\s+[l|!]\s+|\s*\|\s*)")
@@ -432,6 +434,241 @@ def load_map_catalog(path: Path | None = None) -> MapCatalog:
     return parse_map_catalog(payload)
 
 
+# Universal lower-third scan window covering every DBD HUD scale (70%–100%) and aspect ratio
+# (16:9, 16:10, 21:9, 32:9) while staying clear of the bottom-right perk diamond.
+BANNER_CROP_X_RATIO = 0.0
+BANNER_CROP_Y_RATIO = 0.58
+BANNER_CROP_W_RATIO = 0.68
+BANNER_CROP_H_RATIO = 0.40
+SPAWN_OCR_DELAYS_MS: tuple[int, ...] = (900, 2100, 3500, 5000)
+
+_GENERIC_SHORT_WORDS = frozenset(
+    {
+        "GAME",
+        "SPIEL",
+        "SHOP",
+        "YARD",
+        "FARM",
+        "WARD",
+        "MALL",
+        "MINE",
+        "CORN",
+        "COAL",
+        "BOAT",
+        "HOUSE",
+        "RUINS",
+        "LODGE",
+        "CREEK",
+        "TOWER",
+        "SCHOOL",
+        "FOREST",
+        "GARDEN",
+        "TEMPLE",
+        "CHAPEL",
+        "OFFICE",
+        "STREET",
+        "SALOON",
+        "SWAMP",
+        "RESORT",
+        "MANOR",
+        "SHRINE",
+        "CROWS",
+        "PIZZA",
+    }
+)
+
+# Official localized DBD banner variants that differ slightly from catalog display strings
+_EXTRA_OCR_OFFICIAL_TITLES: dict[str, tuple[str, ...]] = {
+    "coal-tower": ("Kohlenturm",),
+    "wretched-shop": ("Elende Werkstatt", "Verfallene Werkstatt"),
+    "blood-lodge": ("Blutlodge",),
+    "gas-heaven": ("Benzinparadies", "Benzinhimmel"),
+    "wreckers-yard": ("Schrottplatz der Autoverwerter",),
+    "father-campbells-chapel": ("Vater Campbells Kapelle",),
+    "mount-ormond-resort": ("Skiresort am Mount Ormond", "Skiresort auf dem Mount Ormond"),
+    "raccoon-city-police-station-east-wing": (
+        "Raccoon City Polizeistation Ostflügel",
+        "Polizeistation von Raccoon City Ostflügel",
+    ),
+    "raccoon-city-police-station-west-wing": (
+        "Raccoon City Polizeistation Westflügel",
+        "Polizeistation von Raccoon City Westflügel",
+    ),
+    "the-shattered-square": ("Zerstörter Platz",),
+}
+
+
+def compute_banner_crop_rect(
+    mon_x: int,
+    mon_y: int,
+    mon_w: int,
+    mon_h: int,
+    *,
+    overlay_rect: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, int, int, tuple[tuple[int, int, int, int], ...]]:
+    """Return universal lower-third OCR crop rect (x, y, w, h) plus optional self-mask rects.
+
+    Scanning the full lower-left-to-center third (y=58%..98%, x=0%..68%) works across any
+    Dead by Daylight HUD-Scale slider setting (70%–100%), monitor resolution, and aspect ratio.
+    If our own Map Callout overlay overlaps the crop region, its relative rectangle is returned
+    in `exclude_rects` so OCR never self-reads a previous map title.
+    """
+    cx = int(mon_x + round(mon_w * BANNER_CROP_X_RATIO))
+    cy = int(mon_y + round(mon_h * BANNER_CROP_Y_RATIO))
+    cw = max(64, int(round(mon_w * BANNER_CROP_W_RATIO)))
+    ch = max(48, int(round(mon_h * BANNER_CROP_H_RATIO)))
+    # Clamp cleanly inside monitor bounds
+    cw = min(cw, max(16, (mon_x + mon_w) - cx))
+    ch = min(ch, max(16, (mon_y + mon_h) - cy))
+
+    exclude: list[tuple[int, int, int, int]] = []
+    if overlay_rect is not None:
+        ox, oy, ow, oh = overlay_rect
+        ix0 = max(cx, int(ox))
+        iy0 = max(cy, int(oy))
+        ix1 = min(cx + cw, int(ox + ow))
+        iy1 = min(cy + ch, int(oy + oh))
+        if ix1 > ix0 and iy1 > iy0:
+            exclude.append((ix0 - cx, iy0 - cy, ix1 - ix0, iy1 - iy0))
+    return cx, cy, cw, ch, tuple(exclude)
+
+
+def preprocess_banner_png_for_ocr(
+    png_bytes: bytes,
+    *,
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
+) -> tuple[bytes, bytes]:
+    """Produce (bright_text_mask_png, contrast_fallback_png) from a raw lower-third screenshot.
+
+    Dead by Daylight's spawn map banner is crisp, neutral-white uppercase text with a dark
+    shadow. Isolating bright low-saturation pixels and inverting to black-on-white strips out
+    3D foliage, green Autohaven fog, fires, and colored HUD icons, dramatically raising OCR
+    accuracy on both Windows.Media.Ocr and Tesseract with zero external dependencies.
+    """
+    if not png_bytes:
+        return b"", b""
+
+    # Fast vectorized path when Pillow is installed
+    try:
+        import io
+        from PIL import Image, ImageDraw, ImageOps  # type: ignore[import-not-found]
+
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        w, h = img.size
+        if exclude_rects:
+            draw = ImageDraw.Draw(img)
+            for rx, ry, rw, rh in exclude_rects:
+                draw.rectangle((rx, ry, rx + rw, ry + rh), fill=(0, 0, 0))
+
+        # Keep crop reasonably sized, upscale smaller captures so tiny HUD-scale fonts are >=24px
+        scale = 2 if w < 1100 else 1
+        if scale > 1:
+            work = img.resize((w * scale, h * scale), Image.Resampling.BILINEAR)
+        else:
+            work = img
+
+        # Pass 1: isolate bright low-saturation white banner text -> black ink on white paper
+        r_ch, g_ch, b_ch = work.split()
+        r_b = r_ch.tobytes()
+        g_b = g_ch.tobytes()
+        b_b = b_ch.tobytes()
+        mask_arr = bytearray(len(r_b))
+        for i in range(len(r_b)):
+            rv = r_b[i]
+            gv = g_b[i]
+            bv = b_b[i]
+            mn = rv if rv < gv else gv
+            if bv < mn:
+                mn = bv
+            mx = rv if rv > gv else gv
+            if bv > mx:
+                mx = bv
+            # Bright neutral white text (with slight haze tolerance)
+            if mn >= 162 and (mx - mn) <= 44:
+                mask_arr[i] = 0
+            elif mn >= 195 and (mx - mn) <= 68:
+                mask_arr[i] = 0
+            else:
+                mask_arr[i] = 255
+        mask_img = Image.frombytes("L", work.size, bytes(mask_arr))
+        buf1 = io.BytesIO()
+        mask_img.save(buf1, format="PNG")
+
+        # Pass 2: high-contrast inverted grayscale fallback (handles bright snowy maps like Ormond)
+        gray = ImageOps.autocontrast(ImageOps.invert(work.convert("L")), cutoff=2)
+        buf2 = io.BytesIO()
+        gray.save(buf2, format="PNG")
+        return buf1.getvalue(), buf2.getvalue()
+    except Exception:
+        pass
+
+    # Pure-Cairo zero-dependency fallback (works in any environment with pycairo)
+    try:
+        import io
+        import cairo
+
+        src = cairo.ImageSurface.create_from_png(io.BytesIO(png_bytes))
+        sw, sh = src.get_width(), src.get_height()
+        if sw <= 0 or sh <= 0:
+            return png_bytes, png_bytes
+
+        # Optionally mask our own overlay and upscale small crops
+        scale = 2 if sw < 1100 else 1
+        tw, th = sw * scale, sh * scale
+        work = cairo.ImageSurface(cairo.FORMAT_ARGB32, tw, th)
+        cr = cairo.Context(work)
+        cr.scale(float(scale), float(scale))
+        cr.set_source_surface(src, 0.0, 0.0)
+        cr.paint()
+        if exclude_rects:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 1.0)
+            for rx, ry, rw, rh in exclude_rects:
+                cr.rectangle(float(rx), float(ry), float(rw), float(rh))
+                cr.fill()
+        work.flush()
+
+        # Pass 2 fallback PNG (masked + upscaled raw image)
+        buf2 = io.BytesIO()
+        work.write_to_png(buf2)
+
+        # Pass 1 bright-white neutral mask directly in Cairo ARGB32 little-endian (B, G, R, A)
+        stride = work.get_stride()
+        raw = bytes(work.get_data())
+        out_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, tw, th)
+        out_mv = memoryview(out_surf.get_data())
+        out_stride = out_surf.get_stride()
+        # Fill white background first (0xFF per byte)
+        white_row = b"\xff" * (tw * 4)
+        for row in range(th):
+            r_off = row * stride
+            o_off = row * out_stride
+            row_out = bytearray(white_row)
+            for col in range(tw):
+                p = r_off + col * 4
+                bv = raw[p]
+                gv = raw[p + 1]
+                rv = raw[p + 2]
+                mn = rv if rv < gv else gv
+                if bv < mn:
+                    mn = bv
+                mx = rv if rv > gv else gv
+                if bv > mx:
+                    mx = bv
+                if (mn >= 162 and (mx - mn) <= 44) or (mn >= 195 and (mx - mn) <= 68):
+                    q = col * 4
+                    row_out[q] = 0
+                    row_out[q + 1] = 0
+                    row_out[q + 2] = 0
+                    row_out[q + 3] = 255
+            out_mv[o_off : o_off + tw * 4] = row_out
+        out_surf.mark_dirty()
+        buf1 = io.BytesIO()
+        out_surf.write_to_png(buf1)
+        return buf1.getvalue(), buf2.getvalue()
+    except Exception:
+        return png_bytes, png_bytes
+
+
 def _norm_phrase(text: str) -> str:
     clean = text.replace("’", "'").replace("`", "'").replace("-", " ")
     clean = clean.upper()
@@ -449,8 +686,11 @@ def _norm_phrase(text: str) -> str:
 
 def _strip_article(phrase: str) -> str:
     for prefix in ("THE ", "DAS ", "DER ", "DIE "):
-        if phrase.startswith(prefix) and len(phrase) > len(prefix) + 3:
-            return phrase[len(prefix) :]
+        if phrase.startswith(prefix):
+            rest = phrase[len(prefix) :]
+            # Never strip down to a short generic word like "GAME" or "SPIEL"
+            if len(rest) >= 6 and rest not in _GENERIC_SHORT_WORDS:
+                return rest
     return phrase
 
 
@@ -482,7 +722,7 @@ def _normalize_ocr_segments(raw_text: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _phrase_match_score(phrase: str, full_text: str, segments: tuple[str, ...]) -> float:
-    if not phrase or len(phrase) < 3 or not full_text:
+    if not phrase or len(phrase) < 4 or not full_text:
         return 0.0
 
     # Exact word-bounded substring match gets highest confidence, scaled slightly by length
@@ -492,41 +732,47 @@ def _phrase_match_score(phrase: str, full_text: str, segments: tuple[str, ...]) 
         return 1.0 + min(0.25, len(phrase) * 0.004)
 
     stripped = _strip_article(phrase)
-    if stripped != phrase and len(stripped) >= 4:
+    if stripped != phrase and len(stripped) >= 6:
         if re.search(rf"\b{re.escape(stripped)}\b", full_text):
             return 0.98 + min(0.22, len(stripped) * 0.004)
 
     target = stripped
+    # Short single-word titles (< 8 chars) require exact match above — never fuzzy-match
+    # random HUD/player-name words against 5–7 letter titles like "ORMOND" or "THE GAME".
+    if len(target) < 8 and " " not in target:
+        return 0.0
+
     target_words = target.split()
+    min_fuzzy = 0.84 if len(target) < 11 else 0.80
     best = 0.0
 
     for seg in (full_text, *segments):
         if not seg:
             continue
         # Truncated banner fade / crop prefix match, e.g. "YAMAOKA E" for "YAMAOKA ESTATE"
-        if len(seg) >= 7 and target.startswith(seg) and len(seg) >= len(target) * 0.52:
+        if len(seg) >= 7 and target.startswith(seg) and len(seg) >= len(target) * 0.55:
             best = max(best, 0.86)
         seg_words = seg.split()
         # Check prefix starting at any word in segment (e.g. noise token before "YAMAOKA E")
         for idx in range(len(seg_words)):
             tail = " ".join(seg_words[idx:])
-            if len(tail) >= 7 and target.startswith(tail) and len(tail) >= len(target) * 0.52:
+            if len(tail) >= 7 and target.startswith(tail) and len(tail) >= len(target) * 0.55:
                 best = max(best, 0.85)
 
         win_sizes = {len(target_words), max(1, len(target_words) - 1), len(target_words) + 1}
         for wsize in win_sizes:
             if wsize > len(seg_words):
-                if len(seg) >= 6:
+                if len(seg) >= 7:
                     ratio = difflib.SequenceMatcher(None, target, seg).ratio()
-                    if ratio >= 0.80:
+                    if ratio >= min_fuzzy:
                         best = max(best, ratio * 0.92)
                 continue
             for start in range(len(seg_words) - wsize + 1):
                 chunk = " ".join(seg_words[start : start + wsize])
-                if len(chunk) < 5:
+                if len(chunk) < 6:
                     continue
                 ratio = difflib.SequenceMatcher(None, target, chunk).ratio()
-                if ratio >= 0.80:
+                if ratio >= min_fuzzy:
                     best = max(best, ratio * 0.95 + min(0.05, len(target) * 0.001))
 
     return best
@@ -570,13 +816,17 @@ def _resolve_variant_index(map_def: MapDef, full_text: str, segments: tuple[str,
 
 
 def match_ocr_banner(raw_text: str, catalog: MapCatalog) -> OcrMatch | None:
-    """Fuzzy-match noisy DBD spawn-banner OCR text against maps, variants, and realms."""
+    """Fuzzy-match noisy DBD spawn-banner OCR text against official map, variant & realm titles.
+
+    Intentionally excludes community slang / killer / codename picker aliases (like 'doctor',
+    'spirit', 'shop', 'ward', 'corn', 'unknown') so player names, perk notifications, and
+    random HUD text in the lower third can never trigger false-positive map switches.
+    """
     full_text, segments = _normalize_ocr_segments(raw_text)
     if len(full_text) < 4 or not catalog.realms:
         return None
 
-    # Pre-collect realm phrases so a map alias identical to its realm name (e.g. "silent hill")
-    # does not masquerade as a specific map match on multi-map realms.
+    # 1. Score official Realm titles (English + German + distinctive short names only)
     realm_scores: list[float] = []
     realm_phrase_sets: list[set[str]] = []
     for realm in catalog.realms:
@@ -585,23 +835,51 @@ def match_ocr_banner(raw_text: str, catalog: MapCatalog) -> OcrMatch | None:
             _strip_article(_norm_phrase(realm.name)),
             _norm_phrase(realm.de_name),
             _strip_article(_norm_phrase(realm.de_name)),
-            _norm_phrase(realm.short_name),
         }
-        for alias in realm.aliases:
-            ap = _norm_phrase(alias)
-            if len(ap) >= 4:
-                r_phrases.add(ap)
+        short_norm = _norm_phrase(realm.short_name)
+        if len(short_norm) >= 7 and short_norm not in _GENERIC_SHORT_WORDS:
+            r_phrases.add(short_norm)
         r_phrases.discard("")
         realm_phrase_sets.append(r_phrases)
         r_best = max((_phrase_match_score(p, full_text, segments) for p in r_phrases), default=0.0)
         realm_scores.append(r_best)
 
+    best_r_idx = max(range(len(realm_scores)), key=lambda i: realm_scores[i])
+    strong_realm_idx = best_r_idx if realm_scores[best_r_idx] >= 0.92 else -1
+
     best_map_score = 0.0
+    best_map_raw = 0.0
     best_map_coords: tuple[int, int] | None = None
 
+    # 2. Score official Map & Variant titles only (EN + DE + official localized variants)
+    def _score_map_phrase(phrase: str, r_idx: int) -> float:
+        # Guard against map names that appear as a substring inside their own realm title
+        # (e.g. German 'SCHROTTPLATZ' inside 'AUTOHAVEN SCHROTTPLATZ' on every Autohaven map).
+        overlapping_realms = [
+            rp
+            for rp in realm_phrase_sets[r_idx]
+            if rp != phrase and len(rp) > len(phrase) and re.search(rf"\b{re.escape(phrase)}\b", rp)
+        ]
+        if overlapping_realms and realm_scores[r_idx] >= 0.84:
+            stripped_full = full_text
+            stripped_segs: list[str] = []
+            for rp in sorted(overlapping_realms, key=len, reverse=True):
+                stripped_full = re.sub(rf"\b{re.escape(rp)}\b", " ", stripped_full)
+            stripped_full = _MULTI_SPACE_RE.sub(" ", stripped_full).strip()
+            for seg in segments:
+                s = seg
+                for rp in sorted(overlapping_realms, key=len, reverse=True):
+                    s = re.sub(rf"\b{re.escape(rp)}\b", " ", s)
+                s = _MULTI_SPACE_RE.sub(" ", s).strip()
+                if len(s) >= 2:
+                    stripped_segs.append(s)
+            if not stripped_full:
+                return 0.0
+            return _phrase_match_score(phrase, stripped_full, tuple(stripped_segs))
+        return _phrase_match_score(phrase, full_text, segments)
+
     for r_idx, realm in enumerate(catalog.realms):
-        r_phrases = realm_phrase_sets[r_idx]
-        r_bonus = 0.04 if realm_scores[r_idx] >= 0.84 else 0.0
+        r_bonus = 0.16 if realm_scores[r_idx] >= 0.84 else 0.0
         for m_idx, map_def in enumerate(realm.maps):
             primary_phrases = {
                 _norm_phrase(map_def.name),
@@ -609,43 +887,42 @@ def match_ocr_banner(raw_text: str, catalog: MapCatalog) -> OcrMatch | None:
                 _norm_phrase(map_def.de_name),
                 _strip_article(_norm_phrase(map_def.de_name)),
             }
+            for extra_title in _EXTRA_OCR_OFFICIAL_TITLES.get(map_def.slug, ()):
+                nt = _norm_phrase(extra_title)
+                if nt:
+                    primary_phrases.add(nt)
+                    primary_phrases.add(_strip_article(nt))
             for var in map_def.variants:
                 vt = _norm_phrase(var.title)
-                if vt:
+                if vt and len(vt) >= 6:
                     primary_phrases.add(vt)
             primary_phrases.discard("")
 
             m_score = max(
-                (_phrase_match_score(p, full_text, segments) for p in primary_phrases),
+                (_score_map_phrase(p, r_idx) for p in primary_phrases),
                 default=0.0,
             )
 
-            for alias in map_def.aliases:
-                ap = _norm_phrase(alias)
-                if len(ap) < 4:
+            # Require stronger confidence if a single-word map name has no corroborating realm
+            min_threshold = 0.82 if r_bonus == 0.0 else 0.78
+            if m_score >= min_threshold:
+                # Reject weak fuzzy matches that directly contradict a strongly matched realm
+                if strong_realm_idx >= 0 and r_idx != strong_realm_idx and m_score < 0.99:
                     continue
-                if len(realm.maps) > 1 and ap in r_phrases:
-                    continue
-                # Aliases score slightly lower than primary map titles
-                a_score = _phrase_match_score(ap, full_text, segments) * 0.91
-                if a_score > m_score:
-                    m_score = a_score
-
-            if m_score >= 0.76:
                 total = m_score + r_bonus
                 if total > best_map_score:
                     best_map_score = total
+                    best_map_raw = m_score
                     best_map_coords = (r_idx, m_idx)
 
-    if best_map_coords is not None:
+    if best_map_coords is not None and best_map_raw >= 0.78:
         r_idx, m_idx = best_map_coords
         map_def = catalog.realms[r_idx].maps[m_idx]
         v_idx = _resolve_variant_index(map_def, full_text, segments)
         return OcrMatch(realm_idx=r_idx, map_idx=m_idx, variant_idx=v_idx, realm_only=False)
 
-    # Fallback: realm-only match (e.g. truncated "» 'YAMAOKA E \" BACK [ESC]")
-    best_r_idx = max(range(len(realm_scores)), key=lambda i: realm_scores[i])
-    if realm_scores[best_r_idx] >= 0.80:
+    # 3. Fallback: realm-only match (e.g. truncated "» 'YAMAOKA E \" BACK [ESC]")
+    if realm_scores[best_r_idx] >= 0.82:
         only_one_map = len(catalog.realms[best_r_idx].maps) == 1
         return OcrMatch(
             realm_idx=best_r_idx,

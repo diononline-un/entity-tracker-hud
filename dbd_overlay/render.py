@@ -147,6 +147,30 @@ def _draw_glass_panel(cr: cairo.Context, w: float, h: float, alpha: float) -> No
     cr.stroke()
 
 
+_CAIRO_FONT_OPTIONS: cairo.FontOptions | None = None
+
+
+def _crisp_cairo_font_options() -> cairo.FontOptions:
+    """Use grayscale AA + slight hinting so ARGB32 layered windows never get ClearType halos."""
+    global _CAIRO_FONT_OPTIONS
+    if _CAIRO_FONT_OPTIONS is None:
+        opts = cairo.FontOptions()
+        opts.set_antialias(cairo.ANTIALIAS_GRAY)
+        opts.set_hint_style(cairo.HINT_STYLE_SLIGHT)
+        opts.set_hint_metrics(cairo.HINT_METRICS_OFF)
+        _CAIRO_FONT_OPTIONS = opts
+    return _CAIRO_FONT_OPTIONS
+
+
+def _resolve_cairo_font_family(font_family: str) -> str:
+    raw = (font_family or "").strip()
+    if sys.platform == "win32":
+        if not raw or raw.lower() in ("sans", "sans-serif", "system-ui"):
+            return "Segoe UI"
+        return raw
+    return raw or "Sans"
+
+
 def _measure_layout_text(
     cr: cairo.Context,
     text: str,
@@ -172,11 +196,12 @@ def _measure_layout_text(
         return float(w), float(h)
 
     weight = cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL
-    family = "Consolas" if (tabular and sys.platform == "win32") else (font_family or "Sans")
+    family = _resolve_cairo_font_family(font_family)
+    cr.set_font_options(_crisp_cairo_font_options())
     cr.select_font_face(family, cairo.FONT_SLANT_NORMAL, weight)
-    cr.set_font_size(size * 1.18)
+    cr.set_font_size(size * 1.06)
     _xb, _yb, tw, th, xadv, _yadv = cr.text_extents(text)
-    return float(max(tw, xadv)), float(max(th, size))
+    return float(max(tw, xadv)), float(max(th, size * 1.02))
 
 
 def _draw_layout_text(
@@ -243,9 +268,10 @@ def _draw_layout_text(
         return int(width)
 
     weight = cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL
-    family = "Consolas" if (tabular and sys.platform == "win32") else (font_family or "Sans")
+    family = _resolve_cairo_font_family(font_family)
+    cr.set_font_options(_crisp_cairo_font_options())
     cr.select_font_face(family, cairo.FONT_SLANT_NORMAL, weight)
-    cr.set_font_size(size * 1.18)
+    cr.set_font_size(size * 1.06)
     xb, yb, tw, th, xadv, _yadv = cr.text_extents(shown)
     if align == "left":
         tx = x - xb

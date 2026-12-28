@@ -9,6 +9,7 @@ class ConfigTests(unittest.TestCase):
     def test_defaults_are_small_and_transparent(self):
         cfg = Config()
 
+        self.assertTrue(cfg.show_input)
         self.assertTrue(cfg.show_numbers)
         self.assertTrue(cfg.show_mouse)
         self.assertGreaterEqual(cfg.scale, 0.8)
@@ -87,6 +88,7 @@ class ConfigTests(unittest.TestCase):
                 panel_alpha=0.42,
                 accent="#33aa88",
                 font="Noto Sans",
+                show_input=False,
                 show_numbers=False,
                 show_mouse=True,
                 mouse_device="YJX",

@@ -224,10 +224,72 @@ def decode_win_raw_mouse(
     return out
 
 
+_DPI_ENABLED = False
+
+
+def enable_dpi_awareness() -> bool:
+    """Opt into Per-Monitor DPI Awareness v2 so overlays, monitors, and OCR match physical pixels."""
+    global _DPI_ENABLED
+    if _DPI_ENABLED or sys.platform != "win32":
+        return _DPI_ENABLED
+    try:
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            _DPI_ENABLED = True
+            return True
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore
+        if shcore.SetProcessDpiAwareness(2) == 0:  # PROCESS_PER_MONITOR_DPI_AWARE
+            _DPI_ENABLED = True
+            return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+        _DPI_ENABLED = True
+        return True
+    except Exception:
+        return False
+
+
+def get_cursor_state() -> tuple[bool, int, int]:
+    """Return (cursor_visible, x, y) in physical screen coordinates on Windows."""
+    if sys.platform != "win32":
+        return (False, 0, 0)
+    try:
+        from ctypes import wintypes
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        class CURSORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("hCursor", wintypes.HANDLE),
+                ("ptScreenPos", POINT),
+            ]
+
+        ci = CURSORINFO()
+        ci.cbSize = ctypes.sizeof(CURSORINFO)
+        if ctypes.windll.user32.GetCursorInfo(ctypes.byref(ci)):
+            visible = bool(ci.flags & 0x00000001)  # CURSOR_SHOWING
+            return (visible, int(ci.ptScreenPos.x), int(ci.ptScreenPos.y))
+    except Exception:
+        pass
+    return (False, 0, 0)
+
+
 def list_monitors() -> list[WinMonitor]:
     if sys.platform != "win32":
         return [WinMonitor("DISPLAY1", 0, 0, 1920, 1080, True)]
 
+    enable_dpi_awareness()
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
@@ -327,30 +389,53 @@ def _capture_banner_png_win(x: int, y: int, w: int, h: int) -> bytes:
     return b""
 
 
-def _ocr_png_win(png_bytes: bytes) -> str:
+def _winocr_text_from_result(res) -> str:
+    lines = getattr(res, "lines", None)
+    if lines:
+        parts = [str(getattr(ln, "text", "") or "").strip() for ln in lines]
+        joined = "\n".join(p for p in parts if p)
+        if joined:
+            return joined
+    return str(getattr(res, "text", "") or "").strip()
+
+
+def _ocr_png_win(png_bytes: bytes, *, psm: str = "11") -> str:
     if not png_bytes:
         return ""
 
-    # 1. Fast native WinRT OCR via winocr if installed
+    # 1. Fast native WinRT OCR via winocr (supports user profile languages including DE + EN)
     try:
+        import io
+        import locale
         import winocr  # type: ignore[import-not-found]
         from PIL import Image  # type: ignore[import-not-found]
-        import io
 
         img = Image.open(io.BytesIO(png_bytes))
-        res = asyncio.run(winocr.recognize_pil(img, "en"))
-        text = getattr(res, "text", "") or ""
-        if text.strip():
-            return str(text).strip()
+        loc = (locale.getlocale()[0] or "").lower()
+        langs: list[str] = []
+        if loc.startswith("de"):
+            langs.extend(["de", "en"])
+        else:
+            langs.extend(["en", "de"])
+        for lang in langs:
+            try:
+                res = asyncio.run(winocr.recognize_pil(img, lang))
+                text = _winocr_text_from_result(res)
+                if text:
+                    return text
+            except Exception:
+                continue
     except Exception:
         pass
 
-    # 2. Zero-dependency built-in Windows 10/11 WinRT Windows.Media.Ocr via PowerShell
+    # 2. Zero-dependency built-in Windows 10/11 WinRT Windows.Media.Ocr via PowerShell (UTF-8 + line breaks)
     if sys.platform == "win32" and shutil.which("powershell"):
         with tempfile.TemporaryDirectory(prefix="dbd-ocr-") as tmp:
             img_path = Path(tmp) / "banner.png"
             img_path.write_bytes(png_bytes)
+            escaped = str(img_path).replace("'", "''")
             ps_script = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                 "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
                 "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | "
                 "Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
@@ -362,24 +447,30 @@ def _ocr_png_win(png_bytes: bytes) -> str:
                 "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null; "
                 "[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics,ContentType=WindowsRuntime] | Out-Null; "
                 "[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null; "
-                f"$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{str(img_path)}')) ([Windows.Storage.StorageFile]); "
+                f"$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped}')) ([Windows.Storage.StorageFile]); "
                 "$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); "
                 "$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); "
                 "$bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); "
                 "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+                "if ($null -eq $engine) { "
+                "$avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages; "
+                "if ($avail.Count -gt 0) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0]) } }; "
+                "if ($null -ne $engine) { "
                 "$ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); "
-                "Write-Output $ocr.Text"
+                "$lines = $ocr.Lines | ForEach-Object { $_.Text }; "
+                "if ($lines) { Write-Output ($lines -join \"`n\") } else { Write-Output $ocr.Text } }"
             )
             try:
                 proc = subprocess.run(
                     ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
                     capture_output=True,
-                    text=True,
-                    timeout=4.0,
+                    timeout=8.0,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    return proc.stdout.strip()
+                if proc.returncode == 0 and proc.stdout:
+                    decoded = proc.stdout.decode("utf-8", errors="replace").strip()
+                    if decoded:
+                        return decoded
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
@@ -387,10 +478,10 @@ def _ocr_png_win(png_bytes: bytes) -> str:
     if shutil.which("tesseract"):
         try:
             proc = subprocess.run(
-                ["tesseract", "stdin", "stdout", "--psm", "6", "-l", "eng"],
+                ["tesseract", "stdin", "stdout", "--psm", psm, "-l", "eng"],
                 input=png_bytes,
                 capture_output=True,
-                timeout=3.5,
+                timeout=4.5,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0:
@@ -407,11 +498,290 @@ def capture_and_ocr_banner(
     w: int,
     h: int,
     output_name: str = "",
+    *,
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
 ) -> str:
+    from .map_callout import preprocess_banner_png_for_ocr
+
     png = _capture_banner_png_win(x, y, w, h)
     if not png:
         return ""
-    return _ocr_png_win(png)
+    pass1_png, pass2_png = preprocess_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+    txt1 = _ocr_png_win(pass1_png, psm="11") if pass1_png else ""
+    if txt1:
+        return txt1
+    return _ocr_png_win(pass2_png or png, psm="6")
+
+
+def capture_and_match_banner(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    catalog,
+    *,
+    output_name: str = "",
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
+):
+    """Capture lower-third region on Windows, preprocess for white banner text, and match map."""
+    from .map_callout import match_ocr_banner, preprocess_banner_png_for_ocr
+
+    png = _capture_banner_png_win(x, y, w, h)
+    if not png:
+        return "", None
+    pass1_png, pass2_png = preprocess_banner_png_for_ocr(png, exclude_rects=exclude_rects)
+
+    best_raw = ""
+    best_match = None
+    for img_bytes, psm in ((pass1_png, "11"), (pass2_png, "6")):
+        if not img_bytes:
+            continue
+        raw = _ocr_png_win(img_bytes, psm=psm)
+        if not raw:
+            continue
+        if not best_raw:
+            best_raw = raw
+        match = match_ocr_banner(raw, catalog)
+        if match is not None:
+            if not match.realm_only:
+                return raw, match
+            if best_match is None:
+                best_raw = raw
+                best_match = match
+    return best_raw, best_match
+
+
+class WinTrayIcon(threading.Thread):
+    """Native zero-dependency Win32 System Tray icon (Shell_NotifyIconW) with context menu."""
+
+    _WM_TRAY = 0x8000 + 20  # WM_APP + 20
+    _WM_CLOSE = 0x0010
+    _WM_DESTROY = 0x0002
+    _WM_LBUTTONUP = 0x0202
+    _WM_LBUTTONDBLCLK = 0x0203
+    _WM_RBUTTONUP = 0x0205
+    _WM_CONTEXTMENU = 0x007B
+
+    _NIM_ADD = 0x00000000
+    _NIM_MODIFY = 0x00000001
+    _NIM_DELETE = 0x00000002
+    _NIF_MESSAGE = 0x00000001
+    _NIF_ICON = 0x00000002
+    _NIF_TIP = 0x00000004
+
+    _MF_STRING = 0x0000
+    _MF_SEPARATOR = 0x0800
+    _MF_CHECKED = 0x0008
+    _MF_UNCHECKED = 0x0000
+    _TPM_RIGHTBUTTON = 0x0002
+    _TPM_RETURNCMD = 0x0100
+    _TPM_NONOTIFY = 0x0080
+
+    _CMD_SETTINGS = 1001
+    _CMD_TOGGLE_INPUT = 1002
+    _CMD_TOGGLE_MAP = 1003
+    _CMD_TOGGLE_CHASE = 1004
+    _CMD_TOGGLE_HISTORY = 1005
+    _CMD_TOGGLE_RECORD = 1006
+    _CMD_QUIT = 1099
+
+    def __init__(
+        self,
+        *,
+        icon_path: Path | None,
+        tooltip: str = "Entity Tracker HUD",
+        on_open_settings: Callable[[], None],
+        on_toggle_overlay: Callable[[str], None],
+        on_quit: Callable[[], None],
+        get_toggles: Callable[[], dict[str, bool]],
+    ) -> None:
+        super().__init__(name="win-tray-icon", daemon=True)
+        self._icon_path = icon_path
+        self._tooltip = tooltip[:120]
+        self._on_open_settings = on_open_settings
+        self._on_toggle_overlay = on_toggle_overlay
+        self._on_quit = on_quit
+        self._get_toggles = get_toggles
+        self._hwnd = 0
+        self._wndproc_ref = None
+        self._hicon = 0
+        self._nid = None
+
+    def stop(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            if self._hwnd:
+                ctypes.windll.user32.PostMessageW(self._hwnd, self._WM_CLOSE, 0, 0)
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+        )
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", wintypes.HICON),
+            ]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT),
+                ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128),
+            ]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        def _show_menu(hwnd) -> None:
+            hmenu = user32.CreatePopupMenu()
+            if not hmenu:
+                return
+            try:
+                toggles = self._get_toggles()
+                user32.AppendMenuW(hmenu, self._MF_STRING, self._CMD_SETTINGS, "Open Settings")
+                user32.SetMenuDefaultItem(hmenu, self._CMD_SETTINGS, False)
+                user32.AppendMenuW(hmenu, self._MF_SEPARATOR, 0, None)
+                items = (
+                    (self._CMD_TOGGLE_INPUT, "Input & Mouse HUD", bool(toggles.get("show_input", True))),
+                    (self._CMD_TOGGLE_MAP, "Callout Map Overlay", bool(toggles.get("show_map", False))),
+                    (self._CMD_TOGGLE_CHASE, "Chase Timer", bool(toggles.get("show_chase", False))),
+                    (self._CMD_TOGGLE_HISTORY, "Recent Form Strip", bool(toggles.get("show_history", False))),
+                    (self._CMD_TOGGLE_RECORD, "Recording Badge", bool(toggles.get("show_recording", False))),
+                )
+                for cmd_id, label, checked in items:
+                    flags = self._MF_STRING | (self._MF_CHECKED if checked else self._MF_UNCHECKED)
+                    user32.AppendMenuW(hmenu, flags, cmd_id, label)
+                user32.AppendMenuW(hmenu, self._MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(hmenu, self._MF_STRING, self._CMD_QUIT, "Quit Entity Tracker HUD")
+
+                pt = POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                user32.SetForegroundWindow(hwnd)
+                cmd = user32.TrackPopupMenu(
+                    hmenu,
+                    self._TPM_RIGHTBUTTON | self._TPM_RETURNCMD | self._TPM_NONOTIFY,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    None,
+                )
+                user32.PostMessageW(hwnd, 0, 0, 0)
+                if cmd == self._CMD_SETTINGS:
+                    self._on_open_settings()
+                elif cmd == self._CMD_TOGGLE_INPUT:
+                    self._on_toggle_overlay("show_input")
+                elif cmd == self._CMD_TOGGLE_MAP:
+                    self._on_toggle_overlay("show_map")
+                elif cmd == self._CMD_TOGGLE_CHASE:
+                    self._on_toggle_overlay("show_chase")
+                elif cmd == self._CMD_TOGGLE_HISTORY:
+                    self._on_toggle_overlay("show_history")
+                elif cmd == self._CMD_TOGGLE_RECORD:
+                    self._on_toggle_overlay("show_recording")
+                elif cmd == self._CMD_QUIT:
+                    self._on_quit()
+            finally:
+                user32.DestroyMenu(hmenu)
+
+        def _proc(hwnd, msg, wparam, lparam):
+            if msg == self._WM_TRAY:
+                ev = lparam & 0xFFFF
+                if ev in (self._WM_LBUTTONUP, self._WM_LBUTTONDBLCLK):
+                    self._on_open_settings()
+                    return 0
+                if ev in (self._WM_RBUTTONUP, self._WM_CONTEXTMENU):
+                    _show_menu(hwnd)
+                    return 0
+            elif msg == self._WM_CLOSE:
+                user32.DestroyWindow(hwnd)
+                return 0
+            elif msg == self._WM_DESTROY:
+                if self._nid is not None:
+                    shell32.Shell_NotifyIconW(self._NIM_DELETE, ctypes.byref(self._nid))
+                    self._nid = None
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc_ref = WNDPROC(_proc)
+        hinst = kernel32.GetModuleHandleW(None)
+        cls_name = "EntityTrackerHudTrayCls"
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = cls_name
+        user32.RegisterClassExW(ctypes.byref(wc))
+
+        self._hwnd = user32.CreateWindowExW(
+            0, cls_name, "EntityTrackerHudTray", 0, 0, 0, 0, 0, None, None, hinst, None
+        )
+        if not self._hwnd:
+            return
+
+        # Load custom .ico if available, otherwise fall back to standard application icon
+        hicon = 0
+        if self._icon_path and self._icon_path.is_file():
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            LR_DEFAULTSIZE = 0x0040
+            hicon = user32.LoadImageW(
+                None, str(self._icon_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE | LR_DEFAULTSIZE
+            )
+        if not hicon:
+            hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+        self._hicon = hicon
+
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        nid.uFlags = self._NIF_MESSAGE | self._NIF_ICON | self._NIF_TIP
+        nid.uCallbackMessage = self._WM_TRAY
+        nid.hIcon = hicon
+        nid.szTip = self._tooltip
+        self._nid = nid
+        shell32.Shell_NotifyIconW(self._NIM_ADD, ctypes.byref(nid))
+
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        if self._nid is not None:
+            shell32.Shell_NotifyIconW(self._NIM_DELETE, ctypes.byref(self._nid))
+            self._nid = None
+        if self._hicon and self._icon_path and self._icon_path.is_file():
+            user32.DestroyIcon(self._hicon)
+            self._hicon = 0
 
 
 class WinAudioAutoMonitor:

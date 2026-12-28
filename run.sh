@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
 
 LOCAL_LIB="$HOME/.local/opt/gtk4-layer-shell"
 if ! ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so'; then
@@ -10,4 +12,36 @@ if ! ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so'; then
     fi
 fi
 
-exec python3 -m dbd_overlay "$@"
+_py_ok() {
+    local py="$1"
+    [[ -n "$py" && -x "$py" ]] || return 1
+    "$py" -c "import cairo, evdev, gi; gi.require_version('Gtk', '4.0')" >/dev/null 2>&1
+}
+
+PYTHON_BIN=""
+if [[ -f "$ROOT/.python-exec" ]]; then
+    SAVED_PY="$(head -n 1 "$ROOT/.python-exec" | tr -d '\r\n')"
+    if _py_ok "$SAVED_PY"; then
+        PYTHON_BIN="$SAVED_PY"
+    fi
+fi
+
+if [[ -z "$PYTHON_BIN" ]]; then
+    for cand in "$ROOT/.venv/bin/python3" "/usr/bin/python3" "$(command -v python3 2>/dev/null || true)"; do
+        if _py_ok "$cand"; then
+            PYTHON_BIN="$cand"
+            break
+        fi
+    done
+fi
+
+if [[ -z "$PYTHON_BIN" ]]; then
+    # Fallback even for --install-desktop or --version when GTK4 is not yet ready
+    if [[ -x "/usr/bin/python3" ]]; then
+        PYTHON_BIN="/usr/bin/python3"
+    else
+        PYTHON_BIN="$(command -v python3)"
+    fi
+fi
+
+exec "$PYTHON_BIN" -m dbd_overlay "$@"

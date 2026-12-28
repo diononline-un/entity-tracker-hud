@@ -328,6 +328,131 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                 srv.close()
                 t.join(timeout=1.0)
 
+    def test_crisp_cairo_options_shared_canvas_desktop_entry_and_wix_harvester(self):
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        from dbd_overlay import settings_canvas
+        from dbd_overlay.platform_linux import install_desktop_entry
+        import sys
+
+        # 1. Cairo grayscale AA prevents ClearType halos on ARGB32 layered windows
+        opts = render_mod._crisp_cairo_font_options()
+        self.assertEqual(opts.get_antialias(), cairo.ANTIALIAS_GRAY)
+        with mock.patch.object(render_mod.sys, "platform", "win32"):
+            self.assertEqual(render_mod._resolve_cairo_font_family("Sans"), "Segoe UI")
+            self.assertEqual(render_mod._resolve_cairo_font_family("Inter"), "Inter")
+
+        # 2. Shared Cairo settings canvas renders valid PNGs (with show_input True & False)
+        self.assertTrue(settings_canvas.render_brand_sigil_png(28).startswith(b"\x89PNG"))
+        self.assertTrue(settings_canvas.render_overlays_mark_png(28).startswith(b"\x89PNG"))
+        for show_in in (True, False):
+            cfg = Config(show_input=show_in, show_map=True)
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 420, 236)
+            cr = cairo.Context(surf)
+            settings_canvas.draw_monitor_canvas(
+                cr,
+                420,
+                236,
+                config=cfg,
+                mon_w=2560,
+                mon_h=1440,
+                dims={
+                    "input": (360, 210),
+                    "history": (300, 92),
+                    "chase": (280, 96),
+                    "record": (220, 56),
+                    "map": (300, 360),
+                },
+                selected_item="map",
+            )
+            self.assertGreater(sum(1 for b in bytes(surf.get_data()) if b != 0), 500)
+
+        # 3. Linux desktop entry installer writes valid .desktop, wrappers & icons into isolated HOME
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, desktop_path = install_desktop_entry(home=Path(tmp))
+            self.assertTrue(ok)
+            self.assertTrue(desktop_path.is_file())
+            txt = desktop_path.read_text(encoding="utf-8")
+            self.assertIn("Name=Entity Tracker HUD", txt)
+            self.assertIn("NoDisplay=false", txt)
+            self.assertTrue((Path(tmp) / ".local" / "bin" / "entity-tracker-hud").is_file())
+            self.assertTrue((Path(tmp) / ".local" / "bin" / "dbd-input-overlay").is_file())
+
+        # 4. WiX per-user harvester produces valid HKCU KeyPath XML with MainExe
+        root = Path(__file__).resolve().parent.parent
+        wix_script = root / "packaging" / "windows" / "generate_wix_files.py"
+        if wix_script.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("generate_wix_files", wix_script)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "bundle"
+                (src / "_internal" / "dbd_overlay" / "data").mkdir(parents=True)
+                (src / "EntityTrackerHUD.exe").write_bytes(b"MZ")
+                (src / "_internal" / "dbd_overlay" / "data" / "maps_callouts.json").write_text("{}", encoding="utf-8")
+                out_wxs = Path(tmp) / "HarvestedFiles.wxs"
+                count = mod.generate_harvest_wxs(src, out_wxs)
+                self.assertEqual(count, 2)
+                xml_root = ET.parse(out_wxs).getroot()
+                xml_str = out_wxs.read_text(encoding="utf-8")
+                self.assertIn('Id="MainExe"', xml_str)
+                self.assertIn('Root="HKCU"', xml_str)
+                self.assertIn('KeyPath="yes"', xml_str)
+                self.assertTrue(xml_root.tag.endswith("Wix"))
+
+        # 5. Smoke-test WinSettingsWindow instantiation & show_input toggle when Tk display is available
+        try:
+            import tkinter as tk
+            from dbd_overlay.win_settings import WinSettingsWindow
+
+            tk_root = tk.Tk()
+            tk_root.withdraw()
+        except Exception:
+            tk_root = None
+        if tk_root is not None:
+            try:
+                cfg = Config(show_input=True, show_map=True)
+                changed: list[str] = []
+                cat = load_map_catalog()
+                ms = MapCalloutState(cat)
+                ms.seed_demo()
+                win = WinSettingsWindow(
+                    tk_root,
+                    cfg,
+                    monitor_size=lambda: (1920, 1080),
+                    monitor_names=["DISPLAY1"],
+                    overlay_dimensions=lambda: {
+                        "input": (340, 200),
+                        "history": (280, 90),
+                        "chase": (260, 90),
+                        "record": (210, 54),
+                        "map": (300, 350),
+                    },
+                    on_change=changed.append,
+                    on_quit=lambda: None,
+                    on_save_token=lambda _t: (True, "ok"),
+                    on_clear_token=lambda: (True, "ok"),
+                    on_reset_chases=lambda: None,
+                    keyring_available=True,
+                    initial_history_status="Ready",
+                    has_saved_token=False,
+                    map_catalog=cat,
+                    map_state=ms,
+                    on_map_action=lambda _a: None,
+                )
+                for tab_id in ("layout", "recording", "input", "history", "callouts"):
+                    win.select_tab(tab_id)
+                win._on_switch_changed("show_input", False)
+                win.sync_toggles_from_config()
+                self.assertFalse(cfg.show_input)
+                self.assertIn("show_input", changed)
+                win.destroy()
+            finally:
+                tk_root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

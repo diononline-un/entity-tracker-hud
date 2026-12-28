@@ -17,30 +17,24 @@ Every widget renders onto an independent click-through overlay surface (`gtk4-la
 
 ### Windows 10 / 11
 
-1. Download **[`entity-tracker-hud-windows-x64.zip`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/entity-tracker-hud-windows-x64.zip)** (or standalone `.exe` when built via CI) from [GitHub Releases](https://github.com/diononline-un/entity-tracker-hud/releases/latest) ([`SHA256SUMS.txt`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/SHA256SUMS.txt)).
-2. Extract the archive, keep Dead by Daylight in **Borderless Windowed** mode (DBD's default), and double-click `run-windows.bat` (auto-installs isolated dependencies on first launch and runs windowless via `pythonw`).
-3. Optional: enable **OBS WebSocket v5** (`Tools → WebSocket Server Settings`, port `4455`) if you want automatic audio-triggered trial recording on Windows.
+1. Download **[`EntityTrackerHUD-x64.msi`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/EntityTrackerHUD-x64.msi)** from [GitHub Releases](https://github.com/diononline-un/entity-tracker-hud/releases/latest) ([`SHA256SUMS.txt`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/SHA256SUMS.txt)) — standalone per-user installer, **no Python or admin rights required** (click Windows SmartScreen *More info → Run anyway* once for this open-source build).
+2. Keep Dead by Daylight in **Borderless Windowed** mode (DBD's default) and launch **Entity Tracker HUD** from the Start Menu or Desktop shortcut. Use the **System Tray** icon to reopen settings, toggle individual overlays, or quit cleanly.
+3. Optional: enable **OBS WebSocket v5** (`Tools → WebSocket Server Settings`, port `4455`) if you want automatic audio-triggered trial recording on Windows. *(Portable Python archive [`entity-tracker-hud-windows-x64.zip`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/entity-tracker-hud-windows-x64.zip) remains available.)*
 
-### Linux (Arch / CachyOS / Ubuntu / Debian / Fedora / SteamOS)
+### Linux (Arch / CachyOS / Ubuntu / Debian / Fedora / openSUSE / SteamOS)
+
+One-line self-healing installer (downloads latest release, verifies SHA-256, installs dependencies with distro/venv fallbacks, creates the Start Menu `.desktop` entry, and refreshes KDE Plasma 6 / GNOME / Noctalia caches):
 
 ```bash
-# Arch / CachyOS
-sudo pacman -S --needed gtk4 gtk4-layer-shell python-gobject python-cairo python-evdev grim tesseract tesseract-data-eng
-
-# Ubuntu / Debian
-sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0 libgtk4-layer-shell0 python3-evdev grim tesseract-ocr tesseract-ocr-eng
-
-# Fedora
-sudo dnf install -y gtk4 gtk4-layer-shell python3-gobject python3-cairo python3-evdev grim tesseract tesseract-langpack-eng
+curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/scripts/install-linux.sh | bash
 ```
 
-Install the desktop launcher, icon, and CLI entrypoint (`~/.local/bin/entity-tracker-hud`):
+To repair or recreate only the Start Menu entry on an existing install:
 
 ```bash
-git clone https://github.com/diononline-un/entity-tracker-hud.git
-cd entity-tracker-hud
-./install.sh
-entity-tracker-hud
+entity-tracker-hud --install-desktop
+# or inside the cloned repository:
+./install.sh --repair-entry
 ```
 
 > **Linux input device access:** Active `systemd-logind` seats usually grant `/dev/input/event*` ACLs automatically. If `entity-tracker-hud --list-devices` finds no readable keyboard/mouse, add your user to the `input` group (`sudo usermod -aG input "$USER"`) and re-login.
@@ -128,7 +122,7 @@ Dead by Daylight runs under **Easy Anti-Cheat (EAC)**. `entity-tracker-hud` is e
 # List detected physical keyboards and pointers
 ./run.sh --list-devices
 
-# Run the full cross-platform unit & headless Cairo test suite (76 tests)
+# Run the full cross-platform unit & headless Cairo test suite (95 tests)
 python3 -m unittest discover -s tests -v
 ```
 

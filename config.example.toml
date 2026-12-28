@@ -20,6 +20,7 @@ panel_alpha = 0.28
 accent = "#ff334b"
 font = "Sans"
 
+show_input = true
 show_numbers = true
 show_extra_keys = true # Q, R, CTRL, ALT for full DbD Killer + Survivor bindings
 show_mouse = true

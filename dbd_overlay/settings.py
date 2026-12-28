@@ -38,6 +38,22 @@ from .history import PALETTES  # noqa: E402
 from .map_callout import MapCalloutState, MapCatalog  # noqa: E402
 from .position import ANCHORS, anchor_origin, origin_to_ratios, resolve_origin  # noqa: E402
 from .recorder import AUTO_START_MODES  # noqa: E402
+from .settings_canvas import (  # noqa: E402
+    AUTO_START_LABELS,
+    CANVAS_WIDTH,
+    HEX_RE,
+    OVERLAY_ITEMS,
+    OVERLAY_TOGGLE_FIELDS,
+    PALETTE_LABELS,
+    SNAP_EDGE_MARGIN_PX,
+    SNAP_RADIUS_CANVAS_PX,
+    SWATCHES,
+    WINDOW_HEIGHT,
+    WINDOW_WIDTH,
+    draw_monitor_canvas,
+    draw_overlays_hub_mark,
+    item_enabled,
+)
 from .updater import (  # noqa: E402
     UpdateInfo,
     check_for_update,
@@ -49,94 +65,11 @@ from .updater import (  # noqa: E402
 def _layer_shell_usable() -> bool:
     return Gtk4LayerShell is not None and bool(Gtk4LayerShell.is_supported())
 
-# Entity Tracker DESIGN.md v1.4 tokens:
-# --bg: #09090b | --panel: #111114 | --panel-2: #18181c | --panel-hi: #232328
-# --border: #26262c | --border-strong: #666670 | --focus: #f7f7f9
-# --text-bright: #f7f7f9 | --text: #dedee3 | --text-dim: #9d9da9
-# --blood: #ff334b | --good: #4fd08a | --loss: #ff6b76 | --survivor: #7fb2ff
-# --corrected: #f0b243 | --hub-tracker: #b58cff
-
-WINDOW_WIDTH = 656
-WINDOW_HEIGHT = 736
-CANVAS_WIDTH = 592
-SNAP_EDGE_MARGIN_PX = 16
-SNAP_RADIUS_CANVAS_PX = 11.0
-
-PALETTE_LABELS = (
-    "Entity Tracker (Green / Red)",
-    "Monochrome",
-    "Colour-blind (Blue / Orange)",
-)
-
-AUTO_START_LABELS = (
-    "Pre-trial lobby (includes chat & offerings)",
-    "Trial loading screen (before camera pan)",
-)
-
-# Canvas representation using official Entity Tracker semantic tokens
-OVERLAY_ITEMS: tuple[tuple[str, str, tuple[float, float, float]], ...] = (
-    ("input", "Input", (0.969, 0.969, 0.976)),     # --text-bright
-    ("history", "Form", (0.498, 0.698, 1.000)),    # --survivor #7fb2ff
-    ("chase", "Chase", (0.710, 0.549, 1.000)),     # --hub-tracker #b58cff
-    ("record", "REC", (1.000, 0.200, 0.294)),      # --blood #ff334b
-    ("map", "Map", (0.173, 0.812, 0.722)),         # --hub-learn #2ccfb8
-)
-
-# Swatches drawn directly from Entity Tracker DESIGN.md v1.4 palette
-SWATCHES = (
-    "#ff334b",  # --blood (Brand)
-    "#4fd08a",  # --good
-    "#7fb2ff",  # --survivor
-    "#f0b243",  # --corrected
-    "#b58cff",  # --hub-tracker
-    "#2ccfb8",  # --hub-learn
-    "#38c8e8",  # --hub-news
-    "#c6e04a",  # --hub-play
-    "#e6dcc3",  # --hub-community
-    "#f7f7f9",  # --text-bright
-)
-
-HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-
-
-def _rounded_rect(
-    cr: cairo.Context, x: float, y: float, w: float, h: float, r: float
-) -> None:
-    r = min(r, w / 2.0, h / 2.0)
-    cr.new_sub_path()
-    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
-    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
-    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
-    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
-    cr.close_path()
-
 
 def _draw_et_overlays_mark(
-     _area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int
+    _area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int
 ) -> None:
-    """Draw Entity Tracker's HubMark.overlays (24-grid screen + play signal) in --blood."""
-    size = float(min(width, height))
-    cr.save()
-    cr.translate((width - size) / 2.0, (height - size) / 2.0)
-    cr.scale(size / 24.0, size / 24.0)
-    cr.set_source_rgba(1.000, 0.200, 0.294, 1.0)  # --blood #ff334b
-
-    cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
-    _rounded_rect(cr, 2.5, 3.5, 19.0, 14.0, 1.5)
-    cr.new_sub_path()
-    cr.rectangle(5.1, 6.1, 13.8, 8.8)
-    cr.new_sub_path()
-    cr.move_to(9.3, 7.7)
-    cr.line_to(14.9, 10.5)
-    cr.line_to(9.3, 13.3)
-    cr.close_path()
-    cr.fill()
-
-    cr.set_fill_rule(cairo.FILL_RULE_WINDING)
-    cr.rectangle(10.5, 17.5, 3.0, 1.6)
-    cr.rectangle(7.0, 19.0, 10.0, 2.0)
-    cr.fill()
-    cr.restore()
+    draw_overlays_hub_mark(cr, width, height)
 
 
 def _draw_et_brand_diamond(
@@ -850,12 +783,7 @@ class SettingsWindow:
         selector_grid = Gtk.Grid(row_spacing=4, column_spacing=4)
         selector_grid.set_column_homogeneous(True)
         first_item_btn: Gtk.ToggleButton | None = None
-        toggle_fields = {
-            "history": "show_history",
-            "chase": "show_chase",
-            "record": "show_recording",
-            "map": "show_map",
-        }
+        toggle_fields = OVERLAY_TOGGLE_FIELDS
         for idx, (item_id, label_text, _rgb) in enumerate(OVERLAY_ITEMS):
             pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             pill_box.add_css_class("et-tile-cell")
@@ -1016,6 +944,7 @@ class SettingsWindow:
         scroll, box = self._wrap_tab()
 
         style_space, style_card = self._space("Input HUD & surface")
+        style_card.append(self._switch_row("Show Keyboard & Mouse input overlay", "show_input"))
 
         swatch_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for index, color in enumerate(SWATCHES):
@@ -1355,15 +1284,18 @@ class SettingsWindow:
         }
 
     def _item_enabled(self, item_id: str) -> bool:
-        if item_id == "history":
-            return self.config.show_history
-        if item_id == "chase":
-            return self.config.show_chase
-        if item_id == "record":
-            return self.config.show_recording
-        if item_id == "map":
-            return self.config.show_map
-        return True
+        return item_enabled(self.config, item_id)
+
+    def sync_toggles_from_config(self) -> None:
+        self._updating = True
+        try:
+            for field, switches in self._switches.items():
+                val = bool(getattr(self.config, field))
+                for sw in switches:
+                    sw.set_active(val)
+        finally:
+            self._updating = False
+        self.canvas.queue_draw()
 
     def _item_origin(
         self, item_id: str, mon_w: int, mon_h: int, win_w: int, win_h: int
@@ -1436,130 +1368,20 @@ class SettingsWindow:
     def _draw_canvas(
         self, _area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int
     ) -> None:
-        cw, ch = float(width), float(height)
         mon_w, mon_h = self._monitor_size()
         dims = self._overlay_dims()
-
-        # Monitor frame on Entity Tracker --bg (#09090b) with sharp 0 px --border-strong (#666670) bezel
-        cr.rectangle(0.5, 0.5, cw - 1.0, ch - 1.0)
-        cr.set_source_rgba(0.035, 0.035, 0.043, 1.0)
-        cr.fill_preserve()
-
-        # Subtle top-right --blood ambient glow matching entity-tracker.com body background
-        glow = cairo.RadialGradient(cw * 0.82, -ch * 0.08, 8.0, cw * 0.82, -ch * 0.08, cw * 0.65)
-        glow.add_color_stop_rgba(0.0, 1.000, 0.200, 0.294, 0.11)
-        glow.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
-        cr.set_source(glow)
-        cr.fill_preserve()
-
-        cr.set_source_rgba(0.400, 0.400, 0.439, 0.72)
-        cr.set_line_width(1.0)
-        cr.stroke()
-
-        # Hairline --border (#26262c) thirds & center grid
-        cr.set_source_rgba(0.149, 0.149, 0.173, 0.80)
-        cr.set_line_width(0.8)
-        for frac in (1.0 / 3.0, 0.5, 2.0 / 3.0):
-            cr.move_to(cw * frac, 4.0)
-            cr.line_to(cw * frac, ch - 4.0)
-            cr.move_to(4.0, ch * frac)
-            cr.line_to(cw - 4.0, ch * frac)
-        cr.stroke()
-
-        # Display dimensions watermark
-        self._draw_canvas_text(
+        draw_monitor_canvas(
             cr,
-            f"{mon_w} × {mon_h}",
-            cw / 2.0,
-            ch / 2.0 + 18.0,
-            9.0,
-            (0.616, 0.616, 0.663, 0.36),
-            bold=False,
+            width,
+            height,
+            config=self.config,
+            mon_w=mon_w,
+            mon_h=mon_h,
+            dims=dims,
+            selected_item=self._selected_item,
+            hover_item=self._hover_item,
+            hover_snap=self._hover_snap,
         )
-
-        # 9 clickable / magnetic sharp diamond snap anchors
-        for anchor, (px, py) in self._snap_points_canvas(cw, ch).items():
-            hovered = anchor == self._hover_snap
-            r = 4.6 if hovered else 3.2
-            cr.new_path()
-            cr.move_to(px, py - r)
-            cr.line_to(px + r, py)
-            cr.line_to(px, py + r)
-            cr.line_to(px - r, py)
-            cr.close_path()
-            if hovered:
-                cr.set_source_rgba(1.000, 0.200, 0.294, 0.98)
-            else:
-                cr.set_source_rgba(0.616, 0.616, 0.663, 0.48)
-            cr.fill()
-
-        # Draw non-selected items first, selected item on top (sharp 0 px HUD tiles)
-        ordered = [it for it in OVERLAY_ITEMS if it[0] != self._selected_item] + [
-            it for it in OVERLAY_ITEMS if it[0] == self._selected_item
-        ]
-        accent_rgb = parse_hex_color(self.config.accent)
-
-        for item_id, label_text, base_rgb in ordered:
-            enabled = self._item_enabled(item_id)
-            selected = item_id == self._selected_item
-            hovered = item_id == self._hover_item
-            bx, by, bw, bh = self._canvas_box_for_item(item_id, cw, ch, mon_w, mon_h, dims)
-            rgb = accent_rgb if item_id == "input" else base_rgb
-
-            cr.rectangle(bx, by, bw, bh)
-            if selected:
-                cr.set_source_rgba(*rgb, 0.26 if enabled else 0.14)
-            else:
-                cr.set_source_rgba(0.094, 0.094, 0.110, 0.90 if enabled else 0.48)
-            cr.fill_preserve()
-
-            if not enabled:
-                cr.set_dash([3.0, 3.0])
-            border_alpha = 0.98 if selected else (0.82 if hovered else (0.62 if enabled else 0.30))
-            cr.set_source_rgba(*rgb, border_alpha)
-            cr.set_line_width(1.6 if selected else 1.0)
-            cr.stroke()
-            cr.set_dash([])
-
-            if selected:
-                cr.rectangle(bx, by + bh - 2.0, bw, 2.0)
-                cr.set_source_rgba(*rgb, 0.98)
-                cr.fill()
-
-            tag = label_text if enabled else f"{label_text} · off"
-            fg_alpha = 0.98 if (enabled or selected) else 0.50
-            self._draw_canvas_text(
-                cr,
-                tag,
-                bx + bw / 2.0,
-                by + bh / 2.0,
-                8.5,
-                (0.969, 0.969, 0.976, fg_alpha),
-                bold=selected,
-            )
-
-    def _draw_canvas_text(
-        self,
-        cr: cairo.Context,
-        text: str,
-        cx: float,
-        cy: float,
-        size: float,
-        color: tuple[float, float, float, float],
-        *,
-        bold: bool,
-    ) -> None:
-        layout = PangoCairo.create_layout(cr)
-        desc = Pango.FontDescription()
-        desc.set_family(self.config.font)
-        desc.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.SEMIBOLD)
-        desc.set_absolute_size(size * Pango.SCALE)
-        layout.set_font_description(desc)
-        layout.set_text(text, -1)
-        tw, th = layout.get_pixel_size()
-        cr.move_to(cx - tw / 2.0, cy - th / 2.0)
-        cr.set_source_rgba(*color)
-        PangoCairo.show_layout(cr, layout)
 
     def _hit_test_item(self, x: float, y: float) -> str | None:
         cw = float(self.canvas.get_width() or CANVAS_WIDTH)
@@ -2205,6 +2027,7 @@ class SettingsWindow:
             "panel_alpha",
             "accent",
             "font",
+            "show_input",
             "show_numbers",
             "show_extra_keys",
             "show_mouse",

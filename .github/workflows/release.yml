@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.7.0)'
+        description: 'Release tag to publish (e.g. v0.8.0)'
         required: true
         type: string
 
@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -23,15 +23,29 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
-      - name: Install system Cairo & zip
+      - name: Install system Cairo, Pillow & zip
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-cairo python3-pip python3-setuptools python3-wheel zip
+          sudo apt-get install -y python3-cairo python3-pil python3-pip python3-setuptools python3-wheel zip
 
-      - name: Run unit & headless Cairo test suite
+      - name: Verify pyproject.toml version matches package __version__
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          import dbd_overlay
+
+          pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          assert pyproject_ver == dbd_overlay.__version__, (
+              f"Version mismatch: pyproject.toml={pyproject_ver} vs __version__={dbd_overlay.__version__}"
+          )
+          print(f"Version verified: {pyproject_ver}")
+          PY
+
+      - name: Run unit & headless Cairo test suite (Linux)
         run: /usr/bin/python3 -m unittest discover -s tests -v
 
-      - name: Build wheel, Linux tarball, Windows zip & SHA256SUMS
+      - name: Build wheel, Linux tarball & Windows portable zip
         run: |
           set -euo pipefail
           rm -rf dist stage
@@ -52,13 +66,117 @@ jobs:
           (cd stage && zip -rq ../dist/entity-tracker-hud-windows-x64.zip entity-tracker-hud)
           cp dist/entity-tracker-hud-windows-x64.zip dist/dbd-input-overlay-windows-x64.zip
 
+      - name: Upload Linux & portable archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-windows-msi:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Windows runtime & build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[windows,build]"
+
+      - name: Run unit & Cairo test suite (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Build standalone EntityTrackerHUD.exe with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm packaging/windows/entity_tracker_hud.spec
+          if (!(Test-Path "dist\EntityTrackerHUD\EntityTrackerHUD.exe")) {
+            throw "EntityTrackerHUD.exe was not created"
+          }
+
+      - name: Smoke-test standalone EntityTrackerHUD.exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\EntityTrackerHUD\EntityTrackerHUD.exe" `
+            -ArgumentList "--demo","--map","--chase","--no-settings","--quit-after","0.6" `
+            -PassThru -Wait
+          if ($p.ExitCode -ne 0) {
+            throw "EntityTrackerHUD.exe smoke test failed with exit code $($p.ExitCode)"
+          }
+          Write-Host "EntityTrackerHUD.exe smoke test exited 0"
+
+      - name: Install WiX Toolset v5 & build per-user EntityTrackerHUD-x64.msi
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+
+          $ver = python -c "import dbd_overlay; print(dbd_overlay.__version__)"
+          Write-Host "Building MSI for version $ver"
+
+          python packaging/windows/generate_wix_files.py `
+            --source dist\EntityTrackerHUD `
+            --out build\HarvestedFiles.wxs
+
+          New-Item -ItemType Directory -Force -Path dist-msi | Out-Null
+          wix build `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -d ProductVersion="$ver" `
+            -d IconPath="dbd_overlay\data\icon.ico" `
+            -d LicenseRtf="packaging\windows\License.rtf" `
+            packaging\windows\EntityTrackerHUD.wxs `
+            build\HarvestedFiles.wxs `
+            -o dist-msi\EntityTrackerHUD-x64.msi
+
+          $msi = Get-Item "dist-msi\EntityTrackerHUD-x64.msi"
+          Write-Host "Built MSI: $($msi.FullName) ($([math]::Round($msi.Length / 1MB, 2)) MB)"
+          if ($msi.Length -lt 3MB) {
+            throw "MSI looks unexpectedly small ($($msi.Length) bytes)"
+          }
+
+      - name: Upload Windows MSI installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-msi
+          path: dist-msi/EntityTrackerHUD-x64.msi
+
+  publish-release:
+    runs-on: ubuntu-latest
+    needs: [build-linux, build-windows-msi]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          ls -lh dist/
           (cd dist && sha256sum \
+            EntityTrackerHUD-x64.msi \
             entity_tracker_hud-*.whl \
             entity-tracker-hud-linux-x86_64.tar.gz \
             entity-tracker-hud-windows-x64.zip \
             dbd-input-overlay-linux-x86_64.tar.gz \
             dbd-input-overlay-windows-x64.zip > SHA256SUMS.txt)
-
           cat dist/SHA256SUMS.txt
 
       - name: Verify updater extraction & SHA-256 self-test
@@ -70,6 +188,7 @@ jobs:
 
           dist = Path('dist')
           sums = updater.parse_sha256sums((dist / 'SHA256SUMS.txt').read_text(encoding='utf-8'))
+          assert sums['EntityTrackerHUD-x64.msi'] == updater.sha256_file(dist / 'EntityTrackerHUD-x64.msi')
           for name in ('entity-tracker-hud-linux-x86_64.tar.gz', 'entity-tracker-hud-windows-x64.zip'):
               archive = dist / name
               assert sums[name] == updater.sha256_file(archive), f'SHA mismatch for {name}'
@@ -87,6 +206,7 @@ jobs:
                   assert (inst / 'config.toml').read_text() == 'keep = true\n'
                   assert (inst / 'dbd_overlay' / 'updater.py').is_file()
                   print(f'Verified {name}')
+          print('Verified EntityTrackerHUD-x64.msi checksum')
           PY
 
       - name: Publish GitHub Release
@@ -111,7 +231,17 @@ jobs:
           text = Path('CHANGELOG.md').read_text(encoding='utf-8')
           m = re.search(rf'^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)', text, re.MULTILINE | re.DOTALL)
           body = m.group(1).strip() if m else f'Release {tag}'
-          print(f'## What\'s New in {tag}\n\n{body}\n\n### Verification\n- All unit & headless Cairo tests passing in CI.\n- All release archives verified with `SHA256SUMS.txt`.')
+          print(
+              f"## What's New in {tag}\n\n{body}\n\n"
+              "### Downloads\n"
+              "- **Windows 10/11 Installer (recommended, no Python required):** `EntityTrackerHUD-x64.msi`\n"
+              "- **Linux 1-Line Self-Healing Installer:** `curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/scripts/install-linux.sh | bash`\n"
+              "- **Portable Archives:** `entity-tracker-hud-linux-x86_64.tar.gz`, `entity-tracker-hud-windows-x64.zip`, `.whl`\n\n"
+              "### Verification\n"
+              "- All unit & Cairo rendering tests passing on both `ubuntu-latest` and `windows-latest`.\n"
+              "- Standalone `EntityTrackerHUD.exe` smoke-tested and packaged as per-user MSI.\n"
+              "- All release assets verified with `SHA256SUMS.txt`."
+          )
           PY
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
