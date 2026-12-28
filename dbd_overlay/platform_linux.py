@@ -881,7 +881,11 @@ def check_input_access(dev_input_dir: Path | None = None) -> dict[str, object]:
         "gamepads": gamepads,
         "udev_rule_installed": INPUT_UDEV_RULE_PATH.is_file(),
         "in_input_group": _user_in_input_group(),
-        "can_elevate": bool(shutil.which("pkexec") or shutil.which("sudo") or os.geteuid() == 0),
+        "can_elevate": bool(
+            shutil.which("pkexec")
+            or shutil.which("sudo")
+            or getattr(os, "geteuid", lambda: -1)() == 0
+        ),
     }
 
 
@@ -907,7 +911,7 @@ def grant_input_access_interactive(*, prefer_pkexec: bool = True) -> tuple[bool,
         )
         args = ["sh", "-c", shell_cmd, "_", tmp_path, str(INPUT_UDEV_RULE_PATH)]
 
-        if os.geteuid() == 0:
+        if getattr(os, "geteuid", lambda: -1)() == 0:
             cmd = args
         elif prefer_pkexec and shutil.which("pkexec"):
             cmd = ["pkexec", *args]
