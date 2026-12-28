@@ -62,13 +62,61 @@ class DuelSnapshot:
     status_text: str = ""
 
 
+# Empirically calibrated on 1920x1080 Dead by Daylight Patch 10.3.0 gameplay
+# footage (DBD_2026-12-27_17-16-59.mp4, 100% HUD scale):
+# - Slot 1 portrait crimson ring (healthy=0.000 even over red locker, injured=0.114..0.200)
+# - Slot 1 horizontal bleed-out bar right of portrait (healthy/injured=0.000, dying=0.051..0.169)
+# - Slot 1 bright white crawling survivor silhouette (healthy/injured=0.000..0.001, dying=0.014..0.015)
+SLOT1_PORTRAIT_RING_ROI: tuple[float, float, float, float] = (0.040, 0.440, 0.082, 0.515)
+SLOT1_BLEED_BAR_ROI: tuple[float, float, float, float] = (0.086, 0.495, 0.145, 0.512)
+
+
+def vivid_crimson_ratio(rgb_bytes: bytes | bytearray | memoryview) -> float:
+    """Fraction of pixels matching DbD's vivid crimson HUD red (rejects dark red lockers)."""
+    total = len(rgb_bytes) // 3
+    if total <= 0:
+        return 0.0
+    hits = 0
+    for i in range(0, total * 3, 3):
+        r = rgb_bytes[i]
+        g = rgb_bytes[i + 1]
+        b = rgb_bytes[i + 2]
+        if r >= 135 and (r - (g if g >= b else b)) >= 65 and r * 10 > g * 18 and r * 10 > b * 18:
+            hits += 1
+    return hits / total
+
+
+def bright_white_ratio(rgb_bytes: bytes | bytearray | memoryview) -> float:
+    """Fraction of crisp white HUD icon pixels (e.g. downed crawling survivor silhouette)."""
+    total = len(rgb_bytes) // 3
+    if total <= 0:
+        return 0.0
+    hits = 0
+    for i in range(0, total * 3, 3):
+        if rgb_bytes[i] >= 200 and rgb_bytes[i + 1] >= 200 and rgb_bytes[i + 2] >= 200:
+            hits += 1
+    return hits / total
+
+
+def mean_luma(rgb_bytes: bytes | bytearray | memoryview) -> float:
+    """Normalized [0, 1] mean luminance of an RGB byte buffer."""
+    total = len(rgb_bytes) // 3
+    if total <= 0:
+        return 0.0
+    acc = 0.0
+    for i in range(0, total * 3, 3):
+        acc += 0.299 * rgb_bytes[i] + 0.587 * rgb_bytes[i + 1] + 0.114 * rgb_bytes[i + 2]
+    return acc / (total * 255.0)
+
+
 class HealthStateDetector:
     """Passive, EAC-safe survivor health-state classifier from HUD icon RGB crops.
 
     Evaluates normalized RGB samples from the left-side Survivor HUD portrait
-    status slot (never reads process memory). Uses 2-frame debounce (>= 180 ms)
-    so transient visual effects (Red Stain, flashlight blinds, Bloodlust) do not
-    trigger false chase starts or downs.
+    status slot (`SLOT1_PORTRAIT_RING_ROI` + `SLOT1_BLEED_BAR_ROI`, never reads
+    process memory). Uses 2-frame debounce (>= 180 ms) so transient visual
+    effects (Red Stain, flashlight blinds, Bloodlust) do not trigger false chase
+    starts or downs.
     """
 
     def __init__(self, debounce_sec: float = 0.18) -> None:
@@ -82,27 +130,51 @@ class HealthStateDetector:
         return self._stable
 
     @staticmethod
+    def classify_crops(
+        ring_rgb: bytes | bytearray | memoryview,
+        bleed_bar_rgb: bytes | bytearray | memoryview,
+    ) -> HealthState:
+        """Classify raw RGB24 bytes from Slot 1 portrait ring & bleed-out bar crops."""
+        ring_luma = mean_luma(ring_rgb)
+        if ring_luma < 0.015:
+            return "unknown"
+        ring_red = vivid_crimson_ratio(ring_rgb)
+        bleed_red = vivid_crimson_ratio(bleed_bar_rgb)
+        ring_white = bright_white_ratio(ring_rgb)
+        return HealthStateDetector.classify_rgb(
+            (ring_luma, ring_luma, ring_luma),
+            red_ratio=ring_red,
+            dying_bar_ratio=bleed_red,
+            crawl_white_ratio=ring_white,
+        )
+
+    @staticmethod
     def classify_rgb(
         mean_rgb: tuple[float, float, float],
         *,
         red_ratio: float = 0.0,
         dying_bar_ratio: float = 0.0,
+        crawl_white_ratio: float = 0.0,
     ) -> HealthState:
-        """Classify a HUD status crop into healthy / injured / dying / unknown.
+        """Classify a HUD status sample into healthy / injured / dying / unknown.
 
-        - Dying (downed): strong red bleed-out bar along bottom of portrait slot
-          (`dying_bar_ratio >= 0.32`) combined with elevated red dominance.
-        - Injured: crimson/blood overlay over portrait without dying bleed bar
-          (`red_ratio >= 0.20` and `r > g * 1.45` and `r > b * 1.45`).
-        - Healthy: neutral portrait luminance without crimson tint.
+        Thresholds calibrated against 1920x1080 Patch 10.3.0 DbD footage:
+        - Dying (downed): crimson bleed-out bar under survivor name
+          (`dying_bar_ratio >= 0.045`, real range `0.051..0.169`) confirmed by
+          either the white crawling icon (`crawl_white_ratio >= 0.008`, real
+          `0.014..0.015`) or strong bleed bar saturation (`>= 0.080`).
+        - Injured: vivid crimson blood halo around portrait (`red_ratio >= 0.060`,
+          real range `0.114..0.200`) with no bleed-out bar (`< 0.045`).
+        - Healthy: neutral portrait without crimson halo (real `0.000`, even over
+          a red locker background).
         """
         r, g, b = mean_rgb
-        if dying_bar_ratio >= 0.32 and (red_ratio >= 0.18 or r > max(g, b) * 1.25):
-            return "dying"
-        if red_ratio >= 0.20 and r >= 0.30 and r > g * 1.35 and r > b * 1.35:
-            return "injured"
-        if r < 0.02 and g < 0.02 and b < 0.02:
+        if r < 0.015 and g < 0.015 and b < 0.015 and red_ratio < 0.02 and dying_bar_ratio < 0.02:
             return "unknown"
+        if dying_bar_ratio >= 0.045 and (crawl_white_ratio >= 0.008 or dying_bar_ratio >= 0.080):
+            return "dying"
+        if red_ratio >= 0.060:
+            return "injured"
         return "healthy"
 
     def observe(

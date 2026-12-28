@@ -175,13 +175,39 @@ class DuelAndHudUpgradeTests(unittest.TestCase):
         self.assertEqual(ended[1].end_trigger, "auto_down")
         self.assertEqual(ended[1].chase_ms, 40000)
 
-        # RGB classifier sanity
-        self.assertEqual(HealthStateDetector.classify_rgb((0.45, 0.44, 0.42), red_ratio=0.04), "healthy")
-        self.assertEqual(HealthStateDetector.classify_rgb((0.72, 0.22, 0.20), red_ratio=0.35), "injured")
+        # RGB classifier sanity (calibrated against real 1920x1080 Patch 10.3.0 footage)
+        self.assertEqual(HealthStateDetector.classify_rgb((0.45, 0.44, 0.42), red_ratio=0.00), "healthy")
+        self.assertEqual(HealthStateDetector.classify_rgb((0.35, 0.35, 0.35), red_ratio=0.15), "injured")
         self.assertEqual(
-            HealthStateDetector.classify_rgb((0.68, 0.18, 0.18), red_ratio=0.30, dying_bar_ratio=0.45),
+            HealthStateDetector.classify_rgb(
+                (0.28, 0.28, 0.28), red_ratio=0.006, dying_bar_ratio=0.088, crawl_white_ratio=0.014
+            ),
             "dying",
         )
+
+    def test_calibrated_crop_classifier_and_red_locker_rejection(self):
+        from dbd_overlay.duel import bright_white_ratio, vivid_crimson_ratio
+
+        # 1. Healthy over a dark red locker background (R=115, G=35, B=32) must stay healthy
+        locker_ring = bytes([115, 35, 32] * 200)
+        neutral_bar = bytes([60, 58, 55] * 200)
+        self.assertEqual(vivid_crimson_ratio(locker_ring), 0.0)
+        self.assertEqual(HealthStateDetector.classify_crops(locker_ring, neutral_bar), "healthy")
+
+        # 2. Injured: ~15% vivid crimson portrait ring (#dc1e1e) with neutral bleed bar
+        injured_ring = bytes([220, 30, 30] * 30 + [80, 75, 72] * 170)
+        self.assertGreater(vivid_crimson_ratio(injured_ring), 0.10)
+        self.assertEqual(HealthStateDetector.classify_crops(injured_ring, neutral_bar), "injured")
+
+        # 3. Downed / Dying: white crawling icon in portrait (~1.5% crisp white) + crimson bleed bar (~9%)
+        dying_ring = bytes([245, 245, 245] * 4 + [40, 38, 38] * 196)
+        bleed_bar = bytes([210, 25, 25] * 18 + [35, 35, 35] * 182)
+        self.assertGreater(bright_white_ratio(dying_ring), 0.01)
+        self.assertEqual(HealthStateDetector.classify_crops(dying_ring, bleed_bar), "dying")
+
+        # 4. Pitch-black loading screen returns unknown (never triggers false transition)
+        black = bytes([2, 2, 2] * 200)
+        self.assertEqual(HealthStateDetector.classify_crops(black, black), "unknown")
 
     def test_hash_proof_file(self):
         with tempfile.TemporaryDirectory() as tmp:
