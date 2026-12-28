@@ -30,6 +30,7 @@ from .colors import parse_hex_color  # noqa: E402
 from .config import (  # noqa: E402
     BINDABLE_KEYS,
     Config,
+    INPUT_MODES,
     MAP_DISPLAY_MODES,
     REBINDABLE_SLOTS,
     normalize_key_bindings,
@@ -42,6 +43,7 @@ from .settings_canvas import (  # noqa: E402
     AUTO_START_LABELS,
     CANVAS_WIDTH,
     HEX_RE,
+    INPUT_MODE_LABELS,
     OVERLAY_ITEMS,
     OVERLAY_TOGGLE_FIELDS,
     PALETTE_LABELS,
@@ -100,6 +102,8 @@ class SettingsWindow:
         map_catalog: MapCatalog | None = None,
         map_state: MapCalloutState | None = None,
         on_map_action: Callable[[str], None] | None = None,
+        get_input_access_status: Callable[[], dict[str, object]] | None = None,
+        on_grant_input_access: Callable[[], tuple[bool, str]] | None = None,
     ) -> None:
         self.app = app
         self.config = config
@@ -117,6 +121,9 @@ class SettingsWindow:
         self.map_catalog = map_catalog
         self.map_state = map_state
         self.on_map_action = on_map_action
+        self._get_input_access_status = get_input_access_status
+        self._on_grant_input_access = on_grant_input_access
+        self._input_access_busy = False
         self._map_variant_indices: list[int] = [0]
         self._updating = False
         self._selected_item = "input"
@@ -157,7 +164,10 @@ class SettingsWindow:
 
     def present(self) -> None:
         if _layer_shell_usable():
-            Gtk4LayerShell.set_keyboard_mode(self.window, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            # ON_DEMAND avoids grabbing exclusive keyboard focus on niri/Wayland,
+            # preventing Gtk.DropDown popovers and Alt-Tab copy-paste lockups.
+            Gtk4LayerShell.set_keyboard_mode(self.window, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+        self._refresh_input_access_banner()
         self.refresh_map_preview()
         self.canvas.queue_draw()
         self.window.present()
@@ -165,6 +175,50 @@ class SettingsWindow:
         if not self._update_checked:
             self._update_checked = True
             self._start_update_check(manual=False)
+
+    def _refresh_input_access_banner(self) -> None:
+        if self._get_input_access_status is None:
+            self.input_access_bar.set_visible(False)
+            return
+        try:
+            info = self._get_input_access_status()
+        except Exception:
+            self.input_access_bar.set_visible(False)
+            return
+        if info.get("has_access", True):
+            self.input_access_bar.set_visible(False)
+            return
+        self.input_access_lbl.set_text(
+            "Input access not granted — enable Linux read access for keyboard, mouse, controller & hotkeys"
+        )
+        self.input_access_btn.set_label("Grant input access")
+        self.input_access_btn.set_sensitive(not self._input_access_busy)
+        self.input_access_bar.set_visible(True)
+
+    def _start_grant_input_access(self) -> None:
+        if self._input_access_busy or self._on_grant_input_access is None:
+            return
+        self._input_access_busy = True
+        self.input_access_btn.set_sensitive(False)
+        self.input_access_btn.set_label("Waiting for authorization…")
+
+        def _worker() -> None:
+            ok, msg = self._on_grant_input_access()
+            GLib.idle_add(self._on_grant_input_access_done, ok, msg)
+
+        threading.Thread(target=_worker, name="hud-grant-input", daemon=True).start()
+
+    def _on_grant_input_access_done(self, ok: bool, msg: str) -> bool:
+        self._input_access_busy = False
+        if ok:
+            self.status.set_text(msg)
+            self.input_access_bar.set_visible(False)
+        else:
+            self.input_access_lbl.set_text(msg)
+            self.input_access_btn.set_label("Grant input access")
+            self.input_access_btn.set_sensitive(True)
+            self.input_access_bar.set_visible(True)
+        return GLib.SOURCE_REMOVE
 
     def _start_update_check(self, *, manual: bool = False) -> None:
         if self._update_busy:
@@ -435,6 +489,28 @@ class SettingsWindow:
             " border-color: #ff334b;"
             " color: #f7f7f9;"
             "}"
+            ".et-input-banner {"
+            " background-color: #2b0d13;"
+            " border: 1px solid #ff334b;"
+            " border-radius: 0px;"
+            " padding: 7px 10px;"
+            "}"
+            "button.et-pill-accent {"
+            " min-height: 30px;"
+            " padding: 0 12px;"
+            " border-radius: 0px;"
+            " background-color: #ff334b;"
+            " background-image: none;"
+            " border: 1px solid #ff334b;"
+            " color: #0b0b0d;"
+            " font-size: 12px;"
+            " font-weight: 700;"
+            "}"
+            "button.et-pill-accent:hover {"
+            " background-color: #ff4d62;"
+            " border-color: #ff4d62;"
+            " color: #0b0b0d;"
+            "}"
             "button.et-close {"
             " min-width: 32px; min-height: 32px; padding: 0;"
             " border-radius: 0px;"
@@ -672,6 +748,24 @@ class SettingsWindow:
         self.update_apply_btn.connect("clicked", lambda _btn: self._start_one_click_update())
         self.update_bar.append(self.update_apply_btn)
         head_box.append(self.update_bar)
+
+        self.input_access_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.input_access_bar.add_css_class("et-input-banner")
+        self.input_access_bar.set_visible(False)
+        self.input_access_lbl = Gtk.Label(
+            label="Input access not granted — enable Linux read access for keyboard, mouse, controller & hotkeys",
+            xalign=0,
+        )
+        self.input_access_lbl.add_css_class("et-body")
+        self.input_access_lbl.set_hexpand(True)
+        self.input_access_lbl.set_wrap(True)
+        self.input_access_bar.append(self.input_access_lbl)
+        self.input_access_btn = Gtk.Button(label="Grant input access")
+        self.input_access_btn.add_css_class("et-pill-accent")
+        self.input_access_btn.set_valign(Gtk.Align.CENTER)
+        self.input_access_btn.connect("clicked", lambda _btn: self._start_grant_input_access())
+        self.input_access_bar.append(self.input_access_btn)
+        head_box.append(self.input_access_bar)
         outer.append(head_box)
 
         # Flush edge-to-edge Space-Board stack
@@ -944,7 +1038,17 @@ class SettingsWindow:
         scroll, box = self._wrap_tab()
 
         style_space, style_card = self._space("Input HUD & surface")
-        style_card.append(self._switch_row("Show Keyboard & Mouse input overlay", "show_input"))
+        style_card.append(self._switch_row("Show input overlay", "show_input"))
+
+        layout_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        layout_lbl = Gtk.Label(label="Input layout", xalign=0)
+        layout_lbl.add_css_class("et-body")
+        layout_lbl.set_hexpand(True)
+        self.input_mode_dropdown = Gtk.DropDown.new_from_strings(list(INPUT_MODE_LABELS))
+        self.input_mode_dropdown.connect("notify::selected", self._on_input_mode_changed)
+        layout_row.append(layout_lbl)
+        layout_row.append(self.input_mode_dropdown)
+        style_card.append(layout_row)
 
         swatch_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for index, color in enumerate(SWATCHES):
@@ -989,7 +1093,17 @@ class SettingsWindow:
             row = self._switch_row(title_txt, field)
             row.set_hexpand(True)
             toggles_grid.attach(row, idx % 2, idx // 2, 1, 1)
+        self._kbm_toggles_grid = toggles_grid
         style_card.append(toggles_grid)
+
+        self._controller_hint_lbl = Gtk.Label(
+            label="Passive controller overlay — supports Xbox, PlayStation DualSense/DualShock & Steam Input gamepads via evdev.",
+            xalign=0,
+        )
+        self._controller_hint_lbl.add_css_class("et-muted")
+        self._controller_hint_lbl.set_wrap(True)
+        self._controller_hint_lbl.set_visible(False)
+        style_card.append(self._controller_hint_lbl)
         box.append(style_space)
 
         reset_binds_btn = Gtk.Button(label="Reset binds")
@@ -1024,6 +1138,7 @@ class SettingsWindow:
             row_box.append(dd)
             binds_grid.attach(row_box, idx % 2, idx // 2, 1, 1)
         binds_card.append(binds_grid)
+        self._kbm_binds_space = binds_space
         box.append(binds_space)
 
         chase_space, chase_card = self._space("Chase stopwatch")
@@ -1613,6 +1728,14 @@ class SettingsWindow:
             )
             self.auto_start_dropdown.set_selected(mode_idx)
 
+            input_mode_idx = (
+                INPUT_MODES.index(self.config.input_mode)
+                if self.config.input_mode in INPUT_MODES
+                else 0
+            )
+            self.input_mode_dropdown.set_selected(input_mode_idx)
+            self._sync_input_mode_ui()
+
             for field, dropdown in self._hotkey_dropdowns.items():
                 val = getattr(self.config, field)
                 dropdown.set_selected(F_KEYS.index(val) if val in F_KEYS else 0)
@@ -1636,6 +1759,22 @@ class SettingsWindow:
         finally:
             self._updating = False
         self.canvas.queue_draw()
+
+    def _sync_input_mode_ui(self) -> None:
+        is_kbm = self.config.input_mode == "kbm"
+        self._kbm_toggles_grid.set_visible(is_kbm)
+        self._kbm_binds_space.set_visible(is_kbm)
+        self._controller_hint_lbl.set_visible(not is_kbm)
+
+    def _on_input_mode_changed(self, dropdown: Gtk.DropDown, _param) -> None:
+        if self._updating:
+            return
+        selected = dropdown.get_selected()
+        if 0 <= selected < len(INPUT_MODES):
+            self.config.input_mode = INPUT_MODES[selected]
+            self._sync_input_mode_ui()
+            self.canvas.queue_draw()
+            self.on_change("input_mode")
 
     def _on_keybind_changed(self, dropdown: Gtk.DropDown, _param, slot: str) -> None:
         if self._updating:
@@ -2028,6 +2167,7 @@ class SettingsWindow:
             "accent",
             "font",
             "show_input",
+            "input_mode",
             "show_numbers",
             "show_extra_keys",
             "show_mouse",
@@ -2036,6 +2176,7 @@ class SettingsWindow:
             "show_scroll",
             "mouse_device",
             "keyboard_device",
+            "controller_device",
             "show_history",
             "history_anchor",
             "history_scale",

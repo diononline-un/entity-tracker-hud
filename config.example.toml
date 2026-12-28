@@ -21,6 +21,7 @@ accent = "#ff334b"
 font = "Sans"
 
 show_input = true
+input_mode = "kbm" # "kbm", "xbox", or "playstation"
 show_numbers = true
 show_extra_keys = true # Q, R, CTRL, ALT for full DbD Killer + Survivor bindings
 show_mouse = true
@@ -82,3 +83,4 @@ map_custom_variants = true
 # Optional device filters, matched against the evdev device name
 # keyboard_device = "Keychron"
 # mouse_device = "YJX"
+# controller_device = "Xbox"

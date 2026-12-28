@@ -224,6 +224,128 @@ def decode_win_raw_mouse(
     return out
 
 
+XINPUT_BUTTON_MASKS: tuple[tuple[int, str], ...] = (
+    (0x0001, "DPAD_UP"),
+    (0x0002, "DPAD_DOWN"),
+    (0x0004, "DPAD_LEFT"),
+    (0x0008, "DPAD_RIGHT"),
+    (0x0010, "START"),
+    (0x0020, "BACK"),
+    (0x0040, "L3"),
+    (0x0080, "R3"),
+    (0x0100, "LB"),
+    (0x0200, "RB"),
+    (0x1000, "SOUTH"),
+    (0x2000, "EAST"),
+    (0x4000, "WEST"),
+    (0x8000, "NORTH"),
+)
+
+
+def decode_xinput_state(
+    w_buttons: int,
+    b_left_trigger: int,
+    b_right_trigger: int,
+    s_thumb_lx: int,
+    s_thumb_ly: int,
+    s_thumb_rx: int,
+    s_thumb_ry: int,
+) -> tuple[frozenset[str], dict[str, float]]:
+    """Decode Win32 XINPUT_GAMEPAD fields into normalized button set and axis dict.
+
+    XInput reports +Y as up on thumbsticks; negate Y so screen/HUD coordinates use +Y down.
+    """
+    buttons = frozenset(name for mask, name in XINPUT_BUTTON_MASKS if w_buttons & mask)
+
+    def _stick(val: int) -> float:
+        return max(-1.0, min(1.0, float(val) / 32767.0))
+
+    axes = {
+        "LX": _stick(s_thumb_lx),
+        "LY": _stick(-s_thumb_ly),
+        "RX": _stick(s_thumb_rx),
+        "RY": _stick(-s_thumb_ry),
+        "LT": max(0.0, min(1.0, float(b_left_trigger) / 255.0)),
+        "RT": max(0.0, min(1.0, float(b_right_trigger) / 255.0)),
+    }
+    return buttons, axes
+
+
+def decode_winmm_joy_state(
+    dw_buttons: int,
+    dw_pov: int,
+    x_pos: int,
+    y_pos: int,
+    z_pos: int,
+    r_pos: int,
+    u_pos: int = 0,
+    v_pos: int = 0,
+    *,
+    is_sony: bool = True,
+) -> tuple[frozenset[str], dict[str, float]]:
+    """Decode passive Win32 winmm joyGetPosEx state (DirectInput DualSense/DS4 fallback)."""
+    btn_map = (
+        (
+            (0x0001, "WEST"),
+            (0x0002, "SOUTH"),
+            (0x0004, "EAST"),
+            (0x0008, "NORTH"),
+            (0x0010, "LB"),
+            (0x0020, "RB"),
+            (0x0040, "LT"),
+            (0x0080, "RT"),
+            (0x0100, "BACK"),
+            (0x0200, "START"),
+            (0x0400, "L3"),
+            (0x0800, "R3"),
+        )
+        if is_sony
+        else (
+            (0x0001, "SOUTH"),
+            (0x0002, "EAST"),
+            (0x0004, "WEST"),
+            (0x0008, "NORTH"),
+            (0x0010, "LB"),
+            (0x0020, "RB"),
+            (0x0040, "BACK"),
+            (0x0080, "START"),
+            (0x0100, "L3"),
+            (0x0200, "R3"),
+        )
+    )
+    pressed = {name for mask, name in btn_map if dw_buttons & mask}
+
+    if 0 <= dw_pov < 36000:
+        if dw_pov in (31500, 0, 4500) or dw_pov <= 4500 or dw_pov >= 31500:
+            pressed.add("DPAD_UP")
+        if 4500 <= dw_pov <= 13500:
+            pressed.add("DPAD_RIGHT")
+        if 13500 <= dw_pov <= 22500:
+            pressed.add("DPAD_DOWN")
+        if 22500 <= dw_pov <= 31500:
+            pressed.add("DPAD_LEFT")
+
+    def _norm(val: int) -> float:
+        return max(-1.0, min(1.0, (float(val) - 32767.5) / 32767.5))
+
+    lt_val = max(0.0, min(1.0, float(u_pos) / 65535.0)) if is_sony else 0.0
+    rt_val = max(0.0, min(1.0, float(v_pos) / 65535.0)) if is_sony else 0.0
+    if "LT" in pressed and lt_val < 0.1:
+        lt_val = 1.0
+    if "RT" in pressed and rt_val < 0.1:
+        rt_val = 1.0
+
+    axes = {
+        "LX": _norm(x_pos),
+        "LY": _norm(y_pos),
+        "RX": _norm(z_pos),
+        "RY": _norm(r_pos),
+        "LT": lt_val,
+        "RT": rt_val,
+    }
+    return frozenset(pressed), axes
+
+
 _DPI_ENABLED = False
 
 
@@ -942,3 +1064,215 @@ class WinAudioAutoMonitor:
                 comtypes.CoUninitialize()
             except Exception:
                 pass
+
+
+class WinGamepadPoller(threading.Thread):
+    """Passive Windows controller poller using XInputGetState with winmm joyGetPosEx fallback."""
+
+    def __init__(self, events, *, poll_hz: float = 60.0) -> None:
+        super().__init__(name="win-gamepad-poller", daemon=True)
+        self.events = events
+        self._interval = max(0.008, 1.0 / max(15.0, float(poll_hz)))
+        self._stop = threading.Event()
+        self._prev_buttons: frozenset[str] = frozenset()
+        self._prev_axes: dict[str, float] = {
+            "LX": 0.0,
+            "LY": 0.0,
+            "RX": 0.0,
+            "RY": 0.0,
+            "LT": 0.0,
+            "RT": 0.0,
+        }
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _emit_snapshot(self, source: str, buttons: frozenset[str], axes: dict[str, float]) -> None:
+        for btn in buttons - self._prev_buttons:
+            self.events.put((source, ("gp_btn", btn, True)))
+        for btn in self._prev_buttons - buttons:
+            self.events.put((source, ("gp_btn", btn, False)))
+        self._prev_buttons = buttons
+
+        for axis, val in axes.items():
+            prev = self._prev_axes.get(axis, 0.0)
+            if abs(val - prev) > 0.012 or (val == 0.0 and prev != 0.0):
+                self._prev_axes[axis] = val
+                self.events.put((source, ("gp_axis", axis, val)))
+
+    def _clear_active(self, source: str) -> None:
+        if self._prev_buttons or any(abs(v) > 1e-4 for v in self._prev_axes.values()):
+            self._emit_snapshot(
+                source,
+                frozenset(),
+                {"LX": 0.0, "LY": 0.0, "RX": 0.0, "RY": 0.0, "LT": 0.0, "RT": 0.0},
+            )
+
+    @staticmethod
+    def _load_xinput():
+        for dll in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+            try:
+                return ctypes.WinDLL(dll)
+            except OSError:
+                continue
+        return None
+
+    def run(self) -> None:
+        if sys.platform != "win32":
+            return
+
+        class XINPUT_GAMEPAD(ctypes.Structure):
+            _fields_ = [
+                ("wButtons", ctypes.c_ushort),
+                ("bLeftTrigger", ctypes.c_ubyte),
+                ("bRightTrigger", ctypes.c_ubyte),
+                ("sThumbLX", ctypes.c_short),
+                ("sThumbLY", ctypes.c_short),
+                ("sThumbRX", ctypes.c_short),
+                ("sThumbRY", ctypes.c_short),
+            ]
+
+        class XINPUT_STATE(ctypes.Structure):
+            _fields_ = [
+                ("dwPacketNumber", ctypes.c_uint32),
+                ("Gamepad", XINPUT_GAMEPAD),
+            ]
+
+        class JOYINFOEX(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("dwFlags", ctypes.c_uint32),
+                ("dwXpos", ctypes.c_uint32),
+                ("dwYpos", ctypes.c_uint32),
+                ("dwZpos", ctypes.c_uint32),
+                ("dwRpos", ctypes.c_uint32),
+                ("dwUpos", ctypes.c_uint32),
+                ("dwVpos", ctypes.c_uint32),
+                ("dwButtons", ctypes.c_uint32),
+                ("dwButtonNumber", ctypes.c_uint32),
+                ("dwPOV", ctypes.c_uint32),
+                ("dwReserved1", ctypes.c_uint32),
+                ("dwReserved2", ctypes.c_uint32),
+            ]
+
+        class JOYCAPSW(ctypes.Structure):
+            _fields_ = [
+                ("wMid", ctypes.c_ushort),
+                ("wPid", ctypes.c_ushort),
+                ("szPname", ctypes.c_wchar * 32),
+                ("wXmin", ctypes.c_uint32),
+                ("wXmax", ctypes.c_uint32),
+                ("wYmin", ctypes.c_uint32),
+                ("wYmax", ctypes.c_uint32),
+                ("wZmin", ctypes.c_uint32),
+                ("wZmax", ctypes.c_uint32),
+                ("wNumButtons", ctypes.c_uint32),
+                ("wPeriodMin", ctypes.c_uint32),
+                ("wPeriodMax", ctypes.c_uint32),
+                ("wRmin", ctypes.c_uint32),
+                ("wRmax", ctypes.c_uint32),
+                ("wUmin", ctypes.c_uint32),
+                ("wUmax", ctypes.c_uint32),
+                ("wVmin", ctypes.c_uint32),
+                ("wVmax", ctypes.c_uint32),
+                ("wCaps", ctypes.c_uint32),
+                ("wMaxAxes", ctypes.c_uint32),
+                ("wNumAxes", ctypes.c_uint32),
+                ("wMaxButtons", ctypes.c_uint32),
+                ("szRegKey", ctypes.c_wchar * 32),
+                ("szOEMVxD", ctypes.c_wchar * 260),
+            ]
+
+        xinput = self._load_xinput()
+        try:
+            winmm = ctypes.WinDLL("winmm.dll")
+        except OSError:
+            winmm = None
+
+        source = "win-gamepad"
+        active_xslot: int | None = None
+        joy_sony_cache: dict[int, bool] = {}
+        JOY_RETURNALL = 0x000000FF
+
+        while not self._stop.is_set():
+            found = False
+
+            # 1. XInput (Xbox 360/One/Series, Steam Input, DS4Windows, 8BitDo XInput)
+            if xinput is not None:
+                slots = (
+                    (active_xslot,) + tuple(i for i in range(4) if i != active_xslot)
+                    if active_xslot is not None
+                    else (0, 1, 2, 3)
+                )
+                xstate = XINPUT_STATE()
+                for slot in slots:
+                    try:
+                        res = xinput.XInputGetState(slot, ctypes.byref(xstate))
+                    except Exception:
+                        res = 1
+                    if res == 0:
+                        active_xslot = slot
+                        gp = xstate.Gamepad
+                        btns, axes = decode_xinput_state(
+                            gp.wButtons,
+                            gp.bLeftTrigger,
+                            gp.bRightTrigger,
+                            gp.sThumbLX,
+                            gp.sThumbLY,
+                            gp.sThumbRX,
+                            gp.sThumbRY,
+                        )
+                        self._emit_snapshot(source, btns, axes)
+                        found = True
+                        break
+                if not found:
+                    active_xslot = None
+
+            # 2. Passive winmm joyGetPosEx fallback (native USB/BT DualSense & DualShock 4)
+            if not found and winmm is not None:
+                ji = JOYINFOEX()
+                ji.dwSize = ctypes.sizeof(JOYINFOEX)
+                ji.dwFlags = JOY_RETURNALL
+                for jid in range(4):
+                    try:
+                        res = winmm.joyGetPosEx(jid, ctypes.byref(ji))
+                    except Exception:
+                        res = 1
+                    if res == 0:
+                        if jid not in joy_sony_cache:
+                            caps = JOYCAPSW()
+                            is_sony = True
+                            try:
+                                if winmm.joyGetDevCapsW(jid, ctypes.byref(caps), ctypes.sizeof(JOYCAPSW)) == 0:
+                                    name_low = caps.szPname.lower()
+                                    is_sony = (
+                                        caps.wMid == 0x054C
+                                        or "wireless controller" in name_low
+                                        or "dualsense" in name_low
+                                        or "dualshock" in name_low
+                                        or "sony" in name_low
+                                    )
+                            except Exception:
+                                pass
+                            joy_sony_cache[jid] = is_sony
+                        btns, axes = decode_winmm_joy_state(
+                            ji.dwButtons,
+                            ji.dwPOV,
+                            ji.dwXpos,
+                            ji.dwYpos,
+                            ji.dwZpos,
+                            ji.dwRpos,
+                            ji.dwUpos,
+                            ji.dwVpos,
+                            is_sony=joy_sony_cache[jid],
+                        )
+                        self._emit_snapshot(source, btns, axes)
+                        found = True
+                        break
+
+            if not found:
+                self._clear_active(source)
+                self._stop.wait(0.45)
+            else:
+                self._stop.wait(self._interval)
+

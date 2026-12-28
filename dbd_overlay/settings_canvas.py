@@ -64,6 +64,12 @@ MAP_DISPLAY_LABELS: tuple[str, ...] = (
     "Minimal (Schematic only)",
 )
 
+INPUT_MODE_LABELS: tuple[str, ...] = (
+    "Keyboard & Mouse",
+    "Xbox Controller",
+    "PlayStation Controller",
+)
+
 TAB_DEFS: tuple[tuple[str, str], ...] = (
     ("layout", "Layout"),
     ("recording", "Recording"),
@@ -504,7 +510,12 @@ def draw_monitor_canvas(
             cr.set_source_rgba(*rgb, 0.98)
             cr.fill()
 
-        tag = label_text if enabled else f"{label_text} · off"
+        if item_id == "input":
+            mode = getattr(config, "input_mode", "kbm")
+            shown_lbl = "Xbox" if mode == "xbox" else ("PS" if mode == "playstation" else label_text)
+        else:
+            shown_lbl = label_text
+        tag = shown_lbl if enabled else f"{shown_lbl} · off"
         fg_alpha = 0.98 if (enabled or selected) else 0.50
         _draw_layout_text(
             cr,

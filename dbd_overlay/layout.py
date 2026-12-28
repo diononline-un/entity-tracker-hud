@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .history import HistoryCell
+
+if TYPE_CHECKING:
+    from .config import Config
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,25 @@ class Layout:
     mouse_sides: dict[str, Rect]
     compass_center: tuple[float, float]
     compass_radius: float
+    close_button: Rect
+
+
+@dataclass(frozen=True)
+class GamepadLayout:
+    style: str
+    scale: float
+    card_width: float
+    card_height: float
+    window_width: float
+    window_height: float
+    shoulders: dict[str, Rect]
+    center_buttons: dict[str, Rect]
+    face_buttons: dict[str, Rect]
+    dpad: dict[str, Rect]
+    dpad_center: Rect
+    left_stick: Rect
+    right_stick: Rect
+    touchpad: Rect | None
     close_button: Rect
 
 
@@ -250,6 +273,115 @@ def build_layout(
         compass_center=compass_center,
         compass_radius=compass_radius,
         close_button=close_button,
+    )
+
+
+def build_gamepad_layout(
+    style: str = "xbox",
+    scale: float = 1.0,
+) -> GamepadLayout:
+    """Build a compact 0 px Obsidian controller overlay for Xbox or PlayStation."""
+    norm_style = "playstation" if str(style).strip().lower() == "playstation" else "xbox"
+    card_width = 228.0
+    card_height = 118.0
+
+    shoulders = {
+        "LT": Rect(22.0, 10.0, 30.0, 15.0),
+        "LB": Rect(55.0, 10.0, 29.0, 15.0),
+        "RB": Rect(144.0, 10.0, 29.0, 15.0),
+        "RT": Rect(176.0, 10.0, 30.0, 15.0),
+    }
+    center_buttons = {
+        "BACK": Rect(96.0, 12.0, 15.0, 11.0),
+        "START": Rect(117.0, 12.0, 15.0, 11.0),
+    }
+
+    # Right-side face button diamond (centered at x=188, y=56; 15x15 tiles, 1.5px seams)
+    face_buttons = {
+        "NORTH": Rect(180.5, 32.0, 15.0, 15.0),
+        "SOUTH": Rect(180.5, 65.0, 15.0, 15.0),
+        "WEST": Rect(164.0, 48.5, 15.0, 15.0),
+        "EAST": Rect(197.0, 48.5, 15.0, 15.0),
+    }
+
+    if norm_style == "playstation":
+        # Symmetric DualSense / DualShock layout: upper-left D-Pad + lower center-paired sticks
+        arm = 14.0
+        dcx, dcy = 33.0, 49.0
+        dpad_center = Rect(dcx, dcy, arm, arm)
+        dpad = {
+            "DPAD_UP": Rect(dcx, dcy - arm, arm, arm),
+            "DPAD_DOWN": Rect(dcx, dcy + arm, arm, arm),
+            "DPAD_LEFT": Rect(dcx - arm, dcy, arm, arm),
+            "DPAD_RIGHT": Rect(dcx + arm, dcy, arm, arm),
+        }
+        left_stick = Rect(70.0, 69.0, 36.0, 36.0)
+        right_stick = Rect(122.0, 69.0, 36.0, 36.0)
+        touchpad: Rect | None = Rect(92.0, 34.0, 44.0, 21.0)
+    else:
+        # Iconic asymmetric Xbox layout: upper-left stick, lower-left D-Pad, lower-right stick
+        left_stick = Rect(16.0, 35.0, 36.0, 36.0)
+        arm = 13.0
+        dcx, dcy = 73.0, 80.0
+        dpad_center = Rect(dcx, dcy, arm, arm)
+        dpad = {
+            "DPAD_UP": Rect(dcx, dcy - arm, arm, arm),
+            "DPAD_DOWN": Rect(dcx, dcy + arm, arm, arm),
+            "DPAD_LEFT": Rect(dcx - arm, dcy, arm, arm),
+            "DPAD_RIGHT": Rect(dcx + arm, dcy, arm, arm),
+        }
+        right_stick = Rect(126.0, 69.0, 36.0, 36.0)
+        touchpad = None
+
+    close_button = Rect(card_width - 16.0, 5.0, 11.0, 11.0)
+
+    if scale != 1.0:
+        def scaled(rect: Rect) -> Rect:
+            return Rect(rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale)
+
+        shoulders = {k: scaled(r) for k, r in shoulders.items()}
+        center_buttons = {k: scaled(r) for k, r in center_buttons.items()}
+        face_buttons = {k: scaled(r) for k, r in face_buttons.items()}
+        dpad = {k: scaled(r) for k, r in dpad.items()}
+        dpad_center = scaled(dpad_center)
+        left_stick = scaled(left_stick)
+        right_stick = scaled(right_stick)
+        if touchpad is not None:
+            touchpad = scaled(touchpad)
+        close_button = scaled(close_button)
+        card_width *= scale
+        card_height *= scale
+
+    return GamepadLayout(
+        style=norm_style,
+        scale=scale,
+        card_width=card_width,
+        card_height=card_height,
+        window_width=card_width + SHADOW * 2 * scale,
+        window_height=card_height + SHADOW * 2 * scale,
+        shoulders=shoulders,
+        center_buttons=center_buttons,
+        face_buttons=face_buttons,
+        dpad=dpad,
+        dpad_center=dpad_center,
+        left_stick=left_stick,
+        right_stick=right_stick,
+        touchpad=touchpad,
+        close_button=close_button,
+    )
+
+
+def build_input_layout(config: Config, scale: float = 1.0) -> Layout | GamepadLayout:
+    mode = getattr(config, "input_mode", "kbm")
+    if mode in ("xbox", "playstation"):
+        return build_gamepad_layout(style=mode, scale=scale)
+    return build_layout(
+        scale=scale,
+        show_numbers=config.show_numbers,
+        show_mouse=config.show_mouse,
+        show_m4=config.show_m4,
+        show_m5=config.show_m5,
+        show_extra_keys=config.show_extra_keys,
     )
 
 

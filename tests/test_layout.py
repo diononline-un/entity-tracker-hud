@@ -146,6 +146,48 @@ class LayoutTests(unittest.TestCase):
             self.assertLessEqual(rect.x + rect.w, with_picker.card_width + 1e-6)
             self.assertLessEqual(rect.y + rect.h, with_picker.card_height + 1e-6)
 
+    def test_gamepad_xbox_and_playstation_layouts_fit_and_avoid_close_overlap(self):
+        from dbd_overlay.config import Config
+        from dbd_overlay.layout import GamepadLayout, Layout, build_gamepad_layout, build_input_layout
+
+        for style in ("xbox", "playstation"):
+            lay = build_gamepad_layout(style=style, scale=1.25)
+            self.assertEqual(lay.style, style)
+            if style == "playstation":
+                self.assertIsNotNone(lay.touchpad)
+                # Symmetric lower sticks share the same Y on PlayStation
+                self.assertAlmostEqual(lay.left_stick.y, lay.right_stick.y)
+            else:
+                self.assertIsNone(lay.touchpad)
+                # Asymmetric Xbox puts left stick higher than right stick
+                self.assertLess(lay.left_stick.y, lay.right_stick.y)
+
+            all_rects = [
+                *lay.shoulders.values(),
+                *lay.center_buttons.values(),
+                *lay.face_buttons.values(),
+                *lay.dpad.values(),
+                lay.dpad_center,
+                lay.left_stick,
+                lay.right_stick,
+                lay.close_button,
+            ]
+            if lay.touchpad is not None:
+                all_rects.append(lay.touchpad)
+            for rect in all_rects:
+                self.assertGreaterEqual(rect.x, 0.0)
+                self.assertGreaterEqual(rect.y, 0.0)
+                self.assertLessEqual(rect.x + rect.w, lay.card_width + 1e-6)
+                self.assertLessEqual(rect.y + rect.h, lay.card_height + 1e-6)
+
+            # RT must stay completely clear of the top-right × close button
+            rt = lay.shoulders["RT"]
+            self.assertLess(rt.x + rt.w, lay.close_button.x)
+
+        self.assertIsInstance(build_input_layout(Config(input_mode="kbm")), Layout)
+        self.assertIsInstance(build_input_layout(Config(input_mode="xbox")), GamepadLayout)
+        self.assertIsInstance(build_input_layout(Config(input_mode="playstation")), GamepadLayout)
+
 
 if __name__ == "__main__":
     unittest.main()

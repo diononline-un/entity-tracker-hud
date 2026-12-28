@@ -443,15 +443,114 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                     map_state=ms,
                     on_map_action=lambda _a: None,
                 )
-                for tab_id in ("layout", "recording", "input", "history", "callouts"):
+                for tab_id in ("layout", "recording", "input_chase", "history", "maps"):
                     win.select_tab(tab_id)
                 win._on_switch_changed("show_input", False)
                 win.sync_toggles_from_config()
                 self.assertFalse(cfg.show_input)
                 self.assertIn("show_input", changed)
+                win._on_input_mode_changed(1)
+                self.assertEqual(cfg.input_mode, "xbox")
+                win._on_input_mode_changed(2)
+                self.assertEqual(cfg.input_mode, "playstation")
+                win._reset()
+                self.assertEqual(cfg.input_mode, "kbm")
                 win.destroy()
             finally:
                 tk_root.destroy()
+
+    def test_gamepad_pure_cairo_renders_xinput_winmm_and_linux_input_access(self):
+        from dbd_overlay.layout import build_gamepad_layout
+        from dbd_overlay.platform_linux import (
+            INPUT_UDEV_RULE_CONTENT,
+            check_input_access,
+            run_linux_doctor,
+        )
+        from dbd_overlay.platform_windows import decode_winmm_joy_state, decode_xinput_state
+
+        # 1. Pure-Cairo fallback renders both Xbox and PlayStation layouts (idle & active + partial analog trigger)
+        prev = render_mod.FORCE_CAIRO_TEXT_FALLBACK
+        render_mod.FORCE_CAIRO_TEXT_FALLBACK = True
+        try:
+            for style in ("xbox", "playstation"):
+                cfg = Config(input_mode=style, panel_alpha=0.8)
+                st = OverlayState()
+                st.set_gamepad_stick("L", 0.65, -0.5)
+                st.set_gamepad_stick("R", -0.35, 0.8)
+                st.set_gamepad_axis("LT", 0.72)
+                st.set_gamepad_axis("RT", 0.35)
+                st.press_gamepad_button("SOUTH", source=1)
+                st.press_gamepad_button("DPAD_LEFT", source=1)
+                st.press_gamepad_button("L3", source=1)
+                lay = build_gamepad_layout(style=style, scale=1.0)
+                rend = OverlayRenderer(st, cfg, lay, 1.0)
+                rend.tick(1.0)
+                self.assertAlmostEqual(rend._rt_anim, 0.35, places=2)
+                self.assertGreater(
+                    _render_nonzero_bytes(rend, lay.window_width, lay.window_height),
+                    1200,
+                )
+        finally:
+            render_mod.FORCE_CAIRO_TEXT_FALLBACK = prev
+
+        # 2. XInput decoder maps buttons, triggers, and negates thumbstick Y (+Y up -> -Y HUD)
+        btns, axes = decode_xinput_state(
+            0x1000 | 0x0200 | 0x0001 | 0x0040,  # SOUTH + RB + DPAD_UP + L3
+            128,
+            255,
+            16384,
+            32767,  # full UP in XInput -> -1.0 in HUD
+            -32767,
+            -16384,
+        )
+        self.assertEqual(btns, frozenset({"SOUTH", "RB", "DPAD_UP", "L3"}))
+        self.assertAlmostEqual(axes["LT"], 128 / 255.0, places=3)
+        self.assertAlmostEqual(axes["RT"], 1.0, places=3)
+        self.assertAlmostEqual(axes["LX"], 0.5, places=2)
+        self.assertAlmostEqual(axes["LY"], -1.0, places=2)
+        self.assertAlmostEqual(axes["RX"], -1.0, places=2)
+        self.assertAlmostEqual(axes["RY"], 0.5, places=2)
+
+        # 3. DirectInput winmm Sony DualSense/DS4 fallback decoder
+        ps_btns, ps_axes = decode_winmm_joy_state(
+            0x0002 | 0x0008 | 0x0010,  # SOUTH (Cross) + NORTH (Triangle) + LB (L1)
+            27000,  # POV Left
+            65535,
+            0,
+            32768,
+            32768,
+            32768,
+            65535,
+            is_sony=True,
+        )
+        self.assertEqual(ps_btns, frozenset({"SOUTH", "NORTH", "LB", "DPAD_LEFT"}))
+        self.assertAlmostEqual(ps_axes["LX"], 1.0, places=2)
+        self.assertAlmostEqual(ps_axes["LY"], -1.0, places=2)
+        self.assertAlmostEqual(ps_axes["LT"], 0.5, places=2)
+        self.assertAlmostEqual(ps_axes["RT"], 1.0, places=2)
+
+        # 4. Linux passive udev rule covers keyboard, mouse, key, and joystick with TAG+="uaccess"
+        for required in (
+            'ENV{ID_INPUT_KEYBOARD}=="1"',
+            'ENV{ID_INPUT_MOUSE}=="1"',
+            'ENV{ID_INPUT_KEY}=="1"',
+            'ENV{ID_INPUT_JOYSTICK}=="1"',
+            'TAG+="uaccess"',
+        ):
+            self.assertIn(required, INPUT_UDEV_RULE_CONTENT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dev = Path(tmp)
+            ev0 = fake_dev / "event0"
+            ev0.write_text("", encoding="utf-8")
+            ev0.chmod(0o444)
+            ok_info = check_input_access(dev_input_dir=fake_dev)
+            self.assertTrue(ok_info["has_access"])
+            self.assertEqual(ok_info["readable_nodes"], 1)
+
+        doctor = run_linux_doctor()
+        self.assertGreaterEqual(len(doctor), 6)
+        self.assertTrue(all(isinstance(lbl, str) and isinstance(ok, bool) for lbl, ok, _ in doctor))
 
 
 if __name__ == "__main__":

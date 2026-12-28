@@ -56,6 +56,16 @@ class CapsTests(unittest.TestCase):
 
         self.assertGreater(pointer_score("YJX-CHIP USB Receiver Mouse", receiver), pointer_score("Keychron Keychron V5 Mouse", keychron))
 
+    def test_gamepad_detection(self):
+        from dbd_overlay.devices import is_gamepad_caps
+
+        pad = {
+            ecodes.EV_KEY: [ecodes.BTN_SOUTH, ecodes.BTN_EAST, ecodes.BTN_NORTH, ecodes.BTN_WEST],
+            ecodes.EV_ABS: [ecodes.ABS_X, ecodes.ABS_Y, ecodes.ABS_RX, ecodes.ABS_RY],
+        }
+        self.assertTrue(is_gamepad_caps(pad))
+        self.assertFalse(is_gamepad_caps({ecodes.EV_KEY: [ecodes.KEY_W], ecodes.EV_ABS: []}))
+
 
 if __name__ == "__main__":
     unittest.main()

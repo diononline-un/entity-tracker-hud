@@ -816,3 +816,272 @@ class LinuxTrayIcon:
             self._on_toggle_overlay("show_recording")
         elif item_id == 9:
             self._on_quit()
+
+
+INPUT_UDEV_RULE_PATH = Path("/etc/udev/rules.d/99-entity-tracker-hud-input.rules")
+INPUT_UDEV_RULE_CONTENT = (
+    "# Entity Tracker HUD — passive read-only desktop seat access for keyboard, mouse, and controllers\n"
+    'KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"\n'
+    'KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"\n'
+    'KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEY}=="1", TAG+="uaccess"\n'
+    'KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"\n'
+)
+
+
+def _user_in_input_group() -> bool:
+    try:
+        import grp
+
+        gid = grp.getgrnam("input").gr_gid
+        return gid in os.getgroups()
+    except (ImportError, KeyError, OSError):
+        return False
+
+
+def check_input_access(dev_input_dir: Path | None = None) -> dict[str, object]:
+    """Inspect whether passive /dev/input/event* reading is currently permitted."""
+    root = dev_input_dir or Path("/dev/input")
+    total_nodes = 0
+    readable_nodes = 0
+    if root.is_dir():
+        try:
+            for entry in sorted(root.iterdir()):
+                if not entry.name.startswith("event"):
+                    continue
+                total_nodes += 1
+                if os.access(entry, os.R_OK):
+                    readable_nodes += 1
+        except OSError:
+            pass
+
+    keyboards = 0
+    pointers = 0
+    gamepads = 0
+    if dev_input_dir is None and readable_nodes > 0:
+        try:
+            from .devices import discover_devices
+
+            sel, _inv = discover_devices()
+            try:
+                keyboards = len(sel.keyboards)
+                pointers = len(sel.pointers)
+                gamepads = len(sel.gamepads)
+            finally:
+                sel.close()
+        except Exception:
+            pass
+
+    has_usable = (keyboards + pointers + gamepads) > 0 if dev_input_dir is None else readable_nodes > 0
+    return {
+        "has_access": bool(has_usable or (dev_input_dir is None and total_nodes == 0)),
+        "total_nodes": total_nodes,
+        "readable_nodes": readable_nodes,
+        "keyboards": keyboards,
+        "pointers": pointers,
+        "gamepads": gamepads,
+        "udev_rule_installed": INPUT_UDEV_RULE_PATH.is_file(),
+        "in_input_group": _user_in_input_group(),
+        "can_elevate": bool(shutil.which("pkexec") or shutil.which("sudo") or os.geteuid() == 0),
+    }
+
+
+def grant_input_access_interactive(*, prefer_pkexec: bool = True) -> tuple[bool, str]:
+    """Install passive udev TAG+=\"uaccess\" rule & trigger udevadm for immediate access (no reboot)."""
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="entity-tracker-hud-udev-",
+            suffix=".rules",
+            delete=False,
+        ) as handle:
+            handle.write(INPUT_UDEV_RULE_CONTENT)
+            tmp_path = handle.name
+        os.chmod(tmp_path, 0o644)
+
+        shell_cmd = (
+            'install -m 644 "$1" "$2" '
+            "&& udevadm control --reload-rules "
+            "&& udevadm trigger --subsystem-match=input --action=change"
+        )
+        args = ["sh", "-c", shell_cmd, "_", tmp_path, str(INPUT_UDEV_RULE_PATH)]
+
+        if os.geteuid() == 0:
+            cmd = args
+        elif prefer_pkexec and shutil.which("pkexec"):
+            cmd = ["pkexec", *args]
+        elif shutil.which("sudo"):
+            cmd = ["sudo", *args]
+        elif shutil.which("pkexec"):
+            cmd = ["pkexec", *args]
+        else:
+            return False, "Neither pkexec nor sudo is available to install the udev rule."
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120.0)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            if proc.returncode in (126, 127) or "dismissed" in err.lower() or "cancelled" in err.lower():
+                return False, "Permission prompt was cancelled."
+            return False, f"Failed to install udev rule: {err or f'exit {proc.returncode}'}"
+
+        # Allow udevd/logind a brief moment to apply the new uaccess ACLs.
+        import time
+
+        deadline = time.monotonic() + 2.5
+        status = check_input_access()
+        while not status["has_access"] and time.monotonic() < deadline:
+            time.sleep(0.15)
+            status = check_input_access()
+
+        if status["has_access"]:
+            count = int(status["keyboards"]) + int(status["pointers"]) + int(status["gamepads"])
+            return True, f"Input access granted ({count} input device{'s' if count != 1 else ''} ready)"
+        return (
+            False,
+            "udev rule installed, but your session has no active seat ACL. "
+            "Run `sudo usermod -aG input \"$USER\"` and log out once.",
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Timed out waiting for permission confirmation."
+    except OSError as exc:
+        return False, f"Could not run permission helper: {exc}"
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def check_secret_service_running() -> bool:
+    """Return True if an org.freedesktop.secrets daemon (gnome-keyring / kwallet) owns the DBus name."""
+    try:
+        from gi.repository import Gio, GLib  # type: ignore[import-not-found]
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", ("org.freedesktop.secrets",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
+
+
+def run_linux_doctor() -> list[tuple[str, bool, str]]:
+    """Run passive self-diagnostics for Linux HUD dependencies & permissions."""
+    checks: list[tuple[str, bool, str]] = []
+
+    # 1. Core Python + GTK4 + Cairo + evdev
+    try:
+        import cairo  # noqa: F401
+        import evdev  # noqa: F401
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk  # noqa: F401
+
+        checks.append(("GTK4 + Cairo + evdev", True, "ready"))
+    except Exception as exc:
+        checks.append(("GTK4 + Cairo + evdev", False, str(exc)))
+
+    # 2. gtk4-layer-shell
+    layer_ok = False
+    layer_detail = "not installed (Wayland falls back to X11/floating)"
+    try:
+        import ctypes
+
+        for lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+            try:
+                ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+                layer_ok = True
+                layer_detail = f"loaded {lib}"
+                break
+            except OSError:
+                continue
+        if layer_ok:
+            import gi
+
+            gi.require_version("Gtk4LayerShell", "1.0")
+            from gi.repository import Gtk4LayerShell  # noqa: F401
+    except Exception as exc:
+        layer_ok = False
+        layer_detail = f"typelib unavailable ({exc})"
+    checks.append(("Wayland gtk4-layer-shell", layer_ok, layer_detail))
+
+    # 3. Passive /dev/input/event* access
+    acc = check_input_access()
+    if acc["has_access"]:
+        checks.append(
+            (
+                "Input permissions (/dev/input)",
+                True,
+                f"OK ({acc['keyboards']} kb, {acc['pointers']} mouse, {acc['gamepads']} gamepad)",
+            )
+        )
+    else:
+        checks.append(
+            (
+                "Input permissions (/dev/input)",
+                False,
+                "blocked — click 'Grant input access' in Settings or run `entity-tracker-hud --setup-input`",
+            )
+        )
+
+    # 4. Audio auto-detect (PipeWire/PulseAudio)
+    has_audio = bool(shutil.which("pactl") and shutil.which("parec"))
+    checks.append(
+        (
+            "Audio trigger (pactl + parec)",
+            has_audio,
+            "ready" if has_audio else "missing libpulse / pulseaudio-utils",
+        )
+    )
+
+    # 5. Map banner OCR (screen capture + tesseract)
+    cap_tool = next((t for t in ("grim", "spectacle", "import") if shutil.which(t)), "")
+    has_tess = bool(shutil.which("tesseract"))
+    ocr_ok = bool(cap_tool and has_tess)
+    if ocr_ok:
+        ocr_msg = f"{cap_tool} + tesseract"
+    else:
+        missing = []
+        if not cap_tool:
+            missing.append("grim (Wayland) or spectacle")
+        if not has_tess:
+            missing.append("tesseract")
+        ocr_msg = f"missing {', '.join(missing)}"
+    checks.append(("Map banner OCR", ocr_ok, ocr_msg))
+
+    # 6. Keyring (libsecret + active daemon)
+    from .history import has_keyring
+
+    kr_lib = has_keyring()
+    kr_daemon = check_secret_service_running() if kr_lib else False
+    if kr_lib and kr_daemon:
+        kr_msg = "libsecret + org.freedesktop.secrets active"
+    elif kr_lib:
+        kr_msg = "libsecret installed, but no keyring daemon running (install/start gnome-keyring or kwallet)"
+    else:
+        kr_msg = "libsecret not installed (fallback: ENTITY_TRACKER_TOKEN env var)"
+    checks.append(("System keyring", kr_lib and kr_daemon, kr_msg))
+
+    # 7. Recording backend
+    has_gsr = bool(shutil.which("gpu-screen-recorder"))
+    checks.append(
+        (
+            "Match recorder (gpu-screen-recorder)",
+            has_gsr,
+            "ready" if has_gsr else "optional — not installed",
+        )
+    )
+    return checks
+

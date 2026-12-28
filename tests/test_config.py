@@ -167,6 +167,19 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.map_picker_key, "F5")
             self.assertEqual(cfg.map_scale, 2.0)
 
+    def test_input_mode_and_controller_device_roundtrip_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            for mode in ("kbm", "xbox", "playstation"):
+                cfg = Config(input_mode=mode, controller_device="DualSense")
+                save_config(path, cfg)
+                loaded = load_config(path)
+                self.assertEqual(loaded.input_mode, mode)
+                self.assertEqual(loaded.controller_device, "DualSense")
+
+            path.write_text('input_mode = "atari"\n', encoding="utf-8")
+            self.assertEqual(load_config(path).input_mode, "kbm")
+
 
 if __name__ == "__main__":
     unittest.main()

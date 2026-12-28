@@ -26,6 +26,7 @@ from .config import Config
 from .history import HistoryCell, HistorySnapshot
 from .layout import (
     ChaseLayout,
+    GamepadLayout,
     HistoryLayout,
     Layout,
     MapCalloutLayout,
@@ -41,7 +42,7 @@ from .map_callout import (
     format_callout_pin_text,
 )
 from .recorder import RecordSnapshot, format_clock
-from .state import OverlayState
+from .state import GAMEPAD_BUTTONS, OverlayState
 
 FORCE_CAIRO_TEXT_FALLBACK = False
 
@@ -291,22 +292,45 @@ def _draw_layout_text(
 
 
 class OverlayRenderer:
-    def __init__(self, state: OverlayState, config: Config, layout: Layout, scale: float) -> None:
+    def __init__(
+        self,
+        state: OverlayState,
+        config: Config,
+        layout: Layout | GamepadLayout,
+        scale: float,
+    ) -> None:
         self.state = state
         self.config = config
         self.layout = layout
         self.scale = scale
         self.accent = parse_hex_color(config.accent)
         self.hover_close = False
-        self._anim = {name: 0.0 for name in layout.keycaps}
-        self._anim.update({name: 0.0 for name in ("M1", "M2", "M3", "M4", "M5")})
+        self._lt_anim = 0.0
+        self._rt_anim = 0.0
+        if isinstance(layout, GamepadLayout):
+            self._anim = {name: 0.0 for name in GAMEPAD_BUTTONS}
+        else:
+            self._anim = {name: 0.0 for name in layout.keycaps}
+            self._anim.update({name: 0.0 for name in ("M1", "M2", "M3", "M4", "M5")})
 
     def tick(self, dt: float) -> None:
+        step = min(1.0, dt * 30.0)
+        if isinstance(self.layout, GamepadLayout):
+            snap = self.state.snapshot()
+            for name in self._anim:
+                target = 1.0 if self.state.gamepad_active(name) else 0.0
+                self._anim[name] += (target - self._anim[name]) * step
+            lt_target = max(snap.lt, 1.0 if "LT" in snap.gamepad_buttons else 0.0)
+            rt_target = max(snap.rt, 1.0 if "RT" in snap.gamepad_buttons else 0.0)
+            self._lt_anim += (lt_target - self._lt_anim) * step
+            self._rt_anim += (rt_target - self._rt_anim) * step
+            return
+
         for name in self._anim:
             target_input = self.config.bound_key(name) if name in self.layout.keycaps else name
             active = self.state.is_active(target_input)
             target = 1.0 if active else 0.0
-            self._anim[name] += (target - self._anim[name]) * min(1.0, dt * 30.0)
+            self._anim[name] += (target - self._anim[name]) * step
 
     def draw(self, area, cr: cairo.Context, width: int, height: int) -> None:
         cr.set_operator(cairo.OPERATOR_SOURCE)
@@ -321,10 +345,13 @@ class OverlayRenderer:
         cr.scale(self.scale, self.scale)
         cr.translate(SHADOW, SHADOW)
         self._draw_panel(cr)
-        for label, rect in self.layout.keycaps.items():
-            self._draw_key(cr, label, rect)
-        if self.layout.mouse_body is not None:
-            self._draw_mouse(cr)
+        if isinstance(self.layout, GamepadLayout):
+            self._draw_gamepad(cr, self.layout)
+        else:
+            for label, rect in self.layout.keycaps.items():
+                self._draw_key(cr, label, rect)
+            if self.layout.mouse_body is not None:
+                self._draw_mouse(cr)
         self._draw_close(cr)
         cr.restore()
 
@@ -536,6 +563,338 @@ class OverlayRenderer:
                 BUTTON_TEXT_SIZE,
                 text,
             )
+
+    def _draw_gamepad(self, cr: cairo.Context, layout: GamepadLayout) -> None:
+        snap = self.state.snapshot()
+        is_ps = layout.style == "playstation"
+
+        # 1. Analog triggers (LT/RT or L2/R2) & bumpers (LB/RB or L1/R1)
+        shoulder_labels = (
+            {"LT": "L2", "LB": "L1", "RB": "R1", "RT": "R2"}
+            if is_ps
+            else {"LT": "LT", "LB": "LB", "RB": "RB", "RT": "RT"}
+        )
+        for key, rect in layout.shoulders.items():
+            label = shoulder_labels[key]
+            if key in ("LT", "RT"):
+                raw = snap.lt if key == "LT" else snap.rt
+                anim_val = self._lt_anim if key == "LT" else self._rt_anim
+                pull = max(0.0, min(1.0, max(raw, anim_val)))
+                cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+                cr.set_source_rgba(0.094, 0.094, 0.110, 0.86)
+                cr.fill()
+                fill_h = rect.h * pull
+                if pull > 0.01:
+                    cr.rectangle(rect.x, rect.y + rect.h - fill_h, rect.w, fill_h)
+                    cr.set_source_rgba(*self.accent, 0.94)
+                    cr.fill()
+                border = mix_rgba((0.400, 0.400, 0.439, 0.62), (*self.accent, 1.0), min(1.0, pull * 1.4))
+                cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+                cr.set_source_rgba(*border)
+                cr.set_line_width(0.9)
+                cr.stroke()
+                cx = rect.x + rect.w / 2.0
+                cy = rect.y + rect.h / 2.0 + 0.3
+                if pull <= 0.01:
+                    self._draw_text(cr, label, cx, cy, 6.8, (0.871, 0.871, 0.890, 0.90))
+                elif pull >= 0.99:
+                    self._draw_text(cr, label, cx, cy, 6.8, _on_accent_fg(self.accent))
+                else:
+                    split_y = rect.y + rect.h - fill_h
+                    cr.save()
+                    cr.rectangle(rect.x, rect.y, rect.w, max(0.0, split_y - rect.y))
+                    cr.clip()
+                    self._draw_text(cr, label, cx, cy, 6.8, (0.871, 0.871, 0.890, 0.92))
+                    cr.restore()
+                    cr.save()
+                    cr.rectangle(rect.x, split_y, rect.w, max(0.0, fill_h))
+                    cr.clip()
+                    self._draw_text(cr, label, cx, cy, 6.8, _on_accent_fg(self.accent))
+                    cr.restore()
+            else:
+                anim = self._anim.get(key, 0.0)
+                fill = mix_rgba((0.094, 0.094, 0.110, 0.86), (*self.accent, 0.96), anim)
+                border = mix_rgba((0.400, 0.400, 0.439, 0.62), (*self.accent, 1.0), anim)
+                text_col = mix_rgba((0.871, 0.871, 0.890, 0.90), _on_accent_fg(self.accent), anim)
+                cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+                cr.set_source_rgba(*fill)
+                cr.fill_preserve()
+                cr.set_source_rgba(*border)
+                cr.set_line_width(0.9)
+                cr.stroke()
+                self._draw_text(
+                    cr,
+                    label,
+                    rect.x + rect.w / 2.0,
+                    rect.y + rect.h / 2.0 + 0.3,
+                    6.8,
+                    text_col,
+                )
+
+        # 2. Center utility micro-buttons (View/Menu or Create/Options)
+        for key, rect in layout.center_buttons.items():
+            anim = self._anim.get(key, 0.0)
+            fill = mix_rgba((0.094, 0.094, 0.110, 0.84), (*self.accent, 0.96), anim)
+            border = mix_rgba((0.400, 0.400, 0.439, 0.58), (*self.accent, 1.0), anim)
+            icon_col = mix_rgba((0.616, 0.616, 0.663, 0.88), _on_accent_fg(self.accent), anim)
+            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+            cr.set_source_rgba(*fill)
+            cr.fill_preserve()
+            cr.set_source_rgba(*border)
+            cr.set_line_width(0.8)
+            cr.stroke()
+            cx = rect.x + rect.w / 2.0
+            cy = rect.y + rect.h / 2.0
+            cr.set_source_rgba(*icon_col)
+            cr.set_line_width(0.95)
+            cr.set_line_cap(cairo.LINE_CAP_SQUARE)
+            if key == "START":
+                for dy in (-2.4, 0.0, 2.4):
+                    cr.move_to(cx - 3.6, cy + dy)
+                    cr.line_to(cx + 3.6, cy + dy)
+                cr.stroke()
+            elif is_ps:
+                # Minimal PlayStation Create radiating ticks
+                cr.move_to(cx - 2.8, cy + 1.8)
+                cr.line_to(cx - 3.8, cy - 1.6)
+                cr.move_to(cx, cy + 1.8)
+                cr.line_to(cx, cy - 2.4)
+                cr.move_to(cx + 2.8, cy + 1.8)
+                cr.line_to(cx + 3.8, cy - 1.6)
+                cr.stroke()
+            else:
+                # Minimal Xbox View overlapping frames
+                cr.rectangle(cx - 3.5, cy - 2.6, 4.4, 3.6)
+                cr.stroke()
+                cr.rectangle(cx - 0.9, cy - 0.8, 4.4, 3.6)
+                cr.stroke()
+
+        # 3. PlayStation DualSense subtle touchpad cue
+        if layout.touchpad is not None:
+            tp = layout.touchpad
+            cr.rectangle(tp.x, tp.y, tp.w, tp.h)
+            cr.set_source_rgba(0.078, 0.078, 0.092, 0.72)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.240, 0.240, 0.275, 0.72)
+            cr.set_line_width(0.8)
+            cr.stroke()
+            # Subtle top DualSense lightbar hairline
+            cr.set_source_rgba(*self.accent, 0.55)
+            cr.set_line_width(1.2)
+            cr.move_to(tp.x + 4.0, tp.y + 1.4)
+            cr.line_to(tp.x + tp.w - 4.0, tp.y + 1.4)
+            cr.stroke()
+
+        # 4. Analog sticks (left & right)
+        self._draw_gamepad_stick(cr, layout.left_stick, snap.left_stick, "L3", "L")
+        self._draw_gamepad_stick(cr, layout.right_stick, snap.right_stick, "R3", "R")
+
+        # 5. Flush 4-arm D-Pad cross
+        self._draw_gamepad_dpad(cr, layout)
+
+        # 6. Face buttons (Xbox A/B/X/Y or PlayStation vector △ ○ ✕ □)
+        self._draw_gamepad_face(cr, layout, is_ps)
+
+    def _draw_gamepad_stick(
+        self,
+        cr: cairo.Context,
+        rect: Rect,
+        vec: tuple[float, float],
+        click_name: str,
+        tag: str,
+    ) -> None:
+        click_anim = self._anim.get(click_name, 0.0)
+        sx, sy = vec
+        mag = math.hypot(sx, sy)
+        if mag > 1.0:
+            sx /= mag
+            sy /= mag
+            mag = 1.0
+        displaced = mag > 0.04
+
+        fill = mix_rgba((0.094, 0.094, 0.110, 0.86), (*self.accent, 0.28), click_anim)
+        border = mix_rgba(
+            (0.400, 0.400, 0.439, 0.65),
+            (*self.accent, 1.0),
+            max(click_anim, 0.45 if displaced else 0.0),
+        )
+        cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+        cr.set_source_rgba(*fill)
+        cr.fill_preserve()
+        cr.set_source_rgba(*border)
+        cr.set_line_width(1.1 if click_anim > 0.25 else 0.9)
+        cr.stroke()
+
+        cx = rect.x + rect.w / 2.0
+        cy = rect.y + rect.h / 2.0
+        max_r = min(rect.w, rect.h) * 0.34
+
+        # Subtle crosshair guides & radial travel ring
+        cr.set_source_rgba(0.240, 0.240, 0.275, 0.55)
+        cr.set_line_width(0.65)
+        cr.move_to(rect.x + 3.0, cy)
+        cr.line_to(rect.x + rect.w - 3.0, cy)
+        cr.move_to(cx, rect.y + 3.0)
+        cr.line_to(cx, rect.y + rect.h - 3.0)
+        cr.stroke()
+
+        cr.new_path()
+        cr.arc(cx, cy, max_r, 0.0, 2.0 * math.pi)
+        cr.set_source_rgba(0.616, 0.616, 0.663, 0.22)
+        cr.set_line_width(0.75)
+        cr.stroke()
+
+        # Corner stick tag ("L"/"R", switching to "L3"/"R3" on click)
+        corner_lbl = click_name if click_anim > 0.35 else tag
+        corner_col = (*self.accent, 0.96) if click_anim > 0.35 else (0.616, 0.616, 0.663, 0.65)
+        _draw_layout_text(
+            cr,
+            corner_lbl,
+            rect.x + 2.6,
+            rect.y + 5.0,
+            5.0,
+            corner_col,
+            font_family=self.config.font,
+            bold=True,
+            align="left",
+        )
+
+        # Live stick vector & 0px tactical puck
+        px = cx + sx * max_r
+        py = cy + sy * max_r
+        if displaced:
+            cr.set_source_rgba(*self.accent, 0.92)
+            cr.set_line_width(1.5)
+            cr.set_line_cap(cairo.LINE_CAP_SQUARE)
+            cr.move_to(cx, cy)
+            cr.line_to(px, py)
+            cr.stroke()
+
+        puck = 5.4
+        puck_fill = mix_rgba(
+            (0.235, 0.235, 0.270, 0.94),
+            (*self.accent, 0.98),
+            max(click_anim, 1.0 if displaced else 0.0),
+        )
+        puck_border = (*self.accent, 1.0) if (displaced or click_anim > 0.2) else (0.616, 0.616, 0.663, 0.85)
+        cr.rectangle(px - puck / 2.0, py - puck / 2.0, puck, puck)
+        cr.set_source_rgba(*puck_fill)
+        cr.fill_preserve()
+        cr.set_source_rgba(*puck_border)
+        cr.set_line_width(0.8)
+        cr.stroke()
+
+    def _draw_gamepad_dpad(self, cr: cairo.Context, layout: GamepadLayout) -> None:
+        center = layout.dpad_center
+        cr.rectangle(center.x, center.y, center.w, center.h)
+        cr.set_source_rgba(0.075, 0.075, 0.088, 0.90)
+        cr.fill()
+
+        for key, rect in layout.dpad.items():
+            anim = self._anim.get(key, 0.0)
+            fill = mix_rgba((0.094, 0.094, 0.110, 0.88), (*self.accent, 0.96), anim)
+            border = mix_rgba((0.400, 0.400, 0.439, 0.62), (*self.accent, 1.0), anim)
+            arrow_col = mix_rgba((0.616, 0.616, 0.663, 0.82), _on_accent_fg(self.accent), anim)
+
+            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+            cr.set_source_rgba(*fill)
+            cr.fill_preserve()
+            cr.set_source_rgba(*border)
+            cr.set_line_width(0.85)
+            cr.stroke()
+
+            cx = rect.x + rect.w / 2.0
+            cy = rect.y + rect.h / 2.0
+            r = min(rect.w, rect.h) * 0.21
+            cr.new_path()
+            if key == "DPAD_UP":
+                cr.move_to(cx, cy - r)
+                cr.line_to(cx + r, cy + r * 0.8)
+                cr.line_to(cx - r, cy + r * 0.8)
+            elif key == "DPAD_DOWN":
+                cr.move_to(cx, cy + r)
+                cr.line_to(cx + r, cy - r * 0.8)
+                cr.line_to(cx - r, cy - r * 0.8)
+            elif key == "DPAD_LEFT":
+                cr.move_to(cx - r, cy)
+                cr.line_to(cx + r * 0.8, cy - r)
+                cr.line_to(cx + r * 0.8, cy + r)
+            else:
+                cr.move_to(cx + r, cy)
+                cr.line_to(cx - r * 0.8, cy - r)
+                cr.line_to(cx - r * 0.8, cy + r)
+            cr.close_path()
+            cr.set_source_rgba(*arrow_col)
+            cr.fill()
+
+        # Re-fill subtle center pivot dot so the cross reads as one cohesive unit
+        cr.rectangle(center.x + 0.6, center.y + 0.6, center.w - 1.2, center.h - 1.2)
+        cr.set_source_rgba(0.075, 0.075, 0.088, 0.94)
+        cr.fill()
+
+    def _draw_gamepad_face(self, cr: cairo.Context, layout: GamepadLayout, is_ps: bool) -> None:
+        xbox_meta: dict[str, tuple[str, RGBA]] = {
+            "NORTH": ("Y", (0.941, 0.698, 0.263, 0.95)),  # --corrected amber
+            "WEST": ("X", (0.498, 0.698, 1.000, 0.95)),   # --survivor sky
+            "EAST": ("B", (1.000, 0.200, 0.294, 0.95)),   # --blood crimson
+            "SOUTH": ("A", (0.310, 0.816, 0.541, 0.95)),  # --good emerald
+        }
+        ps_colors: dict[str, RGBA] = {
+            "NORTH": (0.310, 0.816, 0.541, 0.95),  # triangle emerald
+            "WEST": (0.831, 0.541, 1.000, 0.95),   # square soft violet
+            "EAST": (1.000, 0.361, 0.424, 0.95),   # circle coral-crimson
+            "SOUTH": (0.498, 0.698, 1.000, 0.95),  # cross sky blue
+        }
+
+        for key, rect in layout.face_buttons.items():
+            anim = self._anim.get(key, 0.0)
+            fill = mix_rgba((0.094, 0.094, 0.110, 0.88), (*self.accent, 0.96), anim)
+            border = mix_rgba((0.400, 0.400, 0.439, 0.66), (*self.accent, 1.0), anim)
+
+            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+            cr.set_source_rgba(*fill)
+            cr.fill_preserve()
+            cr.set_source_rgba(*border)
+            cr.set_line_width(0.9)
+            cr.stroke()
+
+            cx = rect.x + rect.w / 2.0
+            cy = rect.y + rect.h / 2.0
+            if is_ps:
+                sym_col = mix_rgba(ps_colors[key], _on_accent_fg(self.accent), anim)
+                cr.set_source_rgba(*sym_col)
+                cr.set_line_width(1.35)
+                cr.set_line_cap(cairo.LINE_CAP_SQUARE)
+                cr.set_line_join(cairo.LINE_JOIN_MITER)
+                if key == "NORTH":
+                    r = 3.5
+                    cr.new_path()
+                    cr.move_to(cx, cy - r)
+                    cr.line_to(cx + r * 1.02, cy + r * 0.82)
+                    cr.line_to(cx - r * 1.02, cy + r * 0.82)
+                    cr.close_path()
+                    cr.stroke()
+                elif key == "WEST":
+                    s = 6.2
+                    cr.new_path()
+                    cr.rectangle(cx - s / 2.0, cy - s / 2.0, s, s)
+                    cr.stroke()
+                elif key == "EAST":
+                    cr.new_path()
+                    cr.arc(cx, cy, 3.3, 0.0, 2.0 * math.pi)
+                    cr.stroke()
+                else:
+                    d = 3.0
+                    cr.new_path()
+                    cr.move_to(cx - d, cy - d)
+                    cr.line_to(cx + d, cy + d)
+                    cr.move_to(cx + d, cy - d)
+                    cr.line_to(cx - d, cy + d)
+                    cr.stroke()
+            else:
+                letter, idle_col = xbox_meta[key]
+                lbl_col = mix_rgba(idle_col, _on_accent_fg(self.accent), anim)
+                self._draw_text(cr, letter, cx, cy + 0.35, 8.2, lbl_col)
 
     def _draw_text(
         self,

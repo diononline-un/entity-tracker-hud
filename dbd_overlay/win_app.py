@@ -17,6 +17,7 @@ from .chase import ChaseState
 from .colors import parse_hex_color
 from .config import (
     Config,
+    INPUT_MODES,
     load_config,
     resolve_default_config_path,
     save_config,
@@ -35,7 +36,7 @@ from .layout import (
     SHADOW,
     build_chase_layout,
     build_history_layout,
-    build_layout,
+    build_input_layout,
     build_map_layout,
     build_record_layout,
 )
@@ -50,6 +51,7 @@ from .map_callout import (
 from .obs_recorder import ObsRecorder
 from .platform_windows import (
     WinAudioAutoMonitor,
+    WinGamepadPoller,
     WinMonitor,
     WinTrayIcon,
     capture_and_match_banner,
@@ -106,7 +108,8 @@ def build_win_parser() -> argparse.ArgumentParser:
     parser.add_argument("--margin", type=int, help="Distance from the screen edge in pixels")
     parser.add_argument("--panel-alpha", type=float, help="Panel opacity from 0.0 to 1.0")
     parser.add_argument("--accent", help="Pressed-key accent color, for example #ff334b")
-    parser.add_argument("--no-input", action="store_true", help="Hide the Keyboard & Mouse input overlay")
+    parser.add_argument("--input-mode", choices=INPUT_MODES, help="Input layout: kbm, xbox, or playstation")
+    parser.add_argument("--no-input", action="store_true", help="Hide the input overlay")
     parser.add_argument("--no-numbers", action="store_true", help="Hide the 1-5 row")
     parser.add_argument("--no-mouse", action="store_true", help="Hide the mouse cluster")
     parser.add_argument("--no-m4", action="store_true", help="Hide the M4 button")
@@ -586,6 +589,7 @@ class WinDbdOverlayApp:
         self.ui_calls: queue.Queue = queue.Queue()
         self.demo_source = DemoSource() if demo else None
         self.raw_reader: WinRawInputThread | None = None
+        self.gamepad_poller: WinGamepadPoller | None = None
         self.tray_icon: WinTrayIcon | None = None
 
         self.audio_monitor = WinAudioAutoMonitor(
@@ -664,13 +668,9 @@ class WinDbdOverlayApp:
             self.ui_calls.put(self.quit)
 
     def overlay_dimensions(self) -> dict[str, tuple[int, int]]:
-        in_layout = build_layout(
+        in_layout = build_input_layout(
+            self.config,
             self.config.effective_scale(self.config.scale),
-            self.config.show_numbers,
-            self.config.show_mouse,
-            self.config.show_m4,
-            self.config.show_m5,
-            self.config.show_extra_keys,
         )
         hist_cells = self.history_poller.snapshot().cells
         hist_layout = build_history_layout(
@@ -768,6 +768,8 @@ class WinDbdOverlayApp:
                 self.events, extra_keys_getter=self.config.custom_extra_key_names
             )
             self.raw_reader.start()
+            self.gamepad_poller = WinGamepadPoller(self.events)
+            self.gamepad_poller.start()
             if self._wants_audio():
                 self.audio_monitor.start()
 
@@ -866,11 +868,12 @@ class WinDbdOverlayApp:
     def _render_all(self, dt: float, now: float) -> None:
         mon = self._resolve_monitor()
 
-        # 1. Input overlay (now fully toggleable via show_input!)
+        # 1. Input overlay (KBM, Xbox, or PlayStation — fully toggleable via show_input)
         if self.config.show_input:
             eff_in = self.config.effective_scale(self.config.scale)
             sig = (
                 eff_in,
+                self.config.input_mode,
                 self.config.show_numbers,
                 self.config.show_mouse,
                 self.config.show_m4,
@@ -878,14 +881,7 @@ class WinDbdOverlayApp:
                 self.config.show_extra_keys,
             )
             if self._in_renderer is None or self._input_layout_sig != sig:
-                base_in = build_layout(
-                    1.0,
-                    self.config.show_numbers,
-                    self.config.show_mouse,
-                    self.config.show_m4,
-                    self.config.show_m5,
-                    self.config.show_extra_keys,
-                )
+                base_in = build_input_layout(self.config, 1.0)
                 self._in_base_layout = base_in
                 self._in_renderer = OverlayRenderer(self.state, self.config, base_in, eff_in)
                 self._input_layout_sig = sig
@@ -894,14 +890,7 @@ class WinDbdOverlayApp:
                 self._in_renderer.accent = parse_hex_color(self.config.accent)
             self._in_renderer.hover_close = self._hover_close
             self._in_renderer.tick(dt)
-            scaled_in = build_layout(
-                eff_in,
-                self.config.show_numbers,
-                self.config.show_mouse,
-                self.config.show_m4,
-                self.config.show_m5,
-                self.config.show_extra_keys,
-            )
+            scaled_in = build_input_layout(self.config, eff_in)
             iw, ih = int(round(scaled_in.window_width)), int(round(scaled_in.window_height))
             ix, iy = resolve_origin(
                 self.config.anchor, mon.width, mon.height, iw, ih,
@@ -1044,6 +1033,35 @@ class WinDbdOverlayApp:
                 self.state.add_motion(action[1], action[2])
             elif kind == "scroll":
                 self.state.add_scroll(action[1])
+            elif kind == "gp_btn":
+                if action[2]:
+                    self.state.press_gamepad_button(action[1], source)
+                else:
+                    self.state.release_gamepad_button(action[1], source)
+            elif kind == "gp_axis":
+                self.state.set_gamepad_axis(action[1], action[2])
+            elif kind == "gp_hat":
+                axis_dir, val = action[1], action[2]
+                if axis_dir == "X":
+                    if val < 0:
+                        self.state.press_gamepad_button("DPAD_LEFT", source)
+                        self.state.release_gamepad_button("DPAD_RIGHT", source)
+                    elif val > 0:
+                        self.state.press_gamepad_button("DPAD_RIGHT", source)
+                        self.state.release_gamepad_button("DPAD_LEFT", source)
+                    else:
+                        self.state.release_gamepad_button("DPAD_LEFT", source)
+                        self.state.release_gamepad_button("DPAD_RIGHT", source)
+                elif axis_dir == "Y":
+                    if val < 0:
+                        self.state.press_gamepad_button("DPAD_UP", source)
+                        self.state.release_gamepad_button("DPAD_DOWN", source)
+                    elif val > 0:
+                        self.state.press_gamepad_button("DPAD_DOWN", source)
+                        self.state.release_gamepad_button("DPAD_UP", source)
+                    else:
+                        self.state.release_gamepad_button("DPAD_UP", source)
+                        self.state.release_gamepad_button("DPAD_DOWN", source)
             elif kind == "mod":
                 if action[2]:
                     self.state.press_key(action[1], source)
@@ -1294,6 +1312,8 @@ class WinDbdOverlayApp:
             self.tray_icon.join(timeout=0.6)
         if self.raw_reader is not None:
             self.raw_reader.stop()
+        if self.gamepad_poller is not None:
+            self.gamepad_poller.stop()
         self.audio_monitor.stop()
         self.history_poller.stop()
         self.obs_recorder.stop(wait=False)
@@ -1332,6 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
         config.panel_alpha = max(0.0, min(1.0, args.panel_alpha))
     if args.accent is not None:
         config.accent = parse_hex_color(args.accent) and args.accent
+    if args.input_mode is not None:
+        config.input_mode = args.input_mode
     if args.no_input:
         config.show_input = False
     if args.no_numbers:

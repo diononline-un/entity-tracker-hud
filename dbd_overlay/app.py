@@ -14,10 +14,13 @@ import time
 from pathlib import Path
 
 _LAYER_SHELL_ERROR: str | None = None
-try:
-    ctypes.CDLL("libgtk4-layer-shell.so")
-except OSError as exc:
-    _LAYER_SHELL_ERROR = str(exc)
+for _layer_lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+    try:
+        ctypes.CDLL(_layer_lib, mode=ctypes.RTLD_GLOBAL)
+        _LAYER_SHELL_ERROR = None
+        break
+    except OSError as exc:
+        _LAYER_SHELL_ERROR = str(exc)
 
 import cairo  # noqa: E402
 import gi  # noqa: E402
@@ -37,7 +40,13 @@ except (ValueError, ImportError) as exc:
 from . import __version__  # noqa: E402
 from .chase import ChaseState  # noqa: E402
 from .colors import parse_hex_color  # noqa: E402
-from .config import Config, load_config, resolve_default_config_path, save_config  # noqa: E402
+from .config import (  # noqa: E402
+    Config,
+    INPUT_MODES,
+    load_config,
+    resolve_default_config_path,
+    save_config,
+)
 from .demo import DemoSource  # noqa: E402
 from .devices import InputReader, discover_devices  # noqa: E402
 from .history import (  # noqa: E402
@@ -53,7 +62,7 @@ from .layout import (  # noqa: E402
     SHADOW,
     build_chase_layout,
     build_history_layout,
-    build_layout,
+    build_input_layout,
     build_map_layout,
     build_record_layout,
 )
@@ -69,6 +78,9 @@ from .platform_linux import (  # noqa: E402
     LinuxTrayIcon,
     active_output_name,
     capture_and_match_banner,
+    check_input_access,
+    check_secret_service_running,
+    grant_input_access_interactive,
     install_desktop_entry,
 )
 from .position import ANCHORS, resolve_origin  # noqa: E402
@@ -271,6 +283,7 @@ class DbdOverlayApp:
                 keyboard_hint=self.config.keyboard_device,
                 mouse_hint=self.config.mouse_device,
                 extra_keys_getter=self.config.custom_extra_key_names,
+                controller_hint=self.config.controller_device,
             )
             self.reader.start()
             if self._wants_audio_monitor():
@@ -297,22 +310,8 @@ class DbdOverlayApp:
 
         self._install_overlay_css(display)
         eff_scale = self.config.effective_scale(self.config.scale)
-        base_layout = build_layout(
-            1.0,
-            self.config.show_numbers,
-            self.config.show_mouse,
-            self.config.show_m4,
-            self.config.show_m5,
-            self.config.show_extra_keys,
-        )
-        scaled_layout = build_layout(
-            eff_scale,
-            self.config.show_numbers,
-            self.config.show_mouse,
-            self.config.show_m4,
-            self.config.show_m5,
-            self.config.show_extra_keys,
-        )
+        base_layout = build_input_layout(self.config, 1.0)
+        scaled_layout = build_input_layout(self.config, eff_scale)
         window_width = int(round(scaled_layout.window_width))
         window_height = int(round(scaled_layout.window_height))
 
@@ -1047,7 +1046,12 @@ class DbdOverlayApp:
                     self.settings.refresh_map_preview()
         elif manual and self.settings is not None:
             note = "No trial banner detected in lower-third region"
-            if not shutil.which("tesseract"):
+            has_cap = any(shutil.which(t) for t in ("grim", "spectacle", "import"))
+            if not has_cap and not shutil.which("tesseract"):
+                note = "Missing screen capture (grim) and tesseract OCR — run install.sh"
+            elif not has_cap:
+                note = "Missing grim/spectacle screen capture tool (needed for banner OCR)"
+            elif not shutil.which("tesseract"):
                 note = "tesseract-ocr not installed (needed for spawn banner OCR)"
             self.settings.refresh_map_preview(note)
         return GLib.SOURCE_REMOVE
@@ -1120,13 +1124,9 @@ class DbdOverlayApp:
         )
 
     def overlay_dimensions(self) -> dict[str, tuple[int, int]]:
-        in_layout = build_layout(
+        in_layout = build_input_layout(
+            self.config,
             self.config.effective_scale(self.config.scale),
-            self.config.show_numbers,
-            self.config.show_mouse,
-            self.config.show_m4,
-            self.config.show_m5,
-            self.config.show_extra_keys,
         )
         hist_cells = self.history_poller.snapshot().cells if self.history_poller else ()
         hist_layout = build_history_layout(
@@ -1293,6 +1293,17 @@ class DbdOverlayApp:
         if hx <= x <= hx + hw and hy <= y <= hy + hh:
             self._quit()
 
+    def _get_input_access_status(self) -> dict[str, object]:
+        if self.demo:
+            return {"has_access": True, "keyboards": 1, "pointers": 1, "gamepads": 1}
+        return check_input_access()
+
+    def _on_grant_input_access(self) -> tuple[bool, str]:
+        ok, msg = grant_input_access_interactive(prefer_pkexec=True)
+        if ok and self.reader is not None:
+            self.reader.force_rescan()
+        return ok, msg
+
     def _show_settings(self, app: Gtk.Application) -> None:
         display = Gdk.Display.get_default()
         if display is None:
@@ -1317,12 +1328,19 @@ class DbdOverlayApp:
                 map_catalog=self.map_catalog,
                 map_state=self.map_state,
                 on_map_action=self._on_map_settings_action,
+                get_input_access_status=self._get_input_access_status,
+                on_grant_input_access=self._on_grant_input_access,
             )
         self.settings.present()
 
     def _on_save_token(self, raw_token: str) -> tuple[bool, str]:
         if not store_api_token(raw_token):
-            return False, "System-Keyring nicht erreichbar (Fallback: ENTITY_TRACKER_TOKEN)."
+            if has_keyring() and not check_secret_service_running():
+                return (
+                    False,
+                    "No keyring daemon running (install/start gnome-keyring or kwallet, or set ENTITY_TRACKER_TOKEN).",
+                )
+            return False, "System keyring unavailable (fallback: ENTITY_TRACKER_TOKEN)."
         clean = load_api_token()
         if clean and not self.config.show_history:
             self.config.show_history = True
@@ -1333,8 +1351,8 @@ class DbdOverlayApp:
             self.history_poller.configure(token=clean)
         self._schedule_history_rebuild()
         if clean:
-            return True, "Im Keyring gespeichert · Lade Matches…"
-        return True, "Token aus Keyring gelöscht."
+            return True, "Saved to system keyring · Loading matches…"
+        return True, "Token removed from system keyring."
 
     def _on_clear_token(self) -> tuple[bool, str]:
         clear_api_token()
@@ -1342,7 +1360,7 @@ class DbdOverlayApp:
         if self.history_poller is not None:
             self.history_poller.configure(token=clean)
         self._schedule_history_rebuild()
-        return True, "Token aus Keyring entfernt."
+        return True, "Token removed from system keyring."
 
     def _on_reset_chases(self) -> None:
         self.chase_state.reset()
@@ -1662,6 +1680,35 @@ class DbdOverlayApp:
                 self.state.add_motion(action[1], action[2])
             elif kind == "scroll":
                 self.state.add_scroll(action[1])
+            elif kind == "gp_btn":
+                if action[2]:
+                    self.state.press_gamepad_button(action[1], source)
+                else:
+                    self.state.release_gamepad_button(action[1], source)
+            elif kind == "gp_axis":
+                self.state.set_gamepad_axis(action[1], action[2])
+            elif kind == "gp_hat":
+                axis_dir, val = action[1], action[2]
+                if axis_dir == "X":
+                    if val < 0:
+                        self.state.press_gamepad_button("DPAD_LEFT", source)
+                        self.state.release_gamepad_button("DPAD_RIGHT", source)
+                    elif val > 0:
+                        self.state.press_gamepad_button("DPAD_RIGHT", source)
+                        self.state.release_gamepad_button("DPAD_LEFT", source)
+                    else:
+                        self.state.release_gamepad_button("DPAD_LEFT", source)
+                        self.state.release_gamepad_button("DPAD_RIGHT", source)
+                elif axis_dir == "Y":
+                    if val < 0:
+                        self.state.press_gamepad_button("DPAD_UP", source)
+                        self.state.release_gamepad_button("DPAD_DOWN", source)
+                    elif val > 0:
+                        self.state.press_gamepad_button("DPAD_DOWN", source)
+                        self.state.release_gamepad_button("DPAD_UP", source)
+                    else:
+                        self.state.release_gamepad_button("DPAD_UP", source)
+                        self.state.release_gamepad_button("DPAD_DOWN", source)
             elif kind == "mod":
                 if action[2]:
                     self.state.press_key(action[1], source)
@@ -1757,13 +1804,11 @@ class DbdOverlayApp:
 
 def list_devices() -> int:
     selection, inventory = discover_devices()
-    chosen = {device.path for device in selection.keyboards}
-    if selection.pointer is not None:
-        chosen.add(selection.pointer.path)
+    chosen = set(selection.paths)
 
     if not inventory:
         print("No readable input devices found.")
-        print("Check: id -nG (needs input), or the device ACL in /dev/input/event*.")
+        print("Grant input access in Settings or run `entity-tracker-hud --setup-input`.")
         return 1
 
     for path, name, kind in inventory:
@@ -1785,8 +1830,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scale", type=float, help="Overlay scale, default 1.0")
     parser.add_argument("--margin", type=int, help="Distance from the screen edge in pixels")
     parser.add_argument("--panel-alpha", type=float, help="Panel opacity from 0.0 to 1.0")
-    parser.add_argument("--accent", help="Pressed-key accent color, for example #c2414b")
-    parser.add_argument("--no-input", action="store_true", help="Hide the Keyboard & Mouse Input HUD")
+    parser.add_argument("--accent", help="Pressed-key accent color, for example #ff334b")
+    parser.add_argument("--input-mode", choices=INPUT_MODES, help="Input layout: kbm, xbox, or playstation")
+    parser.add_argument("--no-input", action="store_true", help="Hide the Input HUD")
     parser.add_argument("--no-numbers", action="store_true", help="Hide the 1-5 row")
     parser.add_argument("--no-mouse", action="store_true", help="Hide the mouse cluster")
     parser.add_argument("--no-m4", action="store_true", help="Hide the M4 button in the mouse cluster")
@@ -1799,9 +1845,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-settings", action="store_true", help="Start the overlay without the settings window")
     parser.add_argument("--keyboard", default="", help="Only use keyboards whose name contains this")
     parser.add_argument("--mouse", default="", help="Only use pointers whose name contains this")
+    parser.add_argument("--controller", default="", help="Only use controllers whose name contains this")
     parser.add_argument("--demo", action="store_true", help="Show scripted input instead of evdev input")
     parser.add_argument("--quit-after", type=float, help="Quit after N seconds, useful for screenshots")
     parser.add_argument("--list-devices", action="store_true", help="List input devices and exit")
+    parser.add_argument(
+        "--setup-input",
+        action="store_true",
+        help="Install passive udev uaccess rule for keyboard, mouse & controller access (no reboot) and exit",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run Linux dependency & permission diagnostics and exit",
+    )
     parser.add_argument(
         "--install-desktop",
         action="store_true",
@@ -1870,6 +1927,8 @@ def main(argv: list[str] | None = None) -> int:
         config.panel_alpha = max(0.0, min(1.0, args.panel_alpha))
     if args.accent is not None:
         config.accent = args.accent
+    if args.input_mode is not None:
+        config.input_mode = args.input_mode
     if args.no_input:
         config.show_input = False
     if args.no_numbers:
@@ -1894,6 +1953,8 @@ def main(argv: list[str] | None = None) -> int:
         config.keyboard_device = args.keyboard
     if args.mouse:
         config.mouse_device = args.mouse
+    if args.controller:
+        config.controller_device = args.controller
 
     _debug("starting GTK application")
     app = DbdOverlayApp(

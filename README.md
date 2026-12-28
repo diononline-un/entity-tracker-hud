@@ -37,7 +37,7 @@ entity-tracker-hud --install-desktop
 ./install.sh --repair-entry
 ```
 
-> **Linux input device access:** Active `systemd-logind` seats usually grant `/dev/input/event*` ACLs automatically. If `entity-tracker-hud --list-devices` finds no readable keyboard/mouse, add your user to the `input` group (`sudo usermod -aG input "$USER"`) and re-login.
+> **Linux input device access:** `install.sh` automatically configures a passive `udev` `uaccess` rule for immediate keyboard, mouse, and controller read access (no logout or reboot needed). If `/dev/input/event*` is still blocked, click **"Grant input access"** right inside Settings, or run `entity-tracker-hud --setup-input` (run `entity-tracker-hud --doctor` to inspect all Linux dependencies & permissions).
 
 ---
 
@@ -47,7 +47,7 @@ All five elements can be toggled independently, positioned freely on a live **16
 
 | HUD Element | Purpose | Controls / Data Source |
 |---|---|---|
-| **1. Input & Mouse Compass** | `1–5`, `WASD`, `E`, `F`, `SHIFT`, `SPACE`, `M1–M5`, scroll direction, and live mouse movement vector compass | Kernel `evdev` (Linux) / Win32 Raw Input `WM_INPUT` (Windows) |
+| **1. Input Overlay (KBM · Xbox · PlayStation)** | Keyboard + mouse compass (`1–5`, `WASD`, `Q/E/R/F`, `SHIFT/CTRL/ALT/SPACE`, `M1–M5`, scroll), or minimalistic **Xbox** / **PlayStation** controller layouts with analog sticks & triggers | Passive `evdev` (Linux) / Win32 Raw Input `WM_INPUT` + `XInput` / `winmm` (Windows) |
 | **2. Recent Form Strip** | Live match outcomes (`website`, `cvd` colour-blind, or `mono` palette) with Survivor/Killer role glyph, cut-corner losses, and day dividers | `GET /api/v1/matches` (`et_…` token stored in OS keyring via `libsecret` / Windows Credential Locker) |
 | **3. Chase Stopwatch** | Split-tenth chase timer with session summary (`# · avg · best`) and recent chase chips | Global `F1` Start/Stop · `F2` Cancel · `F3` Reset (rebindable across `F1–F12`) |
 | **4. Automatic Trial Recorder** | Silence-gated full-trial recording (`prelobby` or `loadscreen` start → post-scoreboard unload stop), `>10m` amber cue, idle reminder, and verified `rclone` cloud queue | `F4` manual override · PipeWire + `gpu-screen-recorder` (Linux) / WASAPI + OBS WebSocket v5 (Windows) |

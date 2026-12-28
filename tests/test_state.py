@@ -114,5 +114,56 @@ class VisibilityTests(unittest.TestCase):
         self.assertTrue(state.snapshot().visible)
 
 
+class GamepadStateTests(unittest.TestCase):
+    def test_buttons_refcount_and_clear_source(self):
+        state = OverlayState()
+        state.press_gamepad_button("SOUTH", "pad1")
+        state.press_gamepad_button("SOUTH", "pad2")
+        self.assertTrue(state.gamepad_active("SOUTH"))
+
+        state.release_gamepad_button("SOUTH", "pad1")
+        self.assertTrue(state.gamepad_active("SOUTH"))
+
+        state.clear_gamepad_source("pad2")
+        self.assertFalse(state.gamepad_active("SOUTH"))
+
+    def test_stick_deadzone_and_analog_trigger_threshold(self):
+        state = OverlayState()
+        # Small drift inside deadzone collapses cleanly to (0, 0)
+        state.set_gamepad_stick("L", 0.05, -0.05)
+        self.assertEqual(state.snapshot().left_stick, (0.0, 0.0))
+
+        # Intentional deflection beyond deadzone is preserved
+        state.set_gamepad_stick("L", 0.8, -0.4)
+        lx, ly = state.snapshot().left_stick
+        self.assertGreater(lx, 0.7)
+        self.assertLess(ly, -0.3)
+
+        # Analog trigger activates gamepad_active at threshold while keeping exact analog value
+        state.set_gamepad_axis("LT", 0.10)
+        self.assertFalse(state.gamepad_active("LT"))
+        state.set_gamepad_axis("LT", 0.45)
+        self.assertTrue(state.gamepad_active("LT"))
+        self.assertAlmostEqual(state.snapshot().lt, 0.45, places=3)
+        self.assertNotIn("LT", state.snapshot().gamepad_buttons)
+
+    def test_demo_source_animates_gamepad_inputs(self):
+        from dbd_overlay.demo import DemoSource
+
+        state = OverlayState()
+        demo = DemoSource()
+        saw_btn = False
+        saw_stick = False
+        for _ in range(30):
+            demo.tick(0.1, state)
+            snap = state.snapshot()
+            if snap.gamepad_buttons:
+                saw_btn = True
+            if snap.left_stick != (0.0, 0.0) or snap.right_stick != (0.0, 0.0):
+                saw_stick = True
+        self.assertTrue(saw_btn)
+        self.assertTrue(saw_stick)
+
+
 if __name__ == "__main__":
     unittest.main()

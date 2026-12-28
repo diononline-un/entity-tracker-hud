@@ -31,6 +31,10 @@ for arg in "$@"; do
             MODE="repair-entry"
             SKIP_DEPS=1
             ;;
+        --setup-input)
+            MODE="setup-input"
+            SKIP_DEPS=1
+            ;;
         --check)
             MODE="check"
             SKIP_DEPS=1
@@ -43,9 +47,10 @@ for arg in "$@"; do
 Usage: ./install.sh [OPTIONS]
 
 Options:
-  (default)         Self-healing dependency check/install, desktop Start Menu entry & cache refresh
+  (default)         Self-healing dependency check/install, input udev rule, desktop entry & cache refresh
+  --setup-input     Install passive udev uaccess rule for immediate keyboard, mouse & controller access
   --repair-entry    Only create/repair Start Menu .desktop entry, icons & caches (no sudo)
-  --check           Verify dependencies and Start Menu entry without changing packages
+  --check           Verify dependencies, input access, and Start Menu entry without changing packages
   --no-deps         Skip system package installation; still configures Python & Start Menu entry
 EOF
             exit 0
@@ -174,12 +179,17 @@ _install_apt_packages() {
         tesseract-ocr-eng
         tesseract-ocr-deu
         grim
+        pulseaudio-utils
+        xdotool
         libsecret-1-0
         desktop-file-utils
         hicolor-icon-theme
         python3-pil
         git
     )
+    if ! command -v gnome-keyring-daemon >/dev/null 2>&1 && ! command -v kwalletd6 >/dev/null 2>&1 && ! command -v kwalletd5 >/dev/null 2>&1; then
+        opt_pkgs+=(gnome-keyring)
+    fi
     local pkg
     for pkg in "${opt_pkgs[@]}"; do
         _run_as_root apt-get install -y "$pkg" >/dev/null 2>&1 || true
@@ -200,12 +210,17 @@ _install_dnf_packages() {
         tesseract-langpack-eng
         tesseract-langpack-deu
         grim
+        pulseaudio-utils
+        xdotool
         libsecret
         desktop-file-utils
         hicolor-icon-theme
         python3-pillow
         git
     )
+    if ! command -v gnome-keyring-daemon >/dev/null 2>&1 && ! command -v kwalletd6 >/dev/null 2>&1 && ! command -v kwalletd5 >/dev/null 2>&1; then
+        opt_pkgs+=(gnome-keyring)
+    fi
     local pkg
     for pkg in "${opt_pkgs[@]}"; do
         _run_as_root dnf install -y "$pkg" >/dev/null 2>&1 || true
@@ -225,12 +240,17 @@ _install_zypper_packages() {
         tesseract-ocr-traineddata-english
         tesseract-ocr-traineddata-german
         grim
+        pulseaudio-utils
+        xdotool
         libsecret-1-0
         desktop-file-utils
         hicolor-icon-theme
         python3-Pillow
         git
     )
+    if ! command -v gnome-keyring-daemon >/dev/null 2>&1 && ! command -v kwalletd6 >/dev/null 2>&1 && ! command -v kwalletd5 >/dev/null 2>&1; then
+        opt_pkgs+=(gnome-keyring)
+    fi
     for pkg in "${opt_pkgs[@]}"; do
         _run_as_root zypper --non-interactive install -y "$pkg" >/dev/null 2>&1 || true
     done
@@ -240,18 +260,25 @@ _ensure_system_deps() {
     if command -v pacman >/dev/null 2>&1; then
         _log "Installing/verifying Arch / CachyOS packages via pacman..."
         _install_pacman_pkg_list gtk4 python-gobject python-cairo python-evdev
-        _log "Installing optional Wayland layer-shell, OCR (EN+DE) & desktop tools..."
-        _install_pacman_optional \
-            gtk4-layer-shell \
-            grim \
-            tesseract \
-            tesseract-data-eng \
-            tesseract-data-deu \
-            libsecret \
-            desktop-file-utils \
-            hicolor-icon-theme \
-            python-pillow \
+        _log "Installing optional Wayland layer-shell, audio, OCR (EN+DE) & desktop tools..."
+        local pacman_opt=(
+            gtk4-layer-shell
+            grim
+            libpulse
+            xdotool
+            tesseract
+            tesseract-data-eng
+            tesseract-data-deu
+            libsecret
+            desktop-file-utils
+            hicolor-icon-theme
+            python-pillow
             git
+        )
+        if ! command -v gnome-keyring-daemon >/dev/null 2>&1 && ! command -v kwalletd6 >/dev/null 2>&1 && ! command -v kwalletd5 >/dev/null 2>&1; then
+            pacman_opt+=(gnome-keyring)
+        fi
+        _install_pacman_optional "${pacman_opt[@]}"
     elif command -v apt-get >/dev/null 2>&1; then
         _log "Installing/verifying Debian / Ubuntu packages via apt-get..."
         _install_apt_packages
@@ -439,7 +466,57 @@ EOF
     systemctl --user enable --now dbd-drive-upload.path dbd-drive-upload.timer >/dev/null 2>&1 || true
 }
 
+UDEV_RULE_PATH="/etc/udev/rules.d/99-entity-tracker-hud-input.rules"
+
+_has_input_access() {
+    local dev
+    for dev in /dev/input/event*; do
+        [[ -e "$dev" ]] || return 0
+        if [[ -r "$dev" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_setup_input_udev_rule() {
+    local tmp
+    tmp="$(mktemp /tmp/entity-tracker-hud-udev.XXXXXX.rules)"
+    cat > "$tmp" <<'EOF'
+# Entity Tracker HUD — passive read-only desktop seat access for keyboard, mouse, and controllers
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEY}=="1", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"
+EOF
+    chmod 644 "$tmp"
+    local rc=0
+    if _run_as_root sh -c 'install -m 644 "$1" "$2" && udevadm control --reload-rules && udevadm trigger --subsystem-match=input --action=change' _ "$tmp" "$UDEV_RULE_PATH"; then
+        rc=0
+    else
+        rc=1
+    fi
+    rm -f "$tmp"
+    return "$rc"
+}
+
 # ── Main flow ────────────────────────────────────────────────────────────────
+
+if [[ "$MODE" == "setup-input" ]]; then
+    if _setup_input_udev_rule; then
+        _log "Installed passive input udev rule: $UDEV_RULE_PATH"
+        if _has_input_access; then
+            _log "OK: /dev/input/event* is readable right now (no logout or reboot needed)."
+            exit 0
+        fi
+        _warn "Rule installed, but /dev/input/event* is still unreadable in this session."
+        _warn "Run: sudo usermod -aG input \"\$USER\" (then log out & back in once)."
+        exit 1
+    else
+        _warn "Could not install udev rule automatically."
+        exit 1
+    fi
+fi
 
 if [[ "$MODE" == "check" ]]; then
     PY_OK="$(_find_working_python || true)"
@@ -454,6 +531,12 @@ if [[ "$MODE" == "check" ]]; then
         _log "OK: Desktop entry -> $DESKTOP"
     else
         _warn "MISSING: Start Menu desktop entry ($DESKTOP)"
+        STATUS=1
+    fi
+    if _has_input_access; then
+        _log "OK: Passive input access (/dev/input/event* readable)"
+    else
+        _warn "BLOCKED: /dev/input/event* is not readable — run '$ROOT/install.sh --setup-input' or click 'Grant input access' in Settings"
         STATUS=1
     fi
     if ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so' || [[ -d "$HOME/.local/opt/gtk4-layer-shell/usr/lib" ]]; then
@@ -495,9 +578,9 @@ if [[ -z "$WORKING_PY" ]]; then
     fi
 fi
 
-# Even if system packages were already present, verify optional OCR/Wayland packages on full install
+# Even if system packages were already present, verify optional OCR/Wayland/audio packages on full install
 if [[ -n "$WORKING_PY" && "$SKIP_DEPS" -eq 0 ]]; then
-    if ! command -v tesseract >/dev/null 2>&1 || ! ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so'; then
+    if ! command -v tesseract >/dev/null 2>&1 || ! command -v pactl >/dev/null 2>&1 || ! ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so'; then
         _ensure_system_deps || true
     fi
 fi
@@ -520,9 +603,16 @@ if ! ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so' && [[ ! -d "$HO
     _warn "gtk4-layer-shell was not detected — Wayland compositors will fall back to XWayland/GTK4 mode."
 fi
 
-if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx 'input'; then
-    _log "Tip: For global keyboard/mouse hotkeys & Input HUD, make sure your user is in the 'input' group:"
-    _log "     sudo usermod -aG input \"\$USER\"  (then log out & back in once)"
+# Automatically enable passive keyboard/mouse/controller access via udev uaccess (zero reboot needed)
+if [[ "$SKIP_DEPS" -eq 0 ]] && ! _has_input_access; then
+    _log "Enabling passive keyboard, mouse & controller access (udev uaccess rule)..."
+    if _setup_input_udev_rule && _has_input_access; then
+        _log "OK: Passive input access enabled immediately (no logout or reboot needed)."
+    else
+        _warn "Could not activate /dev/input access automatically. Open Settings and click 'Grant input access', or run: $ROOT/install.sh --setup-input"
+    fi
+elif ! _has_input_access; then
+    _log "Tip: Open Settings and click 'Grant input access' (or run '$ROOT/install.sh --setup-input') to enable keyboard, mouse & controller tracking."
 fi
 
 echo

@@ -18,6 +18,7 @@ from .chase import F_KEYS
 from .config import (
     BINDABLE_KEYS,
     Config,
+    INPUT_MODES,
     MAP_DISPLAY_MODES,
     REBINDABLE_SLOTS,
     normalize_key_bindings,
@@ -47,6 +48,7 @@ from .settings_canvas import (
     ET_TEXT_DIM,
     ET_TOPBAR,
     HEX_RE,
+    INPUT_MODE_LABELS,
     MAP_DISPLAY_LABELS,
     NUMPAD_BINDINGS,
     OVERLAY_ITEMS,
@@ -1329,7 +1331,25 @@ class WinSettingsWindow:
         box = page.body
 
         style_body = self._space(box, "Input HUD & surface")
-        self._switch_row(style_body, "Show Keyboard & Mouse input overlay", "show_input", pady=2)
+        self._switch_row(style_body, "Show input overlay", "show_input", pady=2)
+
+        layout_row = tk.Frame(style_body, bg=ET_PANEL)
+        layout_row.pack(fill="x", pady=(6, 4))
+        tk.Label(
+            layout_row,
+            text="Input layout",
+            bg=ET_PANEL,
+            fg=ET_TEXT,
+            font=(UI_FONT, 10),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        self.input_mode_dropdown = ETDropdown(
+            layout_row,
+            options=list(INPUT_MODE_LABELS),
+            selected=0,
+            on_select=self._on_input_mode_changed,
+        )
+        self.input_mode_dropdown.pack(side="right")
 
         # Official Entity Tracker accent swatches + hex entry
         sw_row = tk.Frame(style_body, bg=ET_PANEL)
@@ -1398,10 +1418,24 @@ class WinSettingsWindow:
             cell = tk.Frame(tog_grid, bg=ET_PANEL)
             cell.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=(0 if idx % 2 == 0 else 12, 0), pady=3)
             self._switch_row(cell, lbl_txt, field, pady=0)
+        self._kbm_tog_grid = tog_grid
 
-        # Custom Keybinds space
+        self._controller_hint_lbl = tk.Label(
+            style_body,
+            text="Passive controller overlay — supports Xbox (XInput), Steam Input, DS4Windows & native USB/BT PlayStation controllers.",
+            bg=ET_PANEL,
+            fg=ET_TEXT_DIM,
+            font=(UI_FONT, 8),
+            anchor="w",
+            justify="left",
+            wraplength=WINDOW_WIDTH - 56,
+        )
+
+        # Custom Keybinds space (wrapped so switching to controller hides it cleanly)
+        self._kbm_binds_holder = tk.Frame(box, bg=ET_BG)
+        self._kbm_binds_holder.pack(fill="x")
         binds_body = self._space(
-            box,
+            self._kbm_binds_holder,
             "Custom keybinds · remap displayed keycaps",
             rubric=True,
             right_builder=lambda h: ETButton(
@@ -1439,7 +1473,9 @@ class WinSettingsWindow:
             self._keybind_dropdowns[slot] = dd
 
         # Chase stopwatch space
-        chase_body = self._space(box, "Chase stopwatch")
+        self._chase_holder = tk.Frame(box, bg=ET_BG)
+        self._chase_holder.pack(fill="x")
+        chase_body = self._space(self._chase_holder, "Chase stopwatch")
         self._switch_row(chase_body, "Show Chase Timer overlay", "show_chase")
         for lbl_txt, field in (
             ("Start / stop hotkey", "chase_toggle_key"),
@@ -1897,6 +1933,14 @@ class WinSettingsWindow:
             )
             self.auto_start_dropdown.set_selected(as_idx)
 
+            im_idx = (
+                INPUT_MODES.index(self.config.input_mode)
+                if self.config.input_mode in INPUT_MODES
+                else 0
+            )
+            self.input_mode_dropdown.set_selected(im_idx)
+            self._sync_input_mode_ui()
+
             for field, dd in self._hotkey_dropdowns.items():
                 val = getattr(self.config, field)
                 dd.set_selected(F_KEYS.index(val) if val in F_KEYS else 0)
@@ -1922,6 +1966,31 @@ class WinSettingsWindow:
         finally:
             self._updating = False
         self._select_item(self._selected_item)
+
+    def _sync_input_mode_ui(self) -> None:
+        is_kbm = self.config.input_mode == "kbm"
+        if is_kbm:
+            if not self._kbm_tog_grid.winfo_manager():
+                self._kbm_tog_grid.pack(fill="x")
+            if self._controller_hint_lbl.winfo_manager():
+                self._controller_hint_lbl.pack_forget()
+            if not self._kbm_binds_holder.winfo_manager():
+                self._kbm_binds_holder.pack(fill="x", before=self._chase_holder)
+        else:
+            if self._kbm_tog_grid.winfo_manager():
+                self._kbm_tog_grid.pack_forget()
+            if not self._controller_hint_lbl.winfo_manager():
+                self._controller_hint_lbl.pack(fill="x", pady=(4, 0))
+            if self._kbm_binds_holder.winfo_manager():
+                self._kbm_binds_holder.pack_forget()
+
+    def _on_input_mode_changed(self, idx: int) -> None:
+        if self._updating or not (0 <= idx < len(INPUT_MODES)):
+            return
+        self.config.input_mode = INPUT_MODES[idx]
+        self._sync_input_mode_ui()
+        self.redraw_canvas()
+        self.on_change("input_mode")
 
     def sync_toggles_from_config(self) -> None:
         """Refresh switch states when toggled externally (e.g. from System Tray menu)."""
@@ -2368,6 +2437,7 @@ class WinSettingsWindow:
             "accent",
             "font",
             "show_input",
+            "input_mode",
             "show_numbers",
             "show_extra_keys",
             "show_mouse",
@@ -2376,6 +2446,7 @@ class WinSettingsWindow:
             "show_scroll",
             "mouse_device",
             "keyboard_device",
+            "controller_device",
             "show_history",
             "history_anchor",
             "history_scale",

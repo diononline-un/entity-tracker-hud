@@ -127,7 +127,53 @@ EXTRA_KEY_ACTIONS = {
 }
 
 
-def decode_event(event, extra_keys: frozenset[str] | None = None) -> tuple | None:
+GAMEPAD_KEY_ACTIONS = {
+    ecodes.BTN_SOUTH: "SOUTH",
+    ecodes.BTN_EAST: "EAST",
+    ecodes.BTN_TL: "LB",
+    ecodes.BTN_TR: "RB",
+    ecodes.BTN_TL2: "LT",
+    ecodes.BTN_TR2: "RT",
+    ecodes.BTN_SELECT: "BACK",
+    ecodes.KEY_BACK: "BACK",
+    ecodes.BTN_START: "START",
+    ecodes.BTN_THUMBL: "L3",
+    ecodes.BTN_THUMBR: "R3",
+    ecodes.BTN_DPAD_UP: "DPAD_UP",
+    ecodes.BTN_DPAD_DOWN: "DPAD_DOWN",
+    ecodes.BTN_DPAD_LEFT: "DPAD_LEFT",
+    ecodes.BTN_DPAD_RIGHT: "DPAD_RIGHT",
+}
+
+
+def is_sony_gamepad(name: str = "", vendor_id: int = 0) -> bool:
+    """Return True for Sony PlayStation controllers using Linux's positional BTN_NORTH/BTN_WEST mapping."""
+    if int(vendor_id or 0) == 0x054C:
+        return True
+    low = (name or "").lower()
+    return any(tok in low for tok in ("sony", "dualsense", "dualshock", "playstation", "wireless controller"))
+
+
+def normalize_abs_axis(value: int, min_val: int, max_val: int, *, trigger: bool = False) -> float:
+    span = float(max_val - min_val)
+    if span <= 0.0:
+        return 0.0
+    if trigger:
+        return max(0.0, min(1.0, (float(value) - float(min_val)) / span))
+    mid = (float(min_val) + float(max_val)) / 2.0
+    half = span / 2.0
+    if half <= 0.0:
+        return 0.0
+    return max(-1.0, min(1.0, (float(value) - mid) / half))
+
+
+def decode_event(
+    event,
+    extra_keys: frozenset[str] | None = None,
+    *,
+    abs_caps: dict[int, tuple[int, int]] | None = None,
+    gamepad_sony: bool = False,
+) -> tuple | None:
     """Translate one evdev event into a small renderer-independent action."""
     if event.type == ecodes.EV_KEY:
         name = KEY_ACTIONS.get(event.code)
@@ -148,6 +194,15 @@ def decode_event(event, extra_keys: frozenset[str] | None = None) -> tuple | Non
         name = BUTTON_ACTIONS.get(event.code)
         if name is not None:
             return ("button", name, event.value != 0)
+        # Linux kernel xpad/Steam maps BTN_X(0x133)->WEST and BTN_Y(0x134)->NORTH,
+        # whereas hid-playstation follows positional BTN_NORTH(0x133)->NORTH / BTN_WEST(0x134)->WEST.
+        if event.code == ecodes.BTN_NORTH:
+            return ("gp_btn", "NORTH" if gamepad_sony else "WEST", event.value != 0)
+        if event.code == ecodes.BTN_WEST:
+            return ("gp_btn", "WEST" if gamepad_sony else "NORTH", event.value != 0)
+        gp_name = GAMEPAD_KEY_ACTIONS.get(event.code)
+        if gp_name is not None:
+            return ("gp_btn", gp_name, event.value != 0)
         numpad = NUMPAD_ACTIONS.get(event.code)
         if numpad is not None:
             return ("numpad", numpad) if event.value == 1 else None
@@ -166,6 +221,51 @@ def decode_event(event, extra_keys: frozenset[str] | None = None) -> tuple | Non
                 return ("scroll", 1)
             if event.value < 0:
                 return ("scroll", -1)
+        return None
+
+    if event.type == ecodes.EV_ABS:
+        if event.code == ecodes.ABS_HAT0X:
+            val = -1 if event.value < 0 else (1 if event.value > 0 else 0)
+            return ("gp_hat", "X", val)
+        if event.code == ecodes.ABS_HAT0Y:
+            val = -1 if event.value < 0 else (1 if event.value > 0 else 0)
+            return ("gp_hat", "Y", val)
+
+        caps = abs_caps or {}
+        # Bluetooth Xbox HID exposes triggers as ABS_BRAKE/ABS_GAS and right stick as ABS_Z/ABS_RZ.
+        bt_xbox_triggers = (ecodes.ABS_BRAKE in caps or ecodes.ABS_GAS in caps) and (
+            ecodes.ABS_RX not in caps and ecodes.ABS_RY not in caps
+        )
+        if event.code == ecodes.ABS_X:
+            lo, hi = caps.get(ecodes.ABS_X, (-32768, 32767))
+            return ("gp_axis", "LX", normalize_abs_axis(event.value, lo, hi))
+        if event.code == ecodes.ABS_Y:
+            lo, hi = caps.get(ecodes.ABS_Y, (-32768, 32767))
+            return ("gp_axis", "LY", normalize_abs_axis(event.value, lo, hi))
+        if event.code == ecodes.ABS_RX:
+            lo, hi = caps.get(ecodes.ABS_RX, (-32768, 32767))
+            return ("gp_axis", "RX", normalize_abs_axis(event.value, lo, hi))
+        if event.code == ecodes.ABS_RY:
+            lo, hi = caps.get(ecodes.ABS_RY, (-32768, 32767))
+            return ("gp_axis", "RY", normalize_abs_axis(event.value, lo, hi))
+        if event.code == ecodes.ABS_BRAKE:
+            lo, hi = caps.get(ecodes.ABS_BRAKE, (0, 1023))
+            return ("gp_axis", "LT", normalize_abs_axis(event.value, lo, hi, trigger=True))
+        if event.code == ecodes.ABS_GAS:
+            lo, hi = caps.get(ecodes.ABS_GAS, (0, 1023))
+            return ("gp_axis", "RT", normalize_abs_axis(event.value, lo, hi, trigger=True))
+        if event.code == ecodes.ABS_Z:
+            if bt_xbox_triggers:
+                lo, hi = caps.get(ecodes.ABS_Z, (0, 65535))
+                return ("gp_axis", "RX", normalize_abs_axis(event.value, lo, hi))
+            lo, hi = caps.get(ecodes.ABS_Z, (0, 255))
+            return ("gp_axis", "LT", normalize_abs_axis(event.value, lo, hi, trigger=True))
+        if event.code == ecodes.ABS_RZ:
+            if bt_xbox_triggers:
+                lo, hi = caps.get(ecodes.ABS_RZ, (0, 65535))
+                return ("gp_axis", "RY", normalize_abs_axis(event.value, lo, hi))
+            lo, hi = caps.get(ecodes.ABS_RZ, (0, 255))
+            return ("gp_axis", "RT", normalize_abs_axis(event.value, lo, hi, trigger=True))
         return None
 
     return None

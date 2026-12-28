@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 
-from .state import OverlayState
+from .state import GAMEPAD_BUTTONS, OverlayState
 
 
 class DemoSource:
@@ -65,3 +65,40 @@ class DemoSource:
                 state.add_scroll(1)
             elif second % 4 == 2:
                 state.add_scroll(-1)
+
+        # Scripted gamepad demo (smooth left/right sticks, analog triggers & face buttons)
+        state.set_gamepad_stick(
+            "L",
+            0.82 * math.cos(self.time * 1.9),
+            0.82 * math.sin(self.time * 1.9),
+        )
+        state.set_gamepad_stick(
+            "R",
+            0.70 * math.sin(self.time * 2.6),
+            0.55 * math.cos(self.time * 2.1),
+        )
+        state.set_gamepad_axis("LT", max(0.0, math.sin(self.time * 1.6)))
+        state.set_gamepad_axis("RT", max(0.0, math.cos(self.time * 1.4)))
+
+        gp_cycle = (
+            "SOUTH",
+            "EAST",
+            "WEST",
+            "NORTH",
+            "LB",
+            "RB",
+            "DPAD_UP",
+            "DPAD_RIGHT",
+            "DPAD_DOWN",
+            "DPAD_LEFT",
+            "L3",
+            "R3",
+        )
+        gp_active = {gp_cycle[int(self.time / 0.65) % len(gp_cycle)]}
+        if int(self.time / 1.8) % 2 == 0:
+            gp_active.add("RB")
+        for btn in GAMEPAD_BUTTONS:
+            if btn in gp_active:
+                state.press_gamepad_button(btn, "demo")
+            else:
+                state.release_gamepad_button(btn, "demo")

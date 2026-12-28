@@ -52,6 +52,7 @@ def resolve_default_config_path(
 
 
 MAP_DISPLAY_MODES = ("box", "clock", "minimal")
+INPUT_MODES = ("kbm", "xbox", "playstation")
 
 # Gameplay slots that players commonly rebind in Dead by Daylight
 REBINDABLE_SLOTS: tuple[str, ...] = (
@@ -164,6 +165,7 @@ class Config:
     accent: str = "#ff334b"
     font: str = "Sans"
     show_input: bool = True
+    input_mode: str = "kbm"
     show_numbers: bool = True
     show_extra_keys: bool = True
     show_mouse: bool = True
@@ -173,6 +175,7 @@ class Config:
     key_bindings: dict[str, str] = field(default_factory=dict)
     mouse_device: str = ""
     keyboard_device: str = ""
+    controller_device: str = ""
     show_history: bool = False
     history_anchor: str = "top-left"
     history_scale: float = 1.0
@@ -276,6 +279,9 @@ def load_config(path: Path) -> Config:
         cfg.font = str(data["font"])
     if "show_input" in data:
         cfg.show_input = bool(data["show_input"])
+    if "input_mode" in data:
+        im = str(data["input_mode"]).strip().lower()
+        cfg.input_mode = im if im in INPUT_MODES else "kbm"
     if "show_numbers" in data:
         cfg.show_numbers = bool(data["show_numbers"])
     if "show_extra_keys" in data:
@@ -294,6 +300,8 @@ def load_config(path: Path) -> Config:
         cfg.mouse_device = str(data["mouse_device"])
     if "keyboard_device" in data:
         cfg.keyboard_device = str(data["keyboard_device"])
+    if "controller_device" in data:
+        cfg.controller_device = str(data["controller_device"])
     if "show_history" in data:
         cfg.show_history = bool(data["show_history"])
     if "history_anchor" in data:
@@ -424,6 +432,7 @@ def save_config(path: Path, cfg: Config) -> None:
             f"accent = {json.dumps(cfg.accent)}",
             f"font = {json.dumps(cfg.font)}",
             f"show_input = {str(cfg.show_input).lower()}",
+            f"input_mode = {json.dumps(cfg.input_mode)}",
             f"show_numbers = {str(cfg.show_numbers).lower()}",
             f"show_extra_keys = {str(cfg.show_extra_keys).lower()}",
             f"show_mouse = {str(cfg.show_mouse).lower()}",
@@ -432,6 +441,7 @@ def save_config(path: Path, cfg: Config) -> None:
             f"show_scroll = {str(cfg.show_scroll).lower()}",
             f"mouse_device = {json.dumps(cfg.mouse_device)}",
             f"keyboard_device = {json.dumps(cfg.keyboard_device)}",
+            f"controller_device = {json.dumps(cfg.controller_device)}",
             f"show_history = {str(cfg.show_history).lower()}",
             f"history_anchor = {json.dumps(cfg.history_anchor)}",
             f"history_scale = {cfg.history_scale:g}",

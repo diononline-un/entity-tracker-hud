@@ -5,11 +5,25 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 LOCAL_LIB="$HOME/.local/opt/gtk4-layer-shell"
-if ! ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so'; then
-    if [[ -d "$LOCAL_LIB/usr/lib" ]]; then
-        export LD_LIBRARY_PATH="$LOCAL_LIB/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        export GI_TYPELIB_PATH="$LOCAL_LIB/usr/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
-    fi
+LAYER_LIB=""
+if ldconfig -p 2>/dev/null | grep -q 'libgtk4-layer-shell\.so'; then
+    LAYER_LIB="$(ldconfig -p 2>/dev/null | awk '/libgtk4-layer-shell\.so(\.0)?[[:space:]]/ { print $NF; exit }')"
+elif [[ -d "$LOCAL_LIB/usr/lib" ]]; then
+    export LD_LIBRARY_PATH="$LOCAL_LIB/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export GI_TYPELIB_PATH="$LOCAL_LIB/usr/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+    for cand in "$LOCAL_LIB/usr/lib/libgtk4-layer-shell.so.0" "$LOCAL_LIB/usr/lib/libgtk4-layer-shell.so"; do
+        if [[ -f "$cand" ]]; then
+            LAYER_LIB="$cand"
+            break
+        fi
+    done
+fi
+
+if [[ -n "$LAYER_LIB" && -f "$LAYER_LIB" && -n "${WAYLAND_DISPLAY:-}" ]]; then
+    case ":${LD_PRELOAD:-}:" in
+        *":$LAYER_LIB:"*) ;;
+        *) export LD_PRELOAD="$LAYER_LIB${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+    esac
 fi
 
 _py_ok() {
