@@ -299,7 +299,11 @@ pub fn check_for_update(current_version: &str) -> UpdateInfo {
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let (chosen, sha_url) = select_platform_asset(assets, cfg!(windows), cfg!(windows));
+    let (chosen, sha_url) = select_platform_asset(
+        assets,
+        cfg!(windows),
+        cfg!(windows) && current_exe_prefers_msi(),
+    );
     let notes_raw = data.get("body").and_then(|v| v.as_str()).unwrap_or("");
     let notes = notes_raw.lines().take(4).collect::<Vec<_>>().join("\n");
 
@@ -342,18 +346,322 @@ pub fn check_for_update(current_version: &str) -> UpdateInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateApplyOutcome {
+    /// Binary was atomically replaced in-place; host should spawn `PathBuf` and exit cleanly.
+    RestartExe(PathBuf),
+    /// Signed/verified Windows MSI was downloaded; host should launch `msiexec /i <path> /passive` and exit.
+    LaunchedMsi(PathBuf),
+}
+
+pub fn is_msi_install_path(exe_path: &Path) -> bool {
+    let low = exe_path.to_string_lossy().to_lowercase().replace('/', "\\");
+    low.contains("\\programs\\entitytrackerhud")
+        || low.contains("\\program files\\entitytrackerhud")
+        || low.contains("\\program files (x86)\\entitytrackerhud")
+}
+
+fn current_exe_prefers_msi() -> bool {
+    std::env::current_exe()
+        .map(|p| is_msi_install_path(&p))
+        .unwrap_or(true)
+}
+
+const MAX_UPDATE_BYTES: u64 = 150 * 1024 * 1024;
+
+fn download_https_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    let safe_url = validate_release_url(url)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(90))
+        .redirects(5)
+        .build();
+    let resp = agent
+        .get(&safe_url)
+        .set("User-Agent", &format!("entity-tracker-hud/{VERSION}"))
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    validate_release_url(resp.get_url())?;
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating temp dir: {e}"))?;
+    }
+    let mut reader = resp.into_reader().take(MAX_UPDATE_BYTES + 1);
+    let mut out = File::create(dest).map_err(|e| format!("Failed creating download file: {e}"))?;
+    let written = io::copy(&mut reader, &mut out).map_err(|e| format!("Download write error: {e}"))?;
+    if written > MAX_UPDATE_BYTES {
+        let _ = fs::remove_file(dest);
+        return Err("Update download exceeded maximum size limit".to_string());
+    }
+    Ok(())
+}
+
+pub fn find_binary_in_dir(root: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if candidates.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                    return Some(p);
+                }
+            }
+        } else if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    for d in subdirs {
+        if let Some(found) = find_binary_in_dir(&d, candidates) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn apply_downloaded_update_asset(
+    asset_path: &Path,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    current_exe: &Path,
+    is_windows: bool,
+) -> Result<UpdateApplyOutcome, String> {
+    if let Some(exp) = expected_sha256 {
+        let actual = sha256_file(asset_path)?;
+        if !actual.eq_ignore_ascii_case(exp.trim()) {
+            return Err(format!(
+                "SHA-256 verification failed for {asset_name} (expected {}, got {actual})",
+                exp.trim()
+            ));
+        }
+    }
+
+    let low = asset_name.to_lowercase();
+    if is_windows && low.ends_with(".msi") {
+        return Ok(UpdateApplyOutcome::LaunchedMsi(asset_path.to_path_buf()));
+    }
+
+    let parent_tmp = asset_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("extracted");
+    let _ = fs::remove_dir_all(&parent_tmp);
+    fs::create_dir_all(&parent_tmp).map_err(|e| format!("Failed creating extract dir: {e}"))?;
+
+    let found_bin = if low.ends_with(".tar.gz") {
+        safe_extract_tar_gz(asset_path, &parent_tmp)?;
+        find_binary_in_dir(&parent_tmp, &["entity-tracker-hud"])
+            .ok_or_else(|| "Archive missing entity-tracker-hud binary".to_string())?
+    } else if low.ends_with(".zip") {
+        safe_extract_zip(asset_path, &parent_tmp)?;
+        let cands: &[&str] = if is_windows {
+            &["EntityTrackerHUD.exe", "entity-tracker-hud.exe"]
+        } else {
+            &["entity-tracker-hud", "EntityTrackerHUD.exe"]
+        };
+        find_binary_in_dir(&parent_tmp, cands)
+            .ok_or_else(|| "ZIP archive missing EntityTrackerHUD executable".to_string())?
+    } else {
+        return Err(format!("Unsupported update asset format: {asset_name}"));
+    };
+
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Cannot resolve executable directory".to_string())?;
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("entity-tracker-hud");
+    let staged = exe_dir.join(format!(".{exe_name}.new"));
+    fs::copy(&found_bin, &staged)
+        .map_err(|e| format!("Failed staging updated binary next to {}: {e}", current_exe.display()))?;
+
+    #[cfg(unix)]
+    if !is_windows {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+    }
+
+    if is_windows {
+        let backup = current_exe.with_extension("exe.old");
+        let _ = fs::remove_file(&backup);
+        if current_exe.exists() {
+            fs::rename(current_exe, &backup)
+                .map_err(|e| format!("Failed moving running exe aside: {e}"))?;
+        }
+        if let Err(e) = fs::rename(&staged, current_exe) {
+            let _ = fs::rename(&backup, current_exe);
+            let _ = fs::remove_file(&staged);
+            return Err(format!("Failed swapping updated executable: {e}"));
+        }
+    } else {
+        fs::rename(&staged, current_exe)
+            .map_err(|e| format!("Failed atomically replacing binary: {e}"))?;
+    }
+
+    let _ = fs::remove_dir_all(&parent_tmp);
+    Ok(UpdateApplyOutcome::RestartExe(current_exe.to_path_buf()))
+}
+
+pub fn download_and_apply_update(
+    info: &UpdateInfo,
+    current_exe: &Path,
+) -> Result<UpdateApplyOutcome, String> {
+    if info.asset_url.trim().is_empty() || info.asset_name.trim().is_empty() {
+        return Err("No downloadable release asset found for this platform".to_string());
+    }
+    let work_dir = std::env::temp_dir().join(format!(
+        "et-hud-update-{}-{}",
+        info.latest_version.replace(['/', '\\', ' '], "_"),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).map_err(|e| format!("Failed creating update temp dir: {e}"))?;
+
+    let asset_path = work_dir.join(&info.asset_name);
+    download_https_to_file(&info.asset_url, &asset_path)?;
+
+    let expected_sha = if !info.sha256_url.trim().is_empty() {
+        let sums_path = work_dir.join("SHA256SUMS.txt");
+        download_https_to_file(&info.sha256_url, &sums_path)?;
+        let txt = fs::read_to_string(&sums_path)
+            .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
+        let map = parse_sha256sums(&txt);
+        let Some(hash) = map.get(&info.asset_name).cloned() else {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(format!(
+                "SHA256SUMS.txt does not contain checksum for {}",
+                info.asset_name
+            ));
+        };
+        Some(hash)
+    } else {
+        None
+    };
+
+    let res = apply_downloaded_update_asset(
+        &asset_path,
+        &info.asset_name,
+        expected_sha.as_deref(),
+        current_exe,
+        cfg!(windows),
+    );
+    if !matches!(res, Ok(UpdateApplyOutcome::LaunchedMsi(_))) {
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn semver_allowlist_and_sha_parsing_match_python() {
         assert_eq!(parse_version("v0.10.0"), (0, 10, 0));
         assert!(is_newer_version("0.10.0", "0.9.0"));
         assert!(!is_newer_version("0.10.0", "0.10.0"));
-        assert!(validate_release_url("https://github.com/diononline-un/entity-tracker-hud/releases/latest").is_ok());
+        assert!(validate_release_url(
+            "https://github.com/diononline-un/entity-tracker-hud/releases/latest"
+        )
+        .is_ok());
         assert!(validate_release_url("http://github.com/x").is_err());
         assert!(validate_release_url("https://evil.example.com/a.zip").is_err());
         assert!(safe_join_member(Path::new("/tmp/x"), Path::new("../../etc/passwd")).is_err());
+        assert!(is_msi_install_path(Path::new(
+            r"C:\Users\Alex\AppData\Local\Programs\EntityTrackerHUD\EntityTrackerHUD.exe"
+        )));
+        assert!(!is_msi_install_path(Path::new(
+            r"C:\Tools\Portable\EntityTrackerHUD.exe"
+        )));
+    }
+
+    #[test]
+    fn tar_gz_self_replace_verifies_sha256_and_replaces_atomically() {
+        let base = std::env::temp_dir().join(format!("et-upd-test-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let current_exe = base.join("entity-tracker-hud");
+        fs::write(&current_exe, b"old-binary-v1").unwrap();
+
+        let archive_path = base.join("entity-tracker-hud-linux-x86_64.tar.gz");
+        {
+            let f = File::create(&archive_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let payload = b"new-binary-v2";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "entity-tracker-hud/entity-tracker-hud", &payload[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let good_sha = sha256_file(&archive_path).unwrap();
+        // Wrong checksum must fail closed without touching binary
+        let bad = apply_downloaded_update_asset(
+            &archive_path,
+            "entity-tracker-hud-linux-x86_64.tar.gz",
+            Some(&"0".repeat(64)),
+            &current_exe,
+            false,
+        );
+        assert!(bad.is_err());
+        assert_eq!(fs::read(&current_exe).unwrap(), b"old-binary-v1");
+
+        // Good checksum atomically replaces binary
+        let ok = apply_downloaded_update_asset(
+            &archive_path,
+            "entity-tracker-hud-linux-x86_64.tar.gz",
+            Some(&good_sha),
+            &current_exe,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok, UpdateApplyOutcome::RestartExe(current_exe.clone()));
+        assert_eq!(fs::read(&current_exe).unwrap(), b"new-binary-v2");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_zip_swap_moves_old_exe_aside() {
+        let base = std::env::temp_dir().join(format!("et-upd-test-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let current_exe = base.join("EntityTrackerHUD.exe");
+        fs::write(&current_exe, b"old-win-exe").unwrap();
+
+        let zip_path = base.join("entity-tracker-hud-windows-x64.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("EntityTrackerHUD/EntityTrackerHUD.exe", opts)
+                .unwrap();
+            zw.write_all(b"new-win-exe-v2").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let sha = sha256_file(&zip_path).unwrap();
+        let ok = apply_downloaded_update_asset(
+            &zip_path,
+            "entity-tracker-hud-windows-x64.zip",
+            Some(&sha),
+            &current_exe,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok, UpdateApplyOutcome::RestartExe(current_exe.clone()));
+        assert_eq!(fs::read(&current_exe).unwrap(), b"new-win-exe-v2");
+        assert_eq!(
+            fs::read(current_exe.with_extension("exe.old")).unwrap(),
+            b"old-win-exe"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

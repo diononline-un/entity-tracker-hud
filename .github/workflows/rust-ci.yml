@@ -3,6 +3,7 @@ name: Rust HUD CI & Parity Validation
 on:
   push:
     branches:
+      - main
       - rust-v2
   pull_request:
     paths:
@@ -37,12 +38,12 @@ jobs:
           ls -lh target/release/entity-tracker-hud
           ldd target/release/entity-tracker-hud
 
-      - name: Verify zero GTK / X11 / xcb / Wayland / xkbcommon shared-library deps
+      - name: Verify zero GTK / X11 / xcb / Wayland / xkbcommon / libdbus shared-library deps
         working-directory: rust
         run: |
           LIBS="$(ldd target/release/entity-tracker-hud)"
           echo "$LIBS"
-          ! echo "$LIBS" | grep -E "libgtk|libgdk|libpango|libcairo|libwayland|libX11|libxcb|libxkbcommon"
+          ! echo "$LIBS" | grep -E "libgtk|libgdk|libpango|libcairo|libwayland|libX11|libxcb|libxkbcommon|libdbus"
 
       - name: Differential parity & dimension check vs Python v0.10.0
         working-directory: rust

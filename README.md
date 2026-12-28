@@ -2,64 +2,73 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/diononline-un/entity-tracker-hud?label=release&color=ff334b)](https://github.com/diononline-un/entity-tracker-hud/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2010%2F11-18181c)](https://github.com/diononline-un/entity-tracker-hud/releases/latest)
-[![Python](https://img.shields.io/badge/python-3.11%2B-18181c)](pyproject.toml)
+[![Engine](https://img.shields.io/badge/engine-Native%20Rust%20(Zero%20Deps)-ff334b)](rust/README.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-232328)](LICENSE)
 
-Click-through, zero-hook desktop HUD suite for **Dead by Daylight** on **Linux (Wayland & X11)** and **Windows 10/11**, built around the [Entity Tracker](https://entity-tracker.com) design system.
+Click-through, zero-dependency, single-binary **Native Rust** desktop HUD suite for **Dead by Daylight** on **Linux (Wayland & X11)** and **Windows 10/11**, built around the [Entity Tracker](https://entity-tracker.com) Seamless Tiling design system (`DESIGN.md` v1.21).
 
 ![Entity Tracker Desktop HUD Suite](docs/callout-preview.png)
 
-Every widget renders onto an independent click-through overlay surface (`gtk4-layer-shell` on Wayland, X11 input-shape fallback on GNOME/X11, and Win32 `UpdateLayeredWindow` on Windows) without stealing focus, grabbing input devices, or touching the game process.
+Every overlay and the `656 × 736` Obsidian Settings window render with **pixel-identical vector precision** across Linux and Windows using pure Rust (`tiny-skia` + `cosmic-text`) — **no Python, no GTK4, no Cairo, no Qt, no tkinter, and no C GUI or `libdbus` dependencies**.
 
 ---
 
-## Quick Install
+## Simple End-User Install
 
-### Windows 10 / 11
+### Windows 10 / 11 (1-Click Installer)
 
-1. Download **[`EntityTrackerHUD-x64.msi`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/EntityTrackerHUD-x64.msi)** from [GitHub Releases](https://github.com/diononline-un/entity-tracker-hud/releases/latest) ([`SHA256SUMS.txt`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/SHA256SUMS.txt)) — standalone per-user installer, **no Python or admin rights required** (click Windows SmartScreen *More info → Run anyway* once for this open-source build).
-2. Keep Dead by Daylight in **Borderless Windowed** mode (DBD's default) and launch **Entity Tracker HUD** from the Start Menu or Desktop shortcut. Use the **System Tray** icon to reopen settings, toggle individual overlays, or quit cleanly.
-3. Optional: enable **OBS WebSocket v5** (`Tools → WebSocket Server Settings`, port `4455`) if you want automatic audio-triggered trial recording on Windows. *(Portable Python archive [`entity-tracker-hud-windows-x64.zip`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/entity-tracker-hud-windows-x64.zip) remains available.)*
+1. Download and double-click **[`EntityTrackerHUD-x64.msi`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/EntityTrackerHUD-x64.msi)** from [GitHub Releases](https://github.com/diononline-un/entity-tracker-hud/releases/latest) ([`SHA256SUMS.txt`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/SHA256SUMS.txt)).
+   - Per-user installer — **no admin rights, no Python, no runtime libraries needed**.
+   - On Windows SmartScreen for this open-source build, click **More info → Run anyway** once.
+2. Keep Dead by Daylight in **Borderless Windowed** mode (default) and launch **Entity Tracker HUD** from the Start Menu or Desktop shortcut.
+3. Click the **System Tray** icon (or press **`F8`** anytime) to open/hide Settings, toggle overlays, check for 1-click updates, or quit cleanly. Launching a second time focuses your running Settings window instead of stacking duplicates.
+4. *(Optional)* Portable single-file archive [`entity-tracker-hud-windows-x64.zip`](https://github.com/diononline-un/entity-tracker-hud/releases/latest/download/entity-tracker-hud-windows-x64.zip) is also available. Enable **OBS WebSocket v5** (`Tools → WebSocket Server Settings`, port `4455`) if you want automatic audio-triggered recording on Windows.
 
 ### Linux (Arch / CachyOS / Ubuntu / Debian / Fedora / openSUSE / SteamOS)
 
-One-line self-healing installer (downloads latest release, verifies SHA-256, installs dependencies with distro/venv fallbacks, creates the Start Menu `.desktop` entry, and refreshes KDE Plasma 6 / GNOME / Noctalia caches):
+One command — downloads the prebuilt SHA-256-verified single binary (~6 MB), creates your Start Menu entry + Clairvoyance icon, and never touches your existing `config.toml`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/scripts/install-linux.sh | bash
 ```
 
-To repair or recreate only the Start Menu entry on an existing install:
-
-```bash
-entity-tracker-hud --install-desktop
-# or inside the cloned repository:
-./install.sh --repair-entry
-```
-
-> **Linux input device access:** `install.sh` automatically configures a passive `udev` `uaccess` rule for immediate keyboard, mouse, and controller read access (no logout or reboot needed). If `/dev/input/event*` is still blocked, click **"Grant input access"** right inside Settings, or run `entity-tracker-hud --setup-input` (run `entity-tracker-hud --doctor` to inspect all Linux dependencies & permissions).
+> **Preview / build from `rust-v2` directly:**
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/rust-v2/scripts/install-linux.sh | bash
+> ```
+>
+> **Linux input device access:** Pass `--setup-input` (or click **"Grant input access"** directly inside Settings) to install the passive `udev` `uaccess` rule for immediate keyboard, mouse, and controller reads without logging out. Run `entity-tracker-hud --doctor` anytime for a health check.
 
 ---
 
-## Six Modular HUD Elements
+## Built-In Quality-of-Life
 
-All six elements can be toggled independently, positioned freely on a live **16:9 drag-and-drop monitor canvas** (with 9 magnetic snap anchors; hold `Shift` for free placement), and scaled globally (`Master scale`) or individually. Press **`F8`** from anywhere (configurable across `F1–F12`) to show or hide the Settings window at any time.
+- **Single-Instance Lock (Linux & Windows):** Launching the app twice never stacks duplicate overlays — it wakes and raises your running Settings window cleanly (`flock` + `SIGUSR1` on Linux, Named Mutex + Win32 wake message on Windows).
+- **Native System Tray (Linux & Windows):** Clairvoyance eye icon in your tray (`StatusNotifierItem` over pure-Rust D-Bus on Linux, `Shell_NotifyIconW` on Windows) — left-click toggles Settings; right-click toggles overlays, checks for updates, or quits cleanly.
+- **1-Click SHA-256 Auto-Updater:** Checks GitHub Releases asynchronously, downloads only from the HTTPS GitHub allowlist, verifies `SHA256SUMS.txt`, atomically swaps the binary (or launches the Windows `.msi` upgrade), and restarts cleanly.
+
+---
+
+## Seven Modular HUD Overlays
+
+Every element can be toggled independently, positioned on a live **16:9 drag-and-drop monitor canvas** (with 9 magnetic snap anchors; hold `Shift` for free placement), and scaled globally (`Master scale`) or individually. Press **`F8`** from anywhere (configurable across `F1–F12`) to toggle Settings.
 
 | HUD Element | Purpose | Controls / Data Source |
 |---|---|---|
-| **1. Input Overlay (KBM · Xbox · PlayStation)** | Keyboard + mouse compass (`1–5`, `WASD`, `Q/E/R/F`, `SHIFT/CTRL/ALT/SPACE`, `M1–M5`, scroll), or minimalistic **Xbox** / **PlayStation** controller layouts with analog sticks & triggers | Passive `evdev` (Linux) / Win32 Raw Input `WM_INPUT` + `XInput` / `winmm` (Windows) |
-| **2. Recent Form Strip** | Live match outcomes (`website`, `cvd` colour-blind, or `mono` palette) with **All / Survivor / Killer** role filter, cut-corner losses, and day dividers | `GET /api/v1/matches` (`et_…` token stored in OS keyring via `libsecret` / Windows Credential Locker) |
-| **3. Home Stats & Streaks Board** | Entity Tracker Home widgets in `0 px` Obsidian tiles: **Overall / Survivor / Killer** current streak + **`HIGH` / `LOW`** streak bounds, escape & kill winrates, optional **Today's Session**, and side-by-side **`RECENT SURVIVOR`** & **`RECENT KILLER`** form strips | `GET /api/v1/stats` (`read:stats`) + automatic match-derived fallback from `GET /api/v1/matches` (`read:matches`) |
-| **4. Chase Stopwatch** | Split-tenth chase timer with session summary (`# · avg · best`) and recent chase chips | Global `F1` Start/Stop · `F2` Cancel · `F3` Reset (rebindable across `F1–F12`) |
-| **5. Automatic Trial Recorder** | Silence-gated full-trial recording (`prelobby` or `loadscreen` start → post-scoreboard unload stop), `>10m` amber cue, idle reminder, and verified `rclone` cloud queue | `F4` manual override · PipeWire + `gpu-screen-recorder` (Linux) / WASAPI + OBS WebSocket v5 (Windows) |
-| **6. Comp Clock Callout Maps** | Vector `1–12` o'clock tactical schematics for **all 22 Realms, 46 Maps & 59 Comp/Custom Variants** (including 2-floor `LOWER \| UPPER` indoor maps, Main Building, and Killer Shack window/pallet orientation) | Automatic **3-Shot Spawn OCR** (`+0.7s / +1.8s / +3.0s`) + **Numpad Blind-Grid** + `F5` Type-to-Filter + `F6` Display Mode |
+| **1. Input Overlay (KBM · Xbox · PlayStation)** | Keyboard + mouse compass (`1–5`, `WASD`, `Q/E/R/F`, `SHIFT/CTRL/ALT/SPACE`, `M1–M5`, scroll) or minimalistic **Xbox** / **PlayStation** controller layouts with analog sticks & triggers | Passive `evdev` (Linux) / Win32 Raw Input `WM_INPUT` + `XInput` (Windows) |
+| **2. Moonwalk Rhythm Coach** | Real-time Survivor moonwalk cadence indicator (`A ↔ D` hold-time bar & `NOW!` switch flash for KBM; rear-hemisphere stick arc for Controller) with configurable target rhythm (`115–220 ms`), live/best flip streak, and optional auto-hide | 100% passive keyboard/controller input stream |
+| **3. Recent Form Strip** | Live match outcomes (`website`, `cvd` colour-blind, or `mono` palette) with **All / Survivor / Killer** role filter, cut-corner losses, and day dividers | `GET /api/v1/matches` (`et_…` token in OS keyring) |
+| **4. Mix-and-Match Home Stats Board** | Freely combine any subset of **7 Entity Tracker Home widgets**: Overall streak, Survivor streak + escape%, Killer streak + win%, Today's Session, **Recent Survivor** strip, **Recent Killer** strip, and **Top Killer Matchups** | `GET /api/v1/stats` (`read:stats`) + match-derived fallback (`read:matches`) |
+| **5. Chase Stopwatch** | Split-tenth chase timer with session summary (`# · avg · best`) and recent chase chips | Global `F1` Start/Stop · `F2` Cancel · `F3` Reset (rebindable across `F1–F12`) |
+| **6. Automatic Trial Recorder & Bookmarks** | Silence-gated local trial recording (`prelobby` or `loadscreen` start → post-scoreboard unload stop), `>10m` amber cue, short-clip auto-discard, **`F7` Highlight Bookmarks**, and **`.meta.json` Auto-Clip Tagging** (OCR map + Entity Tracker API result) | `F4` manual override · `F7` bookmark · PipeWire + `gpu-screen-recorder` (Linux) / WASAPI + OBS-WebSocket v5 (Windows). Optional personal `dbd-post-save.sh` / `dbd-drive-upload.service` hooks are auto-detected if present on Linux. |
+| **7. Comp Clock Callout Maps** | Vector `1–12` o'clock schematics for **all 22 Realms, 46 Maps & 59 Comp/Custom Variants** (incl. 2-floor indoor maps, Main Building, Killer Shack window/pallet sides, live **API Map Escape%/Win% badge**, and 1-click **Sync catalog**) | Automatic **3-Shot Spawn OCR** (`+0.7s / +1.8s / +3.0s`) + **Numpad Blind-Grid** + `F5` Type-to-Filter + `F6` Display Mode |
 
 ---
 
 ## In-Game Map Selection (Zero Focus Steal)
 
-1. **Automatic 3-Shot Spawn Detection:** When the silent match loading screen (`< -62 dBFS` for `≥ 6 s`) transitions into trial audio (`> -55 dBFS`), the overlay crops the bottom-left map banner three times (`+0.7 s`, `+1.8 s`, `+3.0 s`) and fuzzy-matches English and German map/realm titles locally. When post-trial unload silence returns you to the lobby, the card collapses back to `CALLOUTS · Waiting · F5`.
-2. **Numpad Blind-Grid (NumLock-independent hardware scancodes):** Dead by Daylight leaves the Numpad unbound, allowing instant single-handed control even mid-chase — ideal for switching to Custom/Comp variants (`Var II–V`) right after Auto-OCR:
+1. **Automatic 3-Shot Spawn Detection:** When the silent match loading screen (`< -62 dBFS` for `≥ 6 s`) transitions into trial audio (`> -55 dBFS`), the HUD crops the bottom-left map banner three times (`+0.7 s`, `+1.8 s`, `+3.0 s`) and fuzzy-matches English and German map/realm titles locally (`grim`/`import` + `tesseract` on Linux; native in-process WinRT `Windows.Media.Ocr` on Windows). When post-trial unload silence returns you to the lobby, the card collapses back to `CALLOUTS · Waiting · F5`.
+2. **Numpad Blind-Grid (NumLock-independent hardware scancodes):**
 
 ```text
 ┌─────────────────┬─────────────────┬─────────────────┐
@@ -81,18 +90,17 @@ All six elements can be toggled independently, positioned freely on a live **16:
 
 ---
 
-## Cross-Platform Architecture
+## Cross-Platform Native Rust Architecture
 
-Domain logic, vector layout geometry, and Cairo rendering are shared across platforms; thin OS adapters provide passive system signals:
-
-| Subsystem | Shared Core (`dbd_overlay/`) | Linux Adapter | Windows 10/11 Adapter |
+| Subsystem | Shared Rust Core (`rust/crates/`) | Linux Native Host | Windows 10/11 Native Host |
 |---|---|---|---|
-| **Vector Rendering** | `render.py` + `layout.py` (`pycairo` + Entity Tracker v1.21 tokens) | `Gtk.DrawingArea` + `PangoCairo` | `cairo.ImageSurface` → Win32 `UpdateLayeredWindow` |
-| **Window Surface** | `position.py` (9 anchors + normalized `0..1` canvas ratios) | `gtk4-layer-shell` (`OVERLAY`, empty `cairo.Region`) + X11 fallback | `WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` |
-| **Global Input** | `state.py`, `chase.py`, `map_callout.py` | `/dev/input/event*` (`evdev`, no grab) | Win32 Raw Input `WM_INPUT` (`RIDEV_INPUTSINK`, no `WH_KEYBOARD_LL` hook) |
-| **Audio Silence Gate** | `AutoRecordEngine` (`< -62 dBFS` / `> -55 dBFS` state machine) | PipeWire `parec --monitor-stream` | WASAPI `IAudioMeterInformation::GetPeakValue` (`pycaw`) |
-| **Spawn Banner OCR** | `match_ocr_banner()` + [`maps_callouts.json`](dbd_overlay/data/maps_callouts.json) | `grim` / KDE / X11 crop → `tesseract --psm 6` | `mss` crop → built-in `Windows.Media.Ocr` (WinRT) |
-| **Trial Recording** | `RecordState` | `gpu-screen-recorder` (dual-track HEVC 10-bit) + `rclone` queue | `obs_recorder.py` (OBS WebSocket v5 `127.0.0.1:4455`) |
+| **Vector & UI Rendering** | `et-render` + `et-settings` (`tiny-skia` + `cosmic-text`, `0 px` DESIGN.md v1.21) | Shared premultiplied BGRA surfaces (zero GTK/Cairo/Pango) | Shared premultiplied BGRA surfaces → `UpdateLayeredWindow` |
+| **Window Surface** | `et-core::position` (9 anchors + normalized `0..1` ratios) | `smithay-client-toolkit` `zwlr_layer_shell_v1` + `x11rb` fallback | `WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` |
+| **Single-Instance & Tray** | Unified `PlatformEvent` routing | `flock` + `SIGUSR1` + pure-Rust `ksni`/`zbus` tray (zero `libdbus`) | Win32 Named Mutex + `Shell_NotifyIconW` + Clairvoyance `HICON` |
+| **Global Input** | `et-core::{state, chase, moonwalk, map_callout}` | Passive `/dev/input/event*` (`evdev`, no `EVIOCGRAB`) | Passive Win32 Raw Input `WM_INPUT` (`RIDEV_INPUTSINK`) + `XInput` |
+| **Audio Silence Gate** | `et-core::recorder::AutoRecordEngine` | PipeWire `parec --monitor-stream` | WASAPI `IAudioMeterInformation::GetPeakValue` |
+| **Spawn Banner OCR** | `et-core::map_callout::match_ocr_banner()` | `grim` / `import` crop → `tesseract --psm 6` | GDI crop → native in-process WinRT `Windows.Media.Ocr` |
+| **Trial Recording** | `et-core::{recorder, bookmarks, obs_recorder}` | Local `gpu-screen-recorder` (optional `dbd-post-save.sh` / queue hook) | Pure-Rust RFC 6455 OBS-WebSocket v5 (`127.0.0.1:4455`) |
 
 ---
 
@@ -100,9 +108,10 @@ Domain logic, vector layout geometry, and Cairo rendering are shared across plat
 
 Dead by Daylight runs under **Easy Anti-Cheat (EAC)**. `entity-tracker-hud` is engineered strictly as an external passive desktop utility:
 
-- **No process or memory access:** Does not open handles to `DeadByDaylight`, read process memory, inject DLLs, hook DXGI/Vulkan swapchains, or attempt to decrypt DBD's encrypted `DeadByDaylight.log`.
-- **No synthetic input or device grabs:** Reads input events passively without `EVIOCGRAB` or low-level global hook chains (`WH_KEYBOARD_LL`).
-- **Secret hygiene:** Personal Entity Tracker tokens (`et_…`, scopes `read:matches` + optional `read:stats`) are stored exclusively in the OS keyring (`libsecret` / Windows Credential Manager) or read from `ENTITY_TRACKER_TOKEN` — never persisted in `config.toml`.
+- **No process or memory access:** Never opens handles to `DeadByDaylight`, reads process memory, injects DLLs, hooks DXGI/Vulkan swapchains, or decrypts `DeadByDaylight.log`.
+- **No synthetic input or device grabs:** Reads input passively without `EVIOCGRAB` or `WH_KEYBOARD_LL` hooks.
+- **Secret hygiene:** Personal Entity Tracker API tokens (`et_…`, read-only `read:matches` + optional `read:stats`) live exclusively in the OS keyring (`secret-tool`/`libsecret` or Windows Credential Manager) or `ENTITY_TRACKER_TOKEN` — never written to `config.toml`.
+- **Verified updates:** The in-app updater only downloads over HTTPS from GitHub's release hosts and verifies `SHA256SUMS.txt` before replacing any file.
 
 *(As with any third-party desktop utility, use at your own discretion; no software outside Behaviour Interactive can guarantee anti-cheat decisions.)*
 
@@ -111,23 +120,23 @@ Dead by Daylight runs under **Easy Anti-Cheat (EAC)**. `entity-tracker-hud` is e
 ## CLI & Development
 
 ```bash
-# Start normally (opens HUD + settings window; press F8 anytime to show/hide settings)
-./run.sh
+# Launch normally (opens HUD + Settings; press F8 anytime to toggle Settings)
+entity-tracker-hud
 
-# Start HUD only (headless / autostart)
-./run.sh --no-settings
+# Start HUD minimized to System Tray (ideal for autostart)
+entity-tracker-hud --no-settings
 
-# Preview all 6 overlays with scripted demo state (no game required)
-./run.sh --demo --map --chase --history --stats --recording
+# Preview all 7 overlays with scripted demo state (no game required)
+entity-tracker-hud --demo --moonwalk --map --chase --history --stats --recording
 
-# List detected physical keyboards and pointers
-./run.sh --list-devices
+# Diagnostics (monitors, input access, OCR, PipeWire/WASAPI, recorder hook)
+entity-tracker-hud --doctor
 
-# Run the full cross-platform unit & headless Cairo test suite (111 tests)
-python3 -m unittest discover -s tests -v
+# Build & run full Rust workspace tests from source
+cd rust && cargo test --workspace && cargo build --release -p et-hud
 ```
 
-Coding agents and contributors: read **[`AGENTS.md`](AGENTS.md)** before modifying domain modules, design tokens, or `maps_callouts.json`.
+Coding agents and contributors: read **[`AGENTS.md`](AGENTS.md)** before modifying domain logic, design tokens, or `maps_callouts.json`.
 
 ## License
 

@@ -108,10 +108,20 @@ pub enum PlatformEvent {
     OcrBannerText { text: String },
     /// Completed passive HTTPS callout catalog sync from entity-tracker.com
     CatalogSynced { result: Result<(et_core::map_callout::MapCatalog, usize), String> },
+    /// Completed background GitHub Releases update check
+    UpdateChecked { info: et_core::updater::UpdateInfo, manual: bool },
+    /// Completed background 1-click SHA-256 update download & binary apply
+    UpdateApplied { result: Result<et_core::updater::UpdateApplyOutcome, String> },
     /// Settings window UI event
     SettingsUi(UiEvent),
+    /// Single-instance wake signal: always show & raise Settings window
+    ShowSettings,
     /// System tray or hotkey requested toggling Settings window
     ToggleSettings,
+    /// System tray menu requested toggling an overlay on/off
+    TrayToggleOverlay(OverlayKind),
+    /// System tray menu requested checking GitHub Releases for updates
+    TrayCheckUpdates,
     /// System tray or OS signal requested clean application quit
     Quit,
 }
@@ -141,7 +151,21 @@ pub trait PlatformSystem: Send + Sync {
     #[allow(dead_code)]
     fn is_dbd_focused(&self) -> bool;
     fn capture_banner_ocr(&self, monitor: &MonitorInfo) -> Option<String>;
-    fn start_recording(&self, min_seconds: i32) -> Result<String, String>;
+    fn start_recording(
+        &self,
+        min_seconds: i32,
+        monitor: &str,
+        mic_source: &str,
+    ) -> Result<String, String>;
     fn stop_recording(&self, min_seconds: i32) -> Result<String, String>;
     fn is_recording(&self) -> bool;
+    /// True when an external upload queue / post-save hook owns finalized clips (e.g. personal GDrive rclone service).
+    fn has_external_post_save_hook(&self) -> bool {
+        false
+    }
+    /// Launch freshly applied executable or Windows MSI installer right before exiting.
+    fn launch_updated_binary(
+        &self,
+        outcome: &et_core::updater::UpdateApplyOutcome,
+    ) -> Result<(), String>;
 }

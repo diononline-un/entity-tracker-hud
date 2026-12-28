@@ -24,7 +24,7 @@ use et_core::history::{
 };
 use et_core::layout::{
     build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
-    build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_ext,
+    build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_custom,
     InputLayout,
 };
 use et_core::map_callout::{
@@ -36,7 +36,7 @@ use et_core::recorder::{
     count_queued_uploads, default_dbd_video_dir, format_clock, AutoRecordEngine, RecordState,
 };
 use et_core::state::OverlayState;
-use et_core::updater::{check_for_update, UpdateInfo};
+use et_core::updater::{check_for_update, download_and_apply_update, UpdateApplyOutcome, UpdateInfo};
 use et_core::VERSION;
 use et_render::canvas::{pixmap_to_bgra_premul, TextEngine};
 use et_render::chase_record::{render_chase_overlay, render_record_overlay};
@@ -100,6 +100,7 @@ pub struct HudRuntime {
     map_mode_hk_sources: HashSet<String>,
     update_info: Option<UpdateInfo>,
     update_checked: bool,
+    pending_restart: Option<UpdateApplyOutcome>,
 
     active_clip_bookmarks: Vec<HighlightBookmark>,
     clip_started_utc: Option<String>,
@@ -305,6 +306,7 @@ impl HudRuntime {
             map_mode_hk_sources: HashSet::new(),
             update_info: None,
             update_checked: false,
+            pending_restart: None,
             active_clip_bookmarks: Vec::new(),
             clip_started_utc: None,
             clip_started_at: None,
@@ -312,6 +314,10 @@ impl HudRuntime {
             pending_clip_tag: None,
             last_seen_match_id,
         }
+    }
+
+    pub fn take_pending_restart(&mut self) -> Option<UpdateApplyOutcome> {
+        self.pending_restart.take()
     }
 
     pub fn elapsed_sec(&self) -> f64 {
@@ -357,8 +363,84 @@ impl HudRuntime {
             PlatformEvent::Quit => {
                 self.quit_requested = true;
             }
+            PlatformEvent::ShowSettings => {
+                self.settings_visible = true;
+                self.settings_dirty = true;
+                if !self.update_checked && !self.demo_mode {
+                    self.update_checked = true;
+                    self.start_update_check(false);
+                }
+            }
             PlatformEvent::ToggleSettings => {
                 self.settings_visible = !self.settings_visible;
+                self.settings_dirty = true;
+                if self.settings_visible && !self.update_checked && !self.demo_mode {
+                    self.update_checked = true;
+                    self.start_update_check(false);
+                }
+            }
+            PlatformEvent::TrayToggleOverlay(kind) => {
+                let field = match kind {
+                    OverlayKind::Input => {
+                        self.config.show_input = !self.config.show_input;
+                        "show_input"
+                    }
+                    OverlayKind::History => {
+                        self.config.show_history = !self.config.show_history;
+                        "show_history"
+                    }
+                    OverlayKind::Stats => {
+                        self.config.show_stats = !self.config.show_stats;
+                        "show_stats"
+                    }
+                    OverlayKind::Chase => {
+                        self.config.show_chase = !self.config.show_chase;
+                        "show_chase"
+                    }
+                    OverlayKind::Record => {
+                        self.config.show_recording = !self.config.show_recording;
+                        "show_recording"
+                    }
+                    OverlayKind::Map => {
+                        self.config.show_map = !self.config.show_map;
+                        "show_map"
+                    }
+                    OverlayKind::Moonwalk => {
+                        self.config.show_moonwalk = !self.config.show_moonwalk;
+                        "show_moonwalk"
+                    }
+                };
+                self.apply_settings_action(SettingsAction::ConfigChanged(field.to_string()), now);
+            }
+            PlatformEvent::TrayCheckUpdates => {
+                self.settings_visible = true;
+                self.start_update_check(true);
+            }
+            PlatformEvent::UpdateChecked { info, manual } => {
+                self.apply_update_check_result(info, manual);
+            }
+            PlatformEvent::UpdateApplied { result } => {
+                self.settings_ui.update_banner.busy = false;
+                match result {
+                    Ok(outcome) => {
+                        self.settings_ui.update_banner.message = match &outcome {
+                            UpdateApplyOutcome::RestartExe(_) => {
+                                "Update verified (SHA-256) — restarting Entity Tracker HUD…".to_string()
+                            }
+                            UpdateApplyOutcome::LaunchedMsi(_) => {
+                                "Update verified (SHA-256) — launching Windows installer…".to_string()
+                            }
+                        };
+                        self.settings_ui.update_banner.can_apply = false;
+                        self.pending_restart = Some(outcome);
+                        self.quit_requested = true;
+                    }
+                    Err(err) => {
+                        self.settings_ui.update_banner.message = format!("Update failed: {err}");
+                        self.settings_ui.update_banner.visible = true;
+                        self.settings_ui.update_banner.can_apply = true;
+                    }
+                }
                 self.settings_dirty = true;
             }
             PlatformEvent::Key {
@@ -529,7 +611,11 @@ impl HudRuntime {
                     if cmd == Some("start") && !is_rec {
                         if self
                             .system
-                            .start_recording(self.config.record_min_seconds)
+                            .start_recording(
+                                self.config.record_min_seconds,
+                                &self.active_monitor.name,
+                                &self.config.record_mic,
+                            )
                             .is_ok()
                         {
                             self.record_state.mark_started(now);
@@ -618,7 +704,7 @@ impl HudRuntime {
             if pressed && !was && !text_focused {
                 self.settings_visible = !self.settings_visible;
                 self.settings_dirty = true;
-                if self.settings_visible && !self.update_checked {
+                if self.settings_visible && !self.update_checked && !self.demo_mode {
                     self.update_checked = true;
                     self.start_update_check(false);
                 }
@@ -667,7 +753,11 @@ impl HudRuntime {
                     self.record_engine.on_manual_toggle(false);
                 } else if self
                     .system
-                    .start_recording(self.config.record_min_seconds)
+                    .start_recording(
+                        self.config.record_min_seconds,
+                        &self.active_monitor.name,
+                        &self.config.record_mic,
+                    )
                     .is_ok()
                 {
                     self.record_state.mark_started(now);
@@ -745,7 +835,7 @@ impl HudRuntime {
     }
 
     fn on_recording_stopped(&mut self, now: f64) {
-        if !self.config.record_auto_tag_clips {
+        if !self.config.record_auto_tag_clips || self.system.has_external_post_save_hook() {
             self.active_clip_bookmarks.clear();
             self.clip_started_at = None;
             return;
@@ -998,11 +1088,23 @@ impl HudRuntime {
             }
             SettingsAction::ApplyUpdate => {
                 if let Some(info) = self.update_info.clone() {
-                    self.settings_ui.update_banner.message = format!(
-                        "Download latest release v{} from {}",
-                        info.latest_version, info.release_url
-                    );
-                    self.settings_dirty = true;
+                    if !self.settings_ui.update_banner.busy && !info.asset_url.is_empty() {
+                        self.settings_ui.update_banner.busy = true;
+                        self.settings_ui.update_banner.can_apply = false;
+                        self.settings_ui.update_banner.message = format!(
+                            "Downloading v{} ({}) & verifying SHA-256…",
+                            info.latest_version, info.asset_name
+                        );
+                        self.settings_dirty = true;
+                        let tx = self.event_tx.clone();
+                        thread::spawn(move || {
+                            let res = match std::env::current_exe() {
+                                Ok(exe) => download_and_apply_update(&info, &exe),
+                                Err(e) => Err(format!("Could not locate current executable: {e}")),
+                            };
+                            let _ = tx.send(PlatformEvent::UpdateApplied { result: res });
+                        });
+                    }
                 }
             }
             SettingsAction::GrantInputAccess => {
@@ -1028,10 +1130,20 @@ impl HudRuntime {
     }
 
     fn start_update_check(&mut self, manual: bool) {
+        if self.settings_ui.update_banner.busy {
+            return;
+        }
         self.settings_ui.update_banner.busy = true;
         self.settings_ui.update_banner.button_label = format!("v{VERSION} · Checking…");
         self.settings_dirty = true;
-        let info = check_for_update(VERSION);
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let info = check_for_update(VERSION);
+            let _ = tx.send(PlatformEvent::UpdateChecked { info, manual });
+        });
+    }
+
+    fn apply_update_check_result(&mut self, info: UpdateInfo, manual: bool) {
         self.settings_ui.update_banner.busy = false;
         if !info.error.is_empty() {
             self.settings_ui.update_banner.button_label = format!("v{VERSION} · Check updates");
@@ -1251,12 +1363,13 @@ impl HudRuntime {
                 }
                 OverlayKind::Stats => {
                     let eff = self.config.effective_scale(self.config.stats_scale);
-                    let lay = build_stats_layout_ext(
+                    let lay = build_stats_layout_custom(
                         self.config.stats_show_overall,
                         self.config.stats_show_survivor,
                         self.config.stats_show_killer,
                         self.config.stats_show_session,
-                        self.config.stats_show_recent_roles,
+                        self.config.stats_show_recent_survivor,
+                        self.config.stats_show_recent_killer,
                         self.config.stats_show_matchups,
                         eff,
                     );

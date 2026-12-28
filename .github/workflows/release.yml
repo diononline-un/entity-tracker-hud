@@ -1,4 +1,4 @@
-name: Release HUD
+name: Release HUD (Native Rust)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.8.0)'
+        description: 'Release tag to publish (e.g. v2.0.0)'
         required: true
         type: string
 
@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   build-linux:
+    name: Build Native Rust Linux Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -23,56 +24,71 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
-      - name: Install system Cairo, Pillow & zip
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-cairo python3-pil python3-pip python3-setuptools python3-wheel zip
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify pyproject.toml version matches package __version__
+      - name: Install Xvfb & fonts for display smoke test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb fonts-dejavu-core
+
+      - name: Verify workspace version matches pyproject.toml & dbd_overlay
         run: |
           /usr/bin/python3 - <<'PY'
           import tomllib
           from pathlib import Path
           import dbd_overlay
 
-          pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          assert pyproject_ver == dbd_overlay.__version__, (
-              f"Version mismatch: pyproject.toml={pyproject_ver} vs __version__={dbd_overlay.__version__}"
+          rust_ver = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          assert rust_ver == py_ver == dbd_overlay.__version__, (
+              f"Version mismatch: rust={rust_ver}, pyproject={py_ver}, __version__={dbd_overlay.__version__}"
           )
-          print(f"Version verified: {pyproject_ver}")
+          print(f"Version verified: {rust_ver}")
           PY
 
-      - name: Run unit & headless Cairo test suite (Linux)
-        run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Run Rust workspace unit & headless rendering tests (Linux)
+        working-directory: rust
+        run: cargo test --workspace
 
-      - name: Build wheel, Linux tarball & Windows portable zip
+      - name: Build stripped single-binary Linux release
+        working-directory: rust
+        run: |
+          cargo build --release -p et-hud
+          ls -lh target/release/entity-tracker-hud
+          LIBS="$(ldd target/release/entity-tracker-hud)"
+          echo "$LIBS"
+          ! echo "$LIBS" | grep -E "libgtk|libgdk|libpango|libcairo|libwayland|libX11|libxcb|libxkbcommon|libdbus"
+
+      - name: Live Linux display smoke test (Xvfb)
+        working-directory: rust
+        run: |
+          xvfb-run -a -s "-screen 0 1920x1080x24" \
+            ./target/release/entity-tracker-hud --demo --map --chase --history --stats --recording --moonwalk --no-settings --quit-after 0.5
+
+      - name: Package Linux release tarballs
         run: |
           set -euo pipefail
           rm -rf dist stage
           mkdir -p dist stage/entity-tracker-hud
 
-          /usr/bin/python3 -m pip wheel --no-deps --no-build-isolation -w dist .
-
-          cp AGENTS.md CHANGELOG.md CLAUDE.md LICENSE README.md config.example.toml install.sh pyproject.toml run.sh stage/entity-tracker-hud/
-          cp -r dbd_overlay docs scripts stage/entity-tracker-hud/
-          find stage -name '__pycache__' -type d -exec rm -rf {} +
-          find stage -name '*.pyc' -delete
-          chmod +x stage/entity-tracker-hud/install.sh stage/entity-tracker-hud/run.sh stage/entity-tracker-hud/scripts/*.sh stage/entity-tracker-hud/scripts/*.py
+          cp rust/target/release/entity-tracker-hud stage/entity-tracker-hud/entity-tracker-hud
+          cp scripts/install-linux.sh stage/entity-tracker-hud/install.sh
+          cp README.md CHANGELOG.md LICENSE stage/entity-tracker-hud/
+          chmod +x stage/entity-tracker-hud/entity-tracker-hud stage/entity-tracker-hud/install.sh
 
           tar -C stage -czf dist/entity-tracker-hud-linux-x86_64.tar.gz entity-tracker-hud
           cp dist/entity-tracker-hud-linux-x86_64.tar.gz dist/dbd-input-overlay-linux-x86_64.tar.gz
+          ls -lh dist/
 
-          cp scripts/run-windows.bat stage/entity-tracker-hud/run-windows.bat
-          (cd stage && zip -rq ../dist/entity-tracker-hud-windows-x64.zip entity-tracker-hud)
-          cp dist/entity-tracker-hud-windows-x64.zip dist/dbd-input-overlay-windows-x64.zip
-
-      - name: Upload Linux & portable archives
+      - name: Upload Linux release archives
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux
           path: dist/*
 
-  build-windows-msi:
+  build-windows:
+    name: Build Native Rust Windows MSI & Portable ZIP
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -80,55 +96,58 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Windows runtime & build dependencies
+      - name: Run Rust workspace tests (incl. native WinRT OCR)
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Build stripped native Windows executable
+        working-directory: rust
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install ".[windows,build]"
+          cargo build --release -p et-hud
+          $exe = Get-Item "target\release\entity-tracker-hud.exe"
+          Write-Host "Built $($exe.Name): $([math]::Round($exe.Length / 1MB, 2)) MB"
 
-      - name: Run unit & Cairo test suite (Windows)
-        shell: pwsh
-        run: python -m unittest discover -s tests -v
-
-      - name: Build standalone EntityTrackerHUD.exe with PyInstaller
+      - name: Stage & smoke-test EntityTrackerHUD.exe
         shell: pwsh
         run: |
-          pyinstaller --clean --noconfirm packaging/windows/entity_tracker_hud.spec
-          if (!(Test-Path "dist\EntityTrackerHUD\EntityTrackerHUD.exe")) {
-            throw "EntityTrackerHUD.exe was not created"
-          }
+          New-Item -ItemType Directory -Force -Path dist\EntityTrackerHUD | Out-Null
+          Copy-Item "rust\target\release\entity-tracker-hud.exe" "dist\EntityTrackerHUD\EntityTrackerHUD.exe"
+          Copy-Item "README.md" "dist\EntityTrackerHUD\README.md"
+          Copy-Item "LICENSE" "dist\EntityTrackerHUD\LICENSE"
 
-      - name: Smoke-test standalone EntityTrackerHUD.exe
-        shell: pwsh
-        run: |
           $p = Start-Process -FilePath "dist\EntityTrackerHUD\EntityTrackerHUD.exe" `
-            -ArgumentList "--demo","--map","--chase","--no-settings","--quit-after","0.6" `
+            -ArgumentList "--demo","--map","--chase","--history","--stats","--recording","--moonwalk","--no-settings","--quit-after","0.6" `
             -PassThru -Wait
           if ($p.ExitCode -ne 0) {
             throw "EntityTrackerHUD.exe smoke test failed with exit code $($p.ExitCode)"
           }
           Write-Host "EntityTrackerHUD.exe smoke test exited 0"
 
-      - name: Install WiX Toolset v5 & build per-user EntityTrackerHUD-x64.msi
+      - name: Package Windows portable ZIP archives
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Compress-Archive -Path "dist\EntityTrackerHUD" -DestinationPath "dist-win\entity-tracker-hud-windows-x64.zip" -Force
+          Copy-Item "dist-win\entity-tracker-hud-windows-x64.zip" "dist-win\dbd-input-overlay-windows-x64.zip"
+
+      - name: Build per-user EntityTrackerHUD-x64.msi (WiX v5)
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           wix extension add --global WixToolset.UI.wixext/5.0.2
 
-          $ver = python -c "import dbd_overlay; print(dbd_overlay.__version__)"
-          Write-Host "Building MSI for version $ver"
+          $ver = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust/Cargo.toml').read_text())['workspace']['package']['version'])"
+          Write-Host "Building Native Rust MSI for version $ver"
 
           python packaging/windows/generate_wix_files.py `
             --source dist\EntityTrackerHUD `
             --out build\HarvestedFiles.wxs
 
-          New-Item -ItemType Directory -Force -Path dist-msi | Out-Null
           wix build `
             -arch x64 `
             -ext WixToolset.UI.wixext `
@@ -137,23 +156,24 @@ jobs:
             -d LicenseRtf="packaging\windows\License.rtf" `
             packaging\windows\EntityTrackerHUD.wxs `
             build\HarvestedFiles.wxs `
-            -o dist-msi\EntityTrackerHUD-x64.msi
+            -o dist-win\EntityTrackerHUD-x64.msi
 
-          $msi = Get-Item "dist-msi\EntityTrackerHUD-x64.msi"
+          $msi = Get-Item "dist-win\EntityTrackerHUD-x64.msi"
           Write-Host "Built MSI: $($msi.FullName) ($([math]::Round($msi.Length / 1MB, 2)) MB)"
-          if ($msi.Length -lt 3MB) {
+          if ($msi.Length -lt 1MB) {
             throw "MSI looks unexpectedly small ($($msi.Length) bytes)"
           }
 
-      - name: Upload Windows MSI installer
+      - name: Upload Windows MSI & portable ZIP artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-windows-msi
-          path: dist-msi/EntityTrackerHUD-x64.msi
+          name: dist-windows
+          path: dist-win/*
 
   publish-release:
+    name: Verify Checksums & Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-linux, build-windows-msi]
+    needs: [build-linux, build-windows]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -166,48 +186,28 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate & self-verify unified SHA256SUMS.txt
         run: |
           set -euo pipefail
           ls -lh dist/
           (cd dist && sha256sum \
             EntityTrackerHUD-x64.msi \
-            entity_tracker_hud-*.whl \
             entity-tracker-hud-linux-x86_64.tar.gz \
             entity-tracker-hud-windows-x64.zip \
             dbd-input-overlay-linux-x86_64.tar.gz \
             dbd-input-overlay-windows-x64.zip > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
 
-      - name: Verify updater extraction & SHA-256 self-test
-        run: |
-          /usr/bin/python3 - <<'PY'
-          import tempfile
-          from pathlib import Path
-          from dbd_overlay import updater
+          # Verify expected Rust binaries are inside both archives
+          mkdir -p /tmp/verify-tar /tmp/verify-zip
+          tar -xzf dist/entity-tracker-hud-linux-x86_64.tar.gz -C /tmp/verify-tar
+          test -x /tmp/verify-tar/entity-tracker-hud/entity-tracker-hud
+          file /tmp/verify-tar/entity-tracker-hud/entity-tracker-hud | grep -q "ELF"
 
-          dist = Path('dist')
-          sums = updater.parse_sha256sums((dist / 'SHA256SUMS.txt').read_text(encoding='utf-8'))
-          assert sums['EntityTrackerHUD-x64.msi'] == updater.sha256_file(dist / 'EntityTrackerHUD-x64.msi')
-          for name in ('entity-tracker-hud-linux-x86_64.tar.gz', 'entity-tracker-hud-windows-x64.zip'):
-              archive = dist / name
-              assert sums[name] == updater.sha256_file(archive), f'SHA mismatch for {name}'
-              with tempfile.TemporaryDirectory() as td:
-                  tmp = Path(td)
-                  ext = tmp / 'extract'
-                  inst = tmp / 'install'
-                  (inst / '.venv').mkdir(parents=True)
-                  (inst / 'config.toml').write_text('keep = true\n')
-                  if name.endswith('.zip'):
-                      updater._safe_extract_zip(archive, ext)
-                  else:
-                      updater._safe_extract_tar(archive, ext)
-                  updater.apply_extracted_update(updater._locate_extracted_root(ext), inst)
-                  assert (inst / 'config.toml').read_text() == 'keep = true\n'
-                  assert (inst / 'dbd_overlay' / 'updater.py').is_file()
-                  print(f'Verified {name}')
-          print('Verified EntityTrackerHUD-x64.msi checksum')
-          PY
+          unzip -q dist/entity-tracker-hud-windows-x64.zip -d /tmp/verify-zip
+          test -f /tmp/verify-zip/EntityTrackerHUD/EntityTrackerHUD.exe
+          file /tmp/verify-zip/EntityTrackerHUD/EntityTrackerHUD.exe | grep -q "PE32+"
 
       - name: Publish GitHub Release
         env:
@@ -221,7 +221,7 @@ jobs:
           tag = os.environ['TAG_NAME']
           text = Path('CHANGELOG.md').read_text(encoding='utf-8')
           m = re.search(rf'^##\s+({re.escape(tag)}\b.*)$', text, re.MULTILINE)
-          print(m.group(1).strip() if m else f'Entity Tracker HUD {tag}')
+          print(m.group(1).strip() if m else f'Entity Tracker HUD {tag} (Native Rust)')
           PY
           )
           /usr/bin/python3 - <<'PY' > release-notes.md
@@ -230,16 +230,18 @@ jobs:
           tag = os.environ['TAG_NAME']
           text = Path('CHANGELOG.md').read_text(encoding='utf-8')
           m = re.search(rf'^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)', text, re.MULTILINE | re.DOTALL)
-          body = m.group(1).strip() if m else f'Release {tag}'
+          body = m.group(1).strip() if m else f'Native Rust Release {tag}'
           print(
               f"## What's New in {tag}\n\n{body}\n\n"
-              "### Downloads\n"
-              "- **Windows 10/11 Installer (recommended, no Python required):** `EntityTrackerHUD-x64.msi`\n"
-              "- **Linux 1-Line Self-Healing Installer:** `curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/scripts/install-linux.sh | bash`\n"
-              "- **Portable Archives:** `entity-tracker-hud-linux-x86_64.tar.gz`, `entity-tracker-hud-windows-x64.zip`, `.whl`\n\n"
+              "### Simple End-User Installation (Zero Python / Zero GTK / Zero Cairo)\n"
+              "- **Windows 10 / 11 (1-Click Installer):** Download & double-click **`EntityTrackerHUD-x64.msi`** (per-user install, no admin rights, includes System Tray, Single-Instance lock, and 1-click Auto-Updater).\n"
+              "- **Linux (Arch / CachyOS / Ubuntu / Debian / Fedora / SteamOS — 1-Line Install):**\n"
+              "  ```bash\n"
+              "  curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/scripts/install-linux.sh | bash\n"
+              "  ```\n"
+              "- **Portable Archives:** `entity-tracker-hud-linux-x86_64.tar.gz`, `entity-tracker-hud-windows-x64.zip`, `SHA256SUMS.txt`\n\n"
               "### Verification\n"
-              "- All unit & Cairo rendering tests passing on both `ubuntu-latest` and `windows-latest`.\n"
-              "- Standalone `EntityTrackerHUD.exe` smoke-tested and packaged as per-user MSI.\n"
+              "- Pure-Rust single binaries built & verified on `ubuntu-latest` (zero GTK/X11/Wayland/libdbus C deps) and `windows-latest` (native WinRT OCR + Win32 smoke test).\n"
               "- All release assets verified with `SHA256SUMS.txt`."
           )
           PY

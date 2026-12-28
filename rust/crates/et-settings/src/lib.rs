@@ -812,6 +812,20 @@ impl SettingsUi {
             }
             "stats_show_recent_roles" => {
                 config.stats_show_recent_roles = !config.stats_show_recent_roles;
+                config.stats_show_recent_survivor = config.stats_show_recent_roles;
+                config.stats_show_recent_killer = config.stats_show_recent_roles;
+                true
+            }
+            "stats_show_recent_survivor" => {
+                config.stats_show_recent_survivor = !config.stats_show_recent_survivor;
+                config.stats_show_recent_roles =
+                    config.stats_show_recent_survivor || config.stats_show_recent_killer;
+                true
+            }
+            "stats_show_recent_killer" => {
+                config.stats_show_recent_killer = !config.stats_show_recent_killer;
+                config.stats_show_recent_roles =
+                    config.stats_show_recent_survivor || config.stats_show_recent_killer;
                 true
             }
             "stats_show_session" => {
@@ -2869,11 +2883,21 @@ impl SettingsUi {
         y = s2_start + s2_h;
         c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
-        // Space 3: Home stats & streaks board
+        // Space 3: Home stats & streaks board (mix & match any element)
         let s3_start = y;
-        let s3_h = 32.0 + 12.0 + 34.0 * 7.0 + 36.0 + 12.0;
+        let s3_h = 32.0 + 12.0 + 34.0 * 8.0 + 36.0 + 12.0;
         c.fill_rect(0.0, s3_start, w, s3_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Home stats & streaks board", None, false, font);
+        draw_space_header(
+            c,
+            0.0,
+            y,
+            w,
+            32.0,
+            "Home stats & streaks board · mix & match",
+            None,
+            false,
+            font,
+        );
         y += 44.0;
 
         y = self.draw_switch_row(
@@ -2929,18 +2953,27 @@ impl SettingsUi {
             c,
             y,
             w,
-            "Recent Survivor & Recent Killer form strips",
-            "stats_show_recent_roles",
-            config.stats_show_recent_roles,
+            "Today's session card (W–L · Best run)",
+            "stats_show_session",
+            config.stats_show_session,
             font,
         );
         y = self.draw_switch_row(
             c,
             y,
             w,
-            "Today's session card (W–L · Best run)",
-            "stats_show_session",
-            config.stats_show_session,
+            "Recent Survivor form strip",
+            "stats_show_recent_survivor",
+            config.stats_show_recent_survivor,
+            font,
+        );
+        y = self.draw_switch_row(
+            c,
+            y,
+            w,
+            "Recent Killer form strip",
+            "stats_show_recent_killer",
+            config.stats_show_recent_killer,
             font,
         );
         let _ = self.draw_switch_row(

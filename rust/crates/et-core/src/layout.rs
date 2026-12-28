@@ -602,6 +602,29 @@ pub fn build_stats_layout_ext(
     show_matchups: bool,
     scale: f64,
 ) -> StatsLayout {
+    build_stats_layout_custom(
+        show_overall,
+        show_survivor,
+        show_killer,
+        show_session,
+        show_recent_roles,
+        show_recent_roles,
+        show_matchups,
+        scale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_stats_layout_custom(
+    show_overall: bool,
+    show_survivor: bool,
+    show_killer: bool,
+    show_session: bool,
+    show_recent_survivor: bool,
+    show_recent_killer: bool,
+    show_matchups: bool,
+    scale: f64,
+) -> StatsLayout {
     let mut keys = Vec::new();
     if show_overall {
         keys.push("overall".to_string());
@@ -615,7 +638,8 @@ pub fn build_stats_layout_ext(
     if show_session {
         keys.push("session".to_string());
     }
-    if keys.is_empty() && !show_recent_roles {
+    let any_strip = show_recent_survivor || show_recent_killer || show_matchups;
+    if keys.is_empty() && !any_strip {
         keys.push("overall".to_string());
     }
 
@@ -625,8 +649,10 @@ pub fn build_stats_layout_ext(
     } else {
         0.0
     };
-    let inner_w = if show_recent_roles || show_matchups {
+    let inner_w = if (show_recent_survivor && show_recent_killer) || show_matchups {
         raw_top_w.max(STATS_MIN_INNER_W)
+    } else if show_recent_survivor || show_recent_killer {
+        raw_top_w.max(186.0)
     } else {
         raw_top_w.max(STATS_CARD_W)
     };
@@ -644,24 +670,30 @@ pub fn build_stats_layout_ext(
 
     let mut surv_strip = None;
     let mut kill_strip = None;
-    if show_recent_roles {
+    if show_recent_survivor || show_recent_killer {
         if count > 0 {
             y += STATS_GAP;
         }
-        let half_w = (inner_w - STATS_GAP) / 2.0;
-        surv_strip = Some(Rect::new(STATS_PAD, y, half_w, STATS_STRIP_H));
-        kill_strip = Some(Rect::new(
-            STATS_PAD + half_w + STATS_GAP,
-            y,
-            half_w,
-            STATS_STRIP_H,
-        ));
+        if show_recent_survivor && show_recent_killer {
+            let half_w = (inner_w - STATS_GAP) / 2.0;
+            surv_strip = Some(Rect::new(STATS_PAD, y, half_w, STATS_STRIP_H));
+            kill_strip = Some(Rect::new(
+                STATS_PAD + half_w + STATS_GAP,
+                y,
+                half_w,
+                STATS_STRIP_H,
+            ));
+        } else if show_recent_survivor {
+            surv_strip = Some(Rect::new(STATS_PAD, y, inner_w, STATS_STRIP_H));
+        } else {
+            kill_strip = Some(Rect::new(STATS_PAD, y, inner_w, STATS_STRIP_H));
+        }
         y += STATS_STRIP_H;
     }
 
     let mut matchup_strip = None;
     if show_matchups {
-        if count > 0 || show_recent_roles {
+        if count > 0 || show_recent_survivor || show_recent_killer {
             y += STATS_GAP;
         }
         matchup_strip = Some(Rect::new(STATS_PAD, y, inner_w, 22.0));
@@ -955,5 +987,35 @@ pub fn build_map_layout(
         floor_rects: floors,
         picker_input_rect,
         picker_row_rects: picker_rects,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_layout_supports_any_mix_and_match_combination() {
+        // 1. Only Recent Killer strip (no streak cards forced!)
+        let killer_only =
+            build_stats_layout_custom(false, false, false, false, false, true, false, 1.0);
+        assert!(killer_only.card_keys.is_empty());
+        assert!(killer_only.survivor_strip_rect.is_none());
+        let kr = killer_only.killer_strip_rect.expect("killer strip");
+        assert!(kr.w >= 186.0);
+        assert!(killer_only.matchup_strip_rect.is_none());
+
+        // 2. Only Survivor card + Recent Survivor strip + Top Matchups
+        let mix = build_stats_layout_custom(false, true, false, false, true, false, true, 1.0);
+        assert_eq!(mix.card_keys, vec!["survivor"]);
+        let sr = mix.survivor_strip_rect.expect("survivor strip");
+        let mr = mix.matchup_strip_rect.expect("matchup strip");
+        assert!((sr.w - mr.w).abs() < 0.01);
+        assert!(mix.killer_strip_rect.is_none());
+
+        // 3. All 7 off falls back to Overall card so board is never empty
+        let fallback =
+            build_stats_layout_custom(false, false, false, false, false, false, false, 1.0);
+        assert_eq!(fallback.card_keys, vec!["overall"]);
     }
 }

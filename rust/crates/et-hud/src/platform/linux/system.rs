@@ -36,6 +36,8 @@ struct GsrSession {
     child: Child,
     output_path: PathBuf,
     started_at: Instant,
+    has_script_hook: bool,
+    has_gdrive_queue: bool,
 }
 
 pub struct LinuxSystem {
@@ -364,7 +366,12 @@ impl PlatformSystem for LinuxSystem {
         }
     }
 
-    fn start_recording(&self, _min_seconds: i32) -> Result<String, String> {
+    fn start_recording(
+        &self,
+        min_seconds: i32,
+        monitor: &str,
+        mic_source: &str,
+    ) -> Result<String, String> {
         let mut guard = self.recorder.lock().unwrap();
         if guard.is_some() {
             return Ok("Already recording".to_string());
@@ -372,29 +379,91 @@ impl PlatformSystem for LinuxSystem {
         if !which("gpu-screen-recorder") {
             return Err("gpu-screen-recorder not installed".to_string());
         }
-        let dir = default_dbd_video_dir();
-        let _ = fs::create_dir_all(&dir);
+        let base_dir = default_dbd_video_dir();
+        let hook_script = resolve_post_save_script();
+        let gdrive_active = hook_script.is_some() || has_personal_gdrive_upload_setup();
+        let out_dir = if gdrive_active {
+            base_dir.join("recording")
+        } else {
+            base_dir.clone()
+        };
+        let _ = fs::create_dir_all(&out_dir);
+        if gdrive_active {
+            let _ = fs::create_dir_all(base_dir.join("queue"));
+        }
+
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let out_path = dir.join(format!("DBD_{stamp}.mp4"));
-        let child = Command::new("gpu-screen-recorder")
-            .args([
-                "-w",
-                "screen",
-                "-f",
-                "60",
-                "-a",
-                "default_output",
-                "-o",
-                &out_path.to_string_lossy(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let out_path = out_dir.join(format!("DBD_{stamp}.mp4"));
+        let target = {
+            let trimmed = monitor.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("primary") {
+                "screen".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let mic_arg = resolve_mic_input(mic_source);
+
+        // Track 1 (default): DBD + Discord voice/UI + mic for playback & uploads.
+        // Track 2: isolated DBD game audio for calibration & cutting.
+        let mixed_track = format!(
+            "app:Dead by Daylight|app:WEBRTC VoiceEngine|app:discord|{mic_arg}"
+        );
+        let mut cmd = Command::new("gpu-screen-recorder");
+        cmd.args([
+            "-w",
+            &target,
+            "-s",
+            "1920x1080",
+            "-f",
+            "60",
+            "-k",
+            "hevc_10bit",
+            "-bm",
+            "qp",
+            "-q",
+            "ultra",
+            "-c",
+            "mp4",
+            "-cursor",
+            "yes",
+            "-a",
+            &mixed_track,
+            "-a",
+            "app:Dead by Daylight",
+        ]);
+        if let Some(ref script) = hook_script {
+            cmd.args(["-sc", &script.to_string_lossy()]);
+        }
+        cmd.args(["-o", &out_path.to_string_lossy()]);
+        cmd.env("DBD_MIN_DURATION_SEC", min_seconds.max(0).to_string());
+
+        let state_dir = resolve_state_dir();
+        let _ = fs::create_dir_all(&state_dir);
+        let log_file = fs::File::create(state_dir.join("gsr.log")).ok();
+        if let Some(f) = log_file {
+            if let Ok(f2) = f.try_clone() {
+                cmd.stdout(Stdio::from(f));
+                cmd.stderr(Stdio::from(f2));
+            } else {
+                cmd.stdout(Stdio::null());
+                cmd.stderr(Stdio::null());
+            }
+        } else {
+            cmd.stdout(Stdio::null());
+            cmd.stderr(Stdio::null());
+        }
+        cmd.stdin(Stdio::null());
+
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Failed starting gpu-screen-recorder: {e}"))?;
         *guard = Some(GsrSession {
             child,
             output_path: out_path.clone(),
             started_at: Instant::now(),
+            has_script_hook: hook_script.is_some(),
+            has_gdrive_queue: gdrive_active,
         });
         Ok(format!("Recording to {}", out_path.display()))
     }
@@ -405,17 +474,57 @@ impl PlatformSystem for LinuxSystem {
             return Ok("Not recording".to_string());
         };
         let elapsed = sess.started_at.elapsed().as_secs_f64();
+        let should_discard = min_seconds > 0 && elapsed < min_seconds as f64;
+        let discard_marker = if should_discard {
+            let m = sess.output_path.with_file_name(format!(
+                "{}.discard",
+                sess.output_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("clip.mp4")
+            ));
+            let _ = fs::write(&m, b"1");
+            Some(m)
+        } else {
+            None
+        };
+
         unsafe {
             libc::kill(sess.child.id() as libc::pid_t, libc::SIGINT);
         }
         let _ = sess.child.wait();
-        if min_seconds > 0 && elapsed < min_seconds as f64 {
+
+        let queue_dir = default_dbd_video_dir().join("queue");
+        if should_discard {
             let _ = fs::remove_file(&sess.output_path);
+            if let Some(ref m) = discard_marker {
+                let _ = fs::remove_file(m);
+            }
+            if let Some(fname) = sess.output_path.file_name() {
+                let _ = fs::remove_file(queue_dir.join(fname));
+            }
             return Ok(format!(
                 "Deleted short clip ({:.0}s < {min_seconds}s)",
                 elapsed
             ));
         }
+
+        // Seamless built-in handoff for personal Google Drive upload service even when running
+        // the standalone prebuilt Rust binary without a local scripts/dbd-post-save.sh checkout!
+        if sess.has_gdrive_queue && !sess.has_script_hook && sess.output_path.is_file() {
+            let _ = fs::create_dir_all(&queue_dir);
+            if let Some(fname) = sess.output_path.file_name() {
+                let target = queue_dir.join(fname);
+                if fs::rename(&sess.output_path, &target).is_ok() {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "start", "--no-block", "dbd-drive-upload.service"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+
         Ok(format!("Saved clip ({:.0}s)", elapsed))
     }
 
@@ -430,6 +539,123 @@ impl PlatformSystem for LinuxSystem {
         }
         false
     }
+
+    fn has_external_post_save_hook(&self) -> bool {
+        resolve_post_save_script().is_some() || has_personal_gdrive_upload_setup()
+    }
+
+    fn launch_updated_binary(
+        &self,
+        outcome: &et_core::updater::UpdateApplyOutcome,
+    ) -> Result<(), String> {
+        match outcome {
+            et_core::updater::UpdateApplyOutcome::RestartExe(path) => {
+                Command::new(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed restarting {}: {e}", path.display()))?;
+                Ok(())
+            }
+            et_core::updater::UpdateApplyOutcome::LaunchedMsi(_) => {
+                Err("MSI installer is Windows-only".to_string())
+            }
+        }
+    }
+}
+
+fn linux_home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_state_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_STATE_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return p.join("entity-tracker-hud");
+        }
+    }
+    linux_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/state/entity-tracker-hud")
+}
+
+fn resolve_mic_input(preferred_source: &str) -> String {
+    let clean = preferred_source.trim().trim_start_matches("device:");
+    if clean.is_empty() || clean == "default_input" {
+        return "default_input".to_string();
+    }
+    if which("pactl") {
+        if let Ok(res) = Command::new("pactl")
+            .args(["list", "sources", "short"])
+            .output()
+        {
+            if res.status.success() {
+                let text = String::from_utf8_lossy(&res.stdout);
+                if text.contains(clean) {
+                    return format!("device:{clean}");
+                }
+            }
+        }
+    }
+    "default_input".to_string()
+}
+
+/// Detect whether this user has configured the personal Google Drive upload pipeline
+/// (`dbd-drive-upload.service` or `upload.env`). Completely invisible to public users!
+pub fn has_personal_gdrive_upload_setup() -> bool {
+    let Some(home) = linux_home_dir() else {
+        return false;
+    };
+    let markers = [
+        home.join(".config/systemd/user/dbd-drive-upload.service"),
+        home.join(".config/entity-tracker-hud/upload.env"),
+        home.join(".config/dbd-input-overlay/upload.env"),
+    ];
+    markers.iter().any(|p| p.is_file())
+}
+
+/// Resolve user's optional `dbd-post-save.sh` hook without activating it for public users
+/// unless explicitly configured or paired with `dbd-drive-upload.service` / `upload.env`.
+pub fn resolve_post_save_script() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("DBD_POST_SAVE_SCRIPT") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let home = linux_home_dir()?;
+    let user_paths = [
+        home.join(".local/bin/dbd-post-save.sh"),
+        home.join(".config/entity-tracker-hud/dbd-post-save.sh"),
+        home.join(".local/share/entity-tracker-hud/scripts/dbd-post-save.sh"),
+        home.join(".local/share/dbd-input-overlay/scripts/dbd-post-save.sh"),
+    ];
+    for p in user_paths {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if has_personal_gdrive_upload_setup() {
+        if let Ok(exe) = env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..4 {
+                if let Some(dir) = cur {
+                    let cand = dir.join("scripts/dbd-post-save.sh");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Passive PipeWire per-app audio RMS monitor (`pactl list sink-inputs` + `parec --monitor-stream`).
@@ -581,4 +807,11 @@ pub fn run_doctor() {
     println!("tesseract       : {}", if which("tesseract") { "OK" } else { "missing (auto map OCR disabled)" });
     println!("pactl / parec   : {} / {}", if which("pactl") { "OK" } else { "missing" }, if which("parec") { "OK" } else { "missing" });
     println!("gpu-screen-rec  : {}", if which("gpu-screen-recorder") { "OK" } else { "missing" });
+    if let Some(script) = resolve_post_save_script() {
+        println!("Post-save hook  : ACTIVE ({})", script.display());
+    } else if has_personal_gdrive_upload_setup() {
+        println!("Post-save hook  : ACTIVE (built-in queue -> dbd-drive-upload.service)");
+    } else {
+        println!("Post-save hook  : local save only (~/Videos/DBD)");
+    }
 }

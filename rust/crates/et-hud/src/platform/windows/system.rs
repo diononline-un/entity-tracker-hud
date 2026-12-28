@@ -225,7 +225,12 @@ impl PlatformSystem for WindowsSystem {
         run_winrt_ocr_png(&processed)
     }
 
-    fn start_recording(&self, _min_seconds: i32) -> Result<String, String> {
+    fn start_recording(
+        &self,
+        _min_seconds: i32,
+        _monitor: &str,
+        _mic_source: &str,
+    ) -> Result<String, String> {
         let obs = self.obs.lock().unwrap();
         obs.start()?;
         Ok("OBS recording started".to_string())
@@ -243,6 +248,34 @@ impl PlatformSystem for WindowsSystem {
 
     fn is_recording(&self) -> bool {
         self.obs.lock().unwrap().is_running()
+    }
+
+    fn launch_updated_binary(
+        &self,
+        outcome: &et_core::updater::UpdateApplyOutcome,
+    ) -> Result<(), String> {
+        use std::process::{Command, Stdio};
+        match outcome {
+            et_core::updater::UpdateApplyOutcome::RestartExe(path) => {
+                Command::new(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed restarting {}: {e}", path.display()))?;
+                Ok(())
+            }
+            et_core::updater::UpdateApplyOutcome::LaunchedMsi(msi_path) => {
+                Command::new("msiexec")
+                    .args(["/i", &msi_path.to_string_lossy(), "/passive"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed launching MSI installer: {e}"))?;
+                Ok(())
+            }
+        }
     }
 }
 

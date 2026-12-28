@@ -146,6 +146,8 @@ pub struct Config {
     pub stats_show_survivor: bool,
     pub stats_show_killer: bool,
     pub stats_show_recent_roles: bool,
+    pub stats_show_recent_survivor: bool,
+    pub stats_show_recent_killer: bool,
     pub stats_show_session: bool,
     pub show_chase: bool,
     pub chase_anchor: String,
@@ -246,6 +248,8 @@ impl Default for Config {
             stats_show_survivor: true,
             stats_show_killer: true,
             stats_show_recent_roles: true,
+            stats_show_recent_survivor: true,
+            stats_show_recent_killer: true,
             stats_show_session: false,
             show_chase: false,
             chase_anchor: "top-right".to_string(),
@@ -541,7 +545,17 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
     }
     if let Some(b) = tbl.get("stats_show_recent_roles").and_then(val_bool) {
         cfg.stats_show_recent_roles = b;
+        cfg.stats_show_recent_survivor = b;
+        cfg.stats_show_recent_killer = b;
     }
+    if let Some(b) = tbl.get("stats_show_recent_survivor").and_then(val_bool) {
+        cfg.stats_show_recent_survivor = b;
+    }
+    if let Some(b) = tbl.get("stats_show_recent_killer").and_then(val_bool) {
+        cfg.stats_show_recent_killer = b;
+    }
+    cfg.stats_show_recent_roles =
+        cfg.stats_show_recent_survivor || cfg.stats_show_recent_killer;
     if let Some(b) = tbl.get("stats_show_session").and_then(val_bool) {
         cfg.stats_show_session = b;
     }
@@ -796,7 +810,15 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("stats_show_overall = {}", cfg.stats_show_overall),
         format!("stats_show_survivor = {}", cfg.stats_show_survivor),
         format!("stats_show_killer = {}", cfg.stats_show_killer),
-        format!("stats_show_recent_roles = {}", cfg.stats_show_recent_roles),
+        format!(
+            "stats_show_recent_roles = {}",
+            cfg.stats_show_recent_survivor || cfg.stats_show_recent_killer
+        ),
+        format!(
+            "stats_show_recent_survivor = {}",
+            cfg.stats_show_recent_survivor
+        ),
+        format!("stats_show_recent_killer = {}", cfg.stats_show_recent_killer),
         format!("stats_show_session = {}", cfg.stats_show_session),
         format!("stats_show_matchups = {}", cfg.stats_show_matchups),
         format!("show_chase = {}", cfg.show_chase),
@@ -922,5 +944,22 @@ mod tests {
         assert_eq!(clamped.settings_hotkey, "F8");
         assert_eq!(clamped.history_role, "all");
         assert_eq!(clamped.stats_period, "all");
+
+        // Independent mix-and-match recent role strips + legacy compatibility
+        let legacy_off = load_config_from_str("stats_show_recent_roles = false\n").unwrap();
+        assert!(!legacy_off.stats_show_recent_survivor);
+        assert!(!legacy_off.stats_show_recent_killer);
+        assert!(!legacy_off.stats_show_recent_roles);
+
+        let mut custom = Config::default();
+        custom.stats_show_overall = false;
+        custom.stats_show_survivor = true;
+        custom.stats_show_killer = false;
+        custom.stats_show_recent_survivor = false;
+        custom.stats_show_recent_killer = true;
+        custom.stats_show_recent_roles = true;
+        custom.stats_show_matchups = true;
+        let roundtrip = load_config_from_str(&format_config_toml(&custom)).unwrap();
+        assert_eq!(roundtrip, custom);
     }
 }
