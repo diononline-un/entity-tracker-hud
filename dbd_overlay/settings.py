@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from collections.abc import Callable
 
 import cairo
@@ -23,6 +24,7 @@ try:
 except (ValueError, ImportError):
     pass
 
+from . import __version__  # noqa: E402
 from .chase import F_KEYS  # noqa: E402
 from .colors import parse_hex_color  # noqa: E402
 from .config import (  # noqa: E402
@@ -36,6 +38,12 @@ from .history import PALETTES  # noqa: E402
 from .map_callout import MapCalloutState, MapCatalog  # noqa: E402
 from .position import ANCHORS, anchor_origin, origin_to_ratios, resolve_origin  # noqa: E402
 from .recorder import AUTO_START_MODES  # noqa: E402
+from .updater import (  # noqa: E402
+    UpdateInfo,
+    check_for_update,
+    download_and_apply_update,
+    relaunch_hud,
+)
 
 
 def _layer_shell_usable() -> bool:
@@ -221,6 +229,87 @@ class SettingsWindow:
         self.canvas.queue_draw()
         self.window.present()
         GLib.idle_add(self._focus_first)
+        if not self._update_checked:
+            self._update_checked = True
+            self._start_update_check(manual=False)
+
+    def _start_update_check(self, *, manual: bool = False) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.update_check_btn.set_sensitive(False)
+        self.update_check_btn.set_label(f"v{__version__} · Checking…")
+
+        def _worker() -> None:
+            info = check_for_update()
+            GLib.idle_add(self._on_update_check_done, info, manual)
+
+        threading.Thread(target=_worker, name="hud-update-check", daemon=True).start()
+
+    def _on_update_check_done(self, info: UpdateInfo, manual: bool) -> bool:
+        self._update_busy = False
+        self._update_info = info
+        self.update_check_btn.set_sensitive(True)
+        if info.error:
+            self.update_check_btn.set_label(f"v{__version__} · Check updates")
+            if manual:
+                self.update_bar_lbl.set_text(info.error)
+                self.update_apply_btn.set_visible(False)
+                self.update_bar.set_visible(True)
+            return GLib.SOURCE_REMOVE
+
+        if info.update_available:
+            self.update_check_btn.set_label(f"v{__version__} → v{info.latest_version}")
+            self.update_bar_lbl.set_text(
+                f"GitHub Release v{info.latest_version} available ({info.asset_name or 'archive'} · SHA-256 verified)"
+            )
+            self.update_apply_btn.set_label(f"Update to v{info.latest_version} & Restart")
+            self.update_apply_btn.set_sensitive(bool(info.asset_url))
+            self.update_apply_btn.set_visible(True)
+            self.update_bar.set_visible(True)
+        else:
+            self.update_check_btn.set_label(f"v{__version__} · Up to date")
+            if manual:
+                self.update_bar_lbl.set_text(
+                    f"Entity Tracker HUD v{__version__} matches latest GitHub Release (v{info.latest_version})."
+                )
+                self.update_apply_btn.set_visible(False)
+                self.update_bar.set_visible(True)
+            else:
+                self.update_bar.set_visible(False)
+        return GLib.SOURCE_REMOVE
+
+    def _start_one_click_update(self) -> None:
+        info = self._update_info
+        if self._update_busy or info is None or not info.update_available:
+            return
+        self._update_busy = True
+        self.update_check_btn.set_sensitive(False)
+        self.update_apply_btn.set_sensitive(False)
+        self.update_apply_btn.set_label("Updating…")
+
+        def _on_progress(stage: str, _pct: float) -> None:
+            GLib.idle_add(self.update_bar_lbl.set_text, stage)
+
+        def _worker() -> None:
+            ok, msg = download_and_apply_update(info, on_progress=_on_progress)
+            GLib.idle_add(self._on_one_click_update_done, ok, msg)
+
+        threading.Thread(target=_worker, name="hud-update-apply", daemon=True).start()
+
+    def _on_one_click_update_done(self, ok: bool, msg: str) -> bool:
+        self._update_busy = False
+        self.update_check_btn.set_sensitive(True)
+        self.update_bar_lbl.set_text(msg)
+        if ok:
+            if relaunch_hud():
+                self.on_quit()
+            else:
+                self.update_apply_btn.set_label("Restart HUD manually")
+        else:
+            self.update_apply_btn.set_sensitive(True)
+            self.update_apply_btn.set_label("Retry update")
+        return GLib.SOURCE_REMOVE
 
     def _focus_first(self) -> bool:
         self.monitor_dropdown.grab_focus()
@@ -616,7 +705,17 @@ class SettingsWindow:
 
         h1 = Gtk.Label(label="Desktop Overlays", xalign=0)
         h1.add_css_class("et-hub-h1")
+        h1.set_hexpand(True)
         title_row.append(h1)
+
+        self._update_info: UpdateInfo | None = None
+        self._update_busy = False
+        self._update_checked = False
+        self.update_check_btn = Gtk.Button(label=f"v{__version__} · Check updates")
+        self.update_check_btn.add_css_class("et-pill")
+        self.update_check_btn.set_tooltip_text("Match installed HUD version against latest GitHub Release")
+        self.update_check_btn.connect("clicked", lambda _btn: self._start_update_check(manual=True))
+        title_row.append(self.update_check_btn)
         head_box.append(title_row)
 
         lead = Gtk.Label(
@@ -626,6 +725,20 @@ class SettingsWindow:
         lead.add_css_class("et-hub-lead")
         lead.set_wrap(True)
         head_box.append(lead)
+
+        self.update_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.update_bar.add_css_class("et-tile-cell")
+        self.update_bar.set_visible(False)
+        self.update_bar_lbl = Gtk.Label(label="", xalign=0)
+        self.update_bar_lbl.add_css_class("et-body")
+        self.update_bar_lbl.set_hexpand(True)
+        self.update_bar_lbl.set_wrap(True)
+        self.update_bar.append(self.update_bar_lbl)
+        self.update_apply_btn = Gtk.Button(label="Update & Restart (1-Click)")
+        self.update_apply_btn.add_css_class("et-pill")
+        self.update_apply_btn.connect("clicked", lambda _btn: self._start_one_click_update())
+        self.update_bar.append(self.update_apply_btn)
+        head_box.append(self.update_bar)
         outer.append(head_box)
 
         # Flush edge-to-edge Space-Board stack
