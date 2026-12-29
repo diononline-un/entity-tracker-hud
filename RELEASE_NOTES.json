@@ -1,0 +1,58 @@
+[
+  {
+    "version": "2.1.0",
+    "date": "2026-12-29",
+    "title": "Multi-monitor fix, fullscreen Settings & full hotkey editor",
+    "summary": "The Desktop HUD now locks onto your Dead by Daylight display automatically and opens Settings straight above fullscreen games on the first keypress. Every overlay scale, opacity slider, and hotkey now lives in one scroll-free window.",
+    "changes": [
+      {
+        "tag": "new",
+        "text": "Scroll-free 8-tab Settings window with dedicated sections for every overlay plus Card & Map opacity sliders directly on Layout"
+      },
+      {
+        "tag": "new",
+        "text": "True-scale monitor preview with corner drag-to-resize handles and Master + all 7 overlay scales stacked together"
+      },
+      {
+        "tag": "new",
+        "text": "Full 19-hotkey Controls tab (click to rebind any key with conflict hints) plus native Ctrl+V and 1-click Paste for API tokens"
+      },
+      {
+        "tag": "fixed",
+        "text": "Multi-monitor overlay offset on Linux Wayland and automatic tracking of the monitor running Dead by Daylight"
+      },
+      {
+        "tag": "fixed",
+        "text": "Settings now pops directly into the foreground over fullscreen games on both Linux and Windows"
+      },
+      {
+        "tag": "changed",
+        "text": "Seamless Python → Rust API token migration with no uninstall needed, and Linux idle CPU cut from 7.2% down to 0.1%"
+      }
+    ]
+  },
+  {
+    "version": "2.0.0",
+    "date": "2026-12-29",
+    "title": "Native Rust rewrite, Moonwalk Coach & 1-click auto-updater",
+    "summary": "Rebuilt from the ground up in pure Rust with zero Python or GTK dependencies — a 2.6 MB Windows installer and a one-line Linux install with 7 modular overlays, System Tray, and verified 1-click updates.",
+    "changes": [
+      {
+        "tag": "new",
+        "text": "Standalone zero-dependency binaries for Linux and Windows 10/11 with native in-process OCR and System Tray"
+      },
+      {
+        "tag": "new",
+        "text": "Moonwalk Rhythm Coach overlay for keyboard (A ↔ D) and Xbox / PlayStation controllers with live streaks and timing cues"
+      },
+      {
+        "tag": "new",
+        "text": "Mix-and-match 7-widget Home Stats Board, personal map winrate badges on Callout Maps, and 1-click remote map sync"
+      },
+      {
+        "tag": "new",
+        "text": "F7 highlight clip bookmarks, single-instance protection, and built-in SHA-256 1-click self-updates"
+      }
+    ]
+  }
+]

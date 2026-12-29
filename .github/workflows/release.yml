@@ -191,7 +191,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.announce_only) && 'main' || inputs.tag || github.ref_name }}
 
       - name: Download build artifacts
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.announce_only) }}
@@ -286,53 +286,95 @@ jobs:
 
           webhook = os.environ["DISCORD_CHANGELOG_WEBHOOK"].strip()
           tag = os.environ["TAG_NAME"].strip()
+          version = tag.lstrip("v")
           repo = os.environ["REPO"].strip()
           release_url = f"https://github.com/{repo}/releases/tag/{tag}"
           changelog_url = f"https://app.entity-tracker.com/changelog#hud-{tag}"
 
-          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          head_m = re.search(rf"^##\s+{re.escape(tag)}\s*(?:\(([^)]+)\))?\s*(?:[—-]\s*(.*))?$", text, re.MULTILINE)
-          date_str = head_m.group(1).strip() if head_m and head_m.group(1) else datetime.date.today().isoformat()
-          title_tail = head_m.group(2).strip() if head_m and head_m.group(2) else "Native Rust Update"
-          body_m = re.search(rf"^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.MULTILINE | re.DOTALL)
-          raw_body = body_m.group(1).strip() if body_m else ""
+          entry = None
+          rn_path = Path("RELEASE_NOTES.json")
+          if rn_path.exists():
+              for item in json.loads(rn_path.read_text(encoding="utf-8")):
+                  if str(item.get("version", "")).lstrip("v") == version:
+                      entry = item
+                      break
 
-          bullets = []
-          for line in raw_body.splitlines():
-              s = line.strip()
-              if s.startswith("- "):
-                  bullets.append("• " + s[2:].strip())
-              elif s.startswith("* "):
-                  bullets.append("• " + s[2:].strip())
+          if entry:
+              date_str = str(entry.get("date") or datetime.date.today().isoformat())
+              title_tail = str(entry.get("title") or "Desktop HUD Update").strip()
+              summary = str(entry.get("summary") or "").strip()
+              changes = [
+                  {"tag": str(c.get("tag") or "new").lower(), "text": str(c.get("text") or "").strip()}
+                  for c in (entry.get("changes") or [])
+                  if str(c.get("text") or "").strip()
+              ]
+          else:
+              text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+              head_m = re.search(rf"^##\s+{re.escape(tag)}\s*(?:\(([^)]+)\))?\s*(?:[—-]\s*(.*))?$", text, re.MULTILINE)
+              date_str = head_m.group(1).strip() if head_m and head_m.group(1) else datetime.date.today().isoformat()
+              title_tail = head_m.group(2).strip() if head_m and head_m.group(2) else "Desktop HUD Update"
+              body_m = re.search(rf"^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.MULTILINE | re.DOTALL)
+              raw_body = body_m.group(1).strip() if body_m else ""
+              summary = ""
+              changes = []
+              for line in raw_body.splitlines():
+                  s = line.strip()
+                  if s.startswith("- ") or s.startswith("* "):
+                      item = s[2:].strip()
+                      low = item.lower()
+                      kind = "fixed" if ("fix" in low or "bug" in low or "repair" in low) else "new"
+                      changes.append({"tag": kind, "text": item})
+
+          GROUP_ORDER = [("new", "New"), ("changed", "Changed"), ("fixed", "Fixed"), ("removed", "Removed")]
+          sections = []
+          for key, label in GROUP_ORDER:
+              items = [c["text"] for c in changes if c["tag"] == key]
+              if items:
+                  sections.append((f"**{label}**", items))
+          other = [c["text"] for c in changes if c["tag"] not in dict(GROUP_ORDER)]
+          if other:
+              sections.append(("**What changed**", other))
 
           tail = (
-              f"\n\nRead it on Entity Tracker: [HUD {tag}]({changelog_url}) · "
-              f"Download: [GitHub Release]({release_url}) · [/desktop](https://app.entity-tracker.com/desktop)"
+              f"Download: [Desktop HUD](https://app.entity-tracker.com/desktop) · [GitHub {tag}]({release_url})\n\n"
+              f"Read it in the app: [HUD {tag}]({changelog_url})"
           )
-          limit = 4000 - len(tail) - 40
-          kept = []
+          budget = 3950 - len(summary) - len(tail) - 60
+          groups = []
           used = 0
           dropped = 0
-          for b in bullets:
-              cost = len(b) + 1
-              if dropped or used + cost > limit:
-                  dropped += 1
-                  continue
-              kept.append(b)
-              used += cost
-          desc = "\n".join(kept)
-          if dropped:
-              desc += f"\n…and {dropped} more change{'s' if dropped != 1 else ''} in the release notes"
-          desc = (desc or f"New Entity Tracker HUD release `{tag}` is live!") + tail
+          for heading, items in sections:
+              kept = []
+              for txt in items:
+                  line = f"• {txt}"
+                  cost = len(line) + 1 + (0 if kept else len(heading) + 2)
+                  if dropped or used + cost > budget:
+                      dropped += 1
+                      continue
+                  kept.append(line)
+                  used += cost
+              if kept:
+                  groups.append(f"{heading}\n" + "\n".join(kept))
+
+          parts = []
+          if summary:
+              parts.append(summary)
+          if groups:
+              body = "\n".join(groups)
+              if dropped:
+                  body += f"\n…and {dropped} more change{'s' if dropped != 1 else ''} in the app"
+              parts.append(body)
+          parts.append(tail)
+          desc = "\n\n".join(parts)
 
           payload = {
               "embeds": [{
                   "title": f"HUD {tag} — {title_tail}"[:256],
                   "url": changelog_url,
-                  "description": desc[:4000],
-                  "color": 0x991B1B,
+                  "description": desc.strip()[:4000],
+                  "color": 0x2CCFB8,
                   "timestamp": f"{date_str}T12:00:00Z",
-                  "footer": {"text": "Entity Tracker HUD · Native Rust (Linux & Windows)"},
+                  "footer": {"text": "Entity Tracker Desktop HUD"},
               }]
           }
           req = urllib.request.Request(
@@ -365,23 +407,40 @@ jobs:
           version = tag.lstrip("v")
           repo = os.environ["REPO"].strip()
           release_url = f"https://github.com/{repo}/releases/tag/{tag}"
-          changelog_url = f"https://app.entity-tracker.com/changelog#hud-{tag}"
 
-          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          head_m = re.search(rf"^##\s+{re.escape(tag)}\s*(?:\(([^)]+)\))?\s*(?:[—-]\s*(.*))?$", text, re.MULTILINE)
-          date_str = head_m.group(1).strip() if head_m and head_m.group(1) else datetime.date.today().isoformat()
-          title_tail = head_m.group(2).strip() if head_m and head_m.group(2) else f"Entity Tracker HUD {tag}"
-          body_m = re.search(rf"^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.MULTILINE | re.DOTALL)
-          raw_body = body_m.group(1).strip() if body_m else ""
+          entry = None
+          rn_path = Path("RELEASE_NOTES.json")
+          if rn_path.exists():
+              for item in json.loads(rn_path.read_text(encoding="utf-8")):
+                  if str(item.get("version", "")).lstrip("v") == version:
+                      entry = item
+                      break
 
-          changes = []
-          for line in raw_body.splitlines():
-              s = line.strip()
-              if s.startswith("- ") or s.startswith("* "):
-                  item = s[2:].strip()
-                  low = item.lower()
-                  kind = "fixed" if ("fix" in low or "bug" in low or "repair" in low) else "new"
-                  changes.append({"tag": kind, "text": item})
+          if entry:
+              date_str = str(entry.get("date") or datetime.date.today().isoformat())
+              title_tail = str(entry.get("title") or f"Desktop HUD {tag}").strip()
+              summary = str(entry.get("summary") or f"Entity Tracker HUD {tag} — {title_tail}").strip()
+              changes = [
+                  {"tag": str(c.get("tag") or "new").lower(), "text": str(c.get("text") or "").strip()}
+                  for c in (entry.get("changes") or [])
+                  if str(c.get("text") or "").strip()
+              ]
+          else:
+              text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+              head_m = re.search(rf"^##\s+{re.escape(tag)}\s*(?:\(([^)]+)\))?\s*(?:[—-]\s*(.*))?$", text, re.MULTILINE)
+              date_str = head_m.group(1).strip() if head_m and head_m.group(1) else datetime.date.today().isoformat()
+              title_tail = head_m.group(2).strip() if head_m and head_m.group(2) else f"Desktop HUD {tag}"
+              body_m = re.search(rf"^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.MULTILINE | re.DOTALL)
+              raw_body = body_m.group(1).strip() if body_m else ""
+              summary = f"Entity Tracker HUD {tag} — {title_tail}"
+              changes = []
+              for line in raw_body.splitlines():
+                  s = line.strip()
+                  if s.startswith("- ") or s.startswith("* "):
+                      item = s[2:].strip()
+                      low = item.lower()
+                      kind = "fixed" if ("fix" in low or "bug" in low or "repair" in low) else "new"
+                      changes.append({"tag": kind, "text": item})
 
           payload = {
               "event_type": "hud-release",
@@ -391,7 +450,7 @@ jobs:
                   "tag": tag,
                   "date": date_str,
                   "title": title_tail,
-                  "summary": f"Entity Tracker HUD {tag} — {title_tail}",
+                  "summary": summary,
                   "changes": changes[:25],
                   "release_url": release_url,
               },
