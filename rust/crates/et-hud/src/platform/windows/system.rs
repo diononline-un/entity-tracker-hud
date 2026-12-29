@@ -16,7 +16,7 @@ use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Graphics::Imaging::{BitmapDecoder, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC,
@@ -38,7 +38,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, OpenClipboard,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock, HGLOBAL};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
