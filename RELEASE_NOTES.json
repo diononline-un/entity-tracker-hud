@@ -1,5 +1,29 @@
 [
   {
+    "version": "2.2.1",
+    "date": "2026-12-29",
+    "title": "Reliable auto-map OCR on Linux & Windows + 1-click Copy diagnostics",
+    "summary": "Map auto-detection now isolates bright spawn banner text across 3 OCR passes, catches fast loadscreens and Alt-Tabs, and detects Dead by Daylight audio across all Windows output devices (headsets, Sonar, Voicemeeter, Wave Link). Settings also adds a 1-click Copy diagnostics button for easy bug reports with zero background telemetry.",
+    "changes": [
+      {
+        "tag": "fixed",
+        "text": "3-pass bright-white text isolation OCR on both Linux and Windows (stops 3D grass/fog noise from blocking map detection) with an extended 0.9s–6.2s spawn scan window"
+      },
+      {
+        "tag": "fixed",
+        "text": "Alt-Tabbing during loadscreens or fast SSD loads no longer skips map auto-detection or lobby reset"
+      },
+      {
+        "tag": "fixed",
+        "text": "Windows audio detection now scans all active playback devices (fixes SteelSeries Sonar, Voicemeeter, Wave Link & split headsets), plus German/non-US Windows OCR language fallback and Exclusive Fullscreen black-frame hints"
+      },
+      {
+        "tag": "new",
+        "text": "1-click Copy diagnostics button in Settings footer — copies a token-free local system, audio & OCR log directly to your clipboard for bug reports"
+      }
+    ]
+  },
+  {
     "version": "2.2.0",
     "date": "2026-12-29",
     "title": "Auto-map OCR & Hyprland scaling fix, Zen maps, Wiggle Moonwalk bar & slimmer HUD",

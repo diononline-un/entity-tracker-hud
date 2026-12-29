@@ -77,6 +77,16 @@ impl Default for MonitorInfo {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OcrCaptureResult {
+    /// Candidate OCR text passes in priority order (white-text mask, contrast-inverted, raw 2x).
+    pub passes: Vec<String>,
+    /// Mean capture luminance (`0.0..=255.0`); values `< 2.0` flag solid-black Exclusive Fullscreen frames.
+    pub avg_luma: Option<f64>,
+    /// Optional capture or OCR engine diagnostic error.
+    pub error: Option<String>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
@@ -104,8 +114,8 @@ pub enum PlatformEvent {
     PickerKey { key: String },
     /// Passive per-app Dead by Daylight audio peak/RMS level in dBFS
     AudioSample { dbd_running: bool, level_db: f64, steam_overlay_open: bool },
-    /// Completed passive bottom-left screen banner OCR result
-    OcrBannerText { text: String },
+    /// Completed passive bottom-left screen banner OCR result (all 3 preprocessing passes + luma)
+    OcrBannerResult(OcrCaptureResult),
     /// Completed passive HTTPS callout catalog sync from entity-tracker.com
     CatalogSynced { result: Result<(et_core::map_callout::MapCatalog, usize), String> },
     /// Completed background GitHub Releases update check
@@ -170,9 +180,21 @@ pub trait PlatformSystem: Send + Sync {
     fn read_clipboard_text(&self) -> Option<String> {
         None
     }
+    /// Write plain UTF-8 text to the OS clipboard (used by "Copy diagnostics").
+    fn write_clipboard_text(&self, _text: &str) -> bool {
+        false
+    }
+    /// Concise, token-free local OS/audio/OCR diagnostics block for bug reports.
+    fn platform_diagnostics_summary(&self) -> String {
+        String::new()
+    }
     #[allow(dead_code)]
     fn is_dbd_focused(&self) -> bool;
-    fn capture_banner_ocr(&self, monitor: &MonitorInfo) -> Option<String>;
+    fn capture_banner_ocr(
+        &self,
+        monitor: &MonitorInfo,
+        exclude_screen_rects: &[(i32, i32, i32, i32)],
+    ) -> OcrCaptureResult;
     fn start_recording(
         &self,
         min_seconds: i32,

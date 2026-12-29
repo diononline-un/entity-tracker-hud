@@ -14,12 +14,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use et_core::map_callout::{compute_banner_crop_rect, prepare_raw_banner_png_for_ocr};
+use et_core::map_callout::{
+    compute_banner_crop_rect, compute_banner_exclude_rects, png_average_luma,
+    prepare_raw_banner_png_for_ocr, preprocess_banner_png_for_ocr,
+};
 use et_core::obs_recorder::ObsRecorder;
 use et_core::recorder::{default_dbd_video_dir, rms_dbfs_s16le, SteamOverlayTracker};
 
 use crate::platform::linux::evdev_input;
-use crate::platform::{MonitorInfo, PlatformEvent, PlatformSystem};
+use crate::platform::{MonitorInfo, OcrCaptureResult, PlatformEvent, PlatformSystem};
 
 fn which(cmd: &str) -> bool {
     Command::new("sh")
@@ -462,6 +465,50 @@ impl PlatformSystem for LinuxSystem {
         read_linux_clipboard_text()
     }
 
+    fn write_clipboard_text(&self, text: &str) -> bool {
+        write_linux_clipboard_text(text)
+    }
+
+    fn platform_diagnostics_summary(&self) -> String {
+        let comp = if env::var_os("NIRI_SOCKET").is_some() {
+            "niri"
+        } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            "Hyprland"
+        } else if env::var_os("SWAYSOCK").is_some() {
+            "Sway"
+        } else if env::var_os("WAYLAND_DISPLAY").is_some() {
+            "Wayland"
+        } else {
+            "X11"
+        };
+        let tess = if which("tesseract") {
+            format!("ok ({})", detect_tesseract_lang())
+        } else {
+            "missing".to_string()
+        };
+        let cap = if env::var_os("WAYLAND_DISPLAY").is_some() && which("grim") {
+            "grim"
+        } else if env::var_os("DISPLAY").is_some() && which("import") {
+            "import"
+        } else {
+            "missing"
+        };
+        let dbd_streams = if which("pactl") {
+            find_dbd_sink_inputs()
+        } else {
+            Vec::new()
+        };
+        format!(
+            "OS: Linux ({comp}) | Capture: {cap} | OCR: tesseract {tess}\n\
+             Audio: pactl={} parec={} | DBD sink-inputs: {} {:?} | Recorder: {}",
+            which("pactl"),
+            which("parec"),
+            dbd_streams.len(),
+            dbd_streams,
+            self.recorder_backend_label(),
+        )
+    }
+
     fn is_dbd_focused(&self) -> bool {
         if env::var_os("NIRI_SOCKET").is_some() && which("niri") {
             if let Ok(res) = Command::new("niri").args(["msg", "-j", "focused-window"]).output() {
@@ -500,9 +547,14 @@ impl PlatformSystem for LinuxSystem {
         true
     }
 
-    fn capture_banner_ocr(&self, monitor: &MonitorInfo) -> Option<String> {
-        let (gx, gy, rw, rh, exclude) =
+    fn capture_banner_ocr(
+        &self,
+        monitor: &MonitorInfo,
+        exclude_screen_rects: &[(i32, i32, i32, i32)],
+    ) -> OcrCaptureResult {
+        let (gx, gy, rw, rh, _) =
             compute_banner_crop_rect(monitor.x, monitor.y, monitor.width, monitor.height, None);
+        let exclude = compute_banner_exclude_rects(gx, gy, rw, rh, exclude_screen_rects);
 
         // 1. Passive screen copy of bottom-left banner region ONLY
         let png_bytes = if env::var_os("WAYLAND_DISPLAY").is_some() && which("grim") {
@@ -529,32 +581,51 @@ impl PlatformSystem for LinuxSystem {
                 .filter(|o| o.status.success() && o.stdout.starts_with(b"\x89PNG"))
                 .map(|o| o.stdout)
         } else {
-            None
-        }?;
+            return OcrCaptureResult {
+                error: Some("Screen capture tool missing (install grim on Wayland or imagemagick on X11)".to_string()),
+                ..Default::default()
+            };
+        };
 
+        let Some(png_bytes) = png_bytes else {
+            return OcrCaptureResult {
+                error: Some("Screen capture failed (grim/import returned empty frame)".to_string()),
+                ..Default::default()
+            };
+        };
+
+        let avg_luma = png_average_luma(&png_bytes);
         if !which("tesseract") {
-            return None;
+            return OcrCaptureResult {
+                avg_luma,
+                error: Some("tesseract not installed (auto map OCR unavailable)".to_string()),
+                ..Default::default()
+            };
         }
-        let lang = detect_tesseract_lang();
-        let processed = prepare_raw_banner_png_for_ocr(&png_bytes, &exclude);
 
-        let mut best: Option<String> = None;
+        // Run ALL 3 preprocessing passes (bright-white text mask -> contrast-inverted -> raw 2x)
+        // without short-circuiting on random 3D foliage noise so match_ocr_banner checks every pass.
+        let lang = detect_tesseract_lang();
+        let (mask_png, contrast_png) = preprocess_banner_png_for_ocr(&png_bytes, &exclude);
+        let raw_png = prepare_raw_banner_png_for_ocr(&png_bytes, &exclude);
+
+        let mut passes = Vec::with_capacity(3);
         for (img, psm) in [
-            (processed.as_slice(), "11"),
-            (processed.as_slice(), "6"),
-            (png_bytes.as_slice(), "11"),
+            (mask_png.as_slice(), "11"),
+            (contrast_png.as_slice(), "6"),
+            (raw_png.as_slice(), "11"),
         ] {
             if let Some(txt) = run_tesseract_png(img, psm, lang) {
-                let alnum = txt.chars().filter(|c| c.is_alphanumeric()).count();
-                if alnum >= 4 {
-                    return Some(txt);
-                }
-                if best.is_none() && !txt.is_empty() {
-                    best = Some(txt);
+                if !txt.is_empty() {
+                    passes.push(txt);
                 }
             }
         }
-        best
+        OcrCaptureResult {
+            passes,
+            avg_luma,
+            error: None,
+        }
     }
 
     fn start_recording(
@@ -1267,6 +1338,40 @@ pub fn read_linux_clipboard_text() -> Option<String> {
         }
     }
     None
+}
+
+pub fn write_linux_clipboard_text(text: &str) -> bool {
+    let try_pipe = |prog: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                return false;
+            }
+        }
+        child.wait().map(|s| s.success()).unwrap_or(false)
+    };
+    if env::var_os("WAYLAND_DISPLAY").is_some() && which("wl-copy") {
+        if try_pipe("wl-copy", &[]) {
+            return true;
+        }
+    }
+    if env::var_os("DISPLAY").is_some() {
+        if which("xclip") && try_pipe("xclip", &["-in", "-selection", "clipboard"]) {
+            return true;
+        }
+        if which("xsel") && try_pipe("xsel", &["--clipboard", "--input"]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Background monitor / Dead by Daylight window output watcher (polls every 1.5 s without stalling UI).

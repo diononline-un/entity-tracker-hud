@@ -187,6 +187,7 @@ enum HitId {
     BindHotkey(&'static str),
     ClearHotkey(&'static str),
     ResetAllHotkeysBtn,
+    CopyDiagnosticsBtn,
     ResetDefaultsBtn,
     QuitBtn,
     DoneBtn,
@@ -233,6 +234,7 @@ pub struct SettingsUi {
     pub history_status: String,
     pub map_status_note: String,
     pub record_status_note: String,
+    pub diag_flash_note: String,
     pub update_banner: UpdateBannerState,
     pub input_access: InputAccessState,
     pub is_linux: bool,
@@ -287,6 +289,7 @@ impl SettingsUi {
             history_status: String::new(),
             map_status_note: String::new(),
             record_status_note: String::new(),
+            diag_flash_note: String::new(),
             update_banner: UpdateBannerState {
                 busy: false,
                 button_label: format!("v{VERSION} · Updates"),
@@ -1460,6 +1463,9 @@ impl SettingsUi {
                         config.reset_all_hotkeys();
                         actions.push(SettingsAction::ConfigChanged("all_hotkeys".to_string()));
                     }
+                    HitId::CopyDiagnosticsBtn => {
+                        actions.push(SettingsAction::CopyDiagnostics);
+                    }
                     HitId::ResetDefaultsBtn => {
                         self.listening_hotkey = None;
                         *config = Config::default();
@@ -2117,30 +2123,50 @@ impl SettingsUi {
         c.fill_rect(0.0, fy, w, footer_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
         c.fill_rect(0.0, fy, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
-        let status_txt = format!(
-            "Changes apply live · {} ({}×{}) · press {} anywhere to show/hide Settings",
-            self.active_monitor_name,
-            self.monitor_size.0,
-            self.monitor_size.1,
-            format_hotkey_label(&config.settings_hotkey)
-        );
+        let (status_txt, status_col) = if !self.diag_flash_note.is_empty() {
+            (
+                self.diag_flash_note.clone(),
+                (ET_GOOD.0, ET_GOOD.1, ET_GOOD.2, 1.0),
+            )
+        } else {
+            (
+                format!(
+                    "Changes apply live · {} ({}×{}) · {} Settings",
+                    self.active_monitor_name,
+                    self.monitor_size.0,
+                    self.monitor_size.1,
+                    format_hotkey_label(&config.settings_hotkey)
+                ),
+                (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+            )
+        };
         c.draw_text(
             &status_txt,
             16.0,
             fy + footer_h * 0.5,
             10.5,
-            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+            status_col,
             &font,
-            false,
+            !self.diag_flash_note.is_empty(),
             TextAlign::Left,
             false,
-            Some(w - 360.0),
+            Some(w - 506.0),
         );
 
         let done_r = Rect::new(w - 16.0 - 72.0, fy + 8.0, 72.0, 28.0);
         let quit_r = Rect::new(done_r.x - 8.0 - 102.0, fy + 8.0, 102.0, 28.0);
         let reset_r = Rect::new(quit_r.x - 8.0 - 126.0, fy + 8.0, 126.0, 28.0);
+        let diag_r = Rect::new(reset_r.x - 8.0 - 138.0, fy + 8.0, 138.0, 28.0);
 
+        draw_button(
+            &mut c,
+            diag_r,
+            "Copy diagnostics",
+            &font,
+            ButtonStyle::Standard,
+            self.is_hovered(diag_r, false),
+            true,
+        );
         draw_button(
             &mut c,
             reset_r,
@@ -2168,6 +2194,11 @@ impl SettingsUi {
             self.is_hovered(done_r, false),
             true,
         );
+        self.hit_regions.push(HitRegion {
+            rect: diag_r,
+            id: HitId::CopyDiagnosticsBtn,
+            in_scroll_body: false,
+        });
         self.hit_regions.push(HitRegion {
             rect: reset_r,
             id: HitId::ResetDefaultsBtn,

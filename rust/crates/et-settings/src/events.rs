@@ -58,6 +58,8 @@ pub enum SettingsAction {
     ApplyUpdate,
     /// User clicked "Grant input access" (Linux udev helper).
     GrantInputAccess,
+    /// Copy token-free local diagnostics snapshot (OS, monitors, audio, OCR log) to clipboard.
+    CopyDiagnostics,
     /// User pressed topbar drag handle — host OS should begin interactive window drag.
     StartWindowDrag,
     /// Hide Settings window (Done / × / Escape).

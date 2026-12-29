@@ -1,7 +1,7 @@
 //! Unified OS-agnostic HUD live orchestrator driving all 6 overlays, Settings UI, hotkeys,
 //! passive audio auto-recording, and passive spawn-banner OCR across Linux and Windows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -54,7 +54,9 @@ use et_settings::SettingsUi;
 use tiny_skia::Pixmap;
 
 use crate::cli::CliArgs;
-use crate::platform::{MonitorInfo, OverlayFrame, OverlayKind, PlatformEvent, PlatformSystem};
+use crate::platform::{
+    MonitorInfo, OcrCaptureResult, OverlayFrame, OverlayKind, PlatformEvent, PlatformSystem,
+};
 
 pub struct HudRuntime {
     pub config: Config,
@@ -98,6 +100,19 @@ pub struct HudRuntime {
     last_upload_scan: f64,
     ocr_probe_deadlines: Vec<f64>,
     ocr_in_flight: bool,
+    /// Forgiving Map-OCR silence tracker (independent from strict Auto-Record so Alt-Tab during
+    /// loadscreens or fast NVMe loadscreens < 6s still trigger trial-spawn OCR cleanly).
+    ocr_seen_audio_sec: f64,
+    ocr_silence_sec: f64,
+    ocr_last_trigger_at: f64,
+    ocr_matched_in_trial: bool,
+    ocr_post_match_audio_sec: f64,
+    ocr_post_match_silence_sec: f64,
+    last_audio_db: f64,
+    last_audio_dbd_running: bool,
+    last_audio_ignored: bool,
+    diag_log: VecDeque<String>,
+    diag_flash_until: f64,
 
     monitors: Vec<MonitorInfo>,
     /// Authoritative compositor-native logical monitor geometry (Wayland `xdg-output`).
@@ -321,6 +336,17 @@ impl HudRuntime {
             last_upload_scan: -10.0,
             ocr_probe_deadlines: Vec::new(),
             ocr_in_flight: false,
+            ocr_seen_audio_sec: 0.0,
+            ocr_silence_sec: 0.0,
+            ocr_last_trigger_at: -20.0,
+            ocr_matched_in_trial: false,
+            ocr_post_match_audio_sec: 0.0,
+            ocr_post_match_silence_sec: 0.0,
+            last_audio_db: -120.0,
+            last_audio_dbd_running: false,
+            last_audio_ignored: false,
+            diag_log: VecDeque::with_capacity(20),
+            diag_flash_until: 0.0,
             monitors,
             compositor_monitors: None,
             active_monitor,
@@ -373,6 +399,103 @@ impl HudRuntime {
 
     pub fn mark_settings_dirty(&mut self) {
         self.settings_dirty = true;
+    }
+
+    fn push_diag(&mut self, now: f64, msg: impl Into<String>) {
+        if self.diag_log.len() >= 18 {
+            self.diag_log.pop_front();
+        }
+        self.diag_log.push_back(format!("[{now:6.1}s] {}", msg.into()));
+    }
+
+    fn schedule_spawn_ocr_probes(&mut self, now: f64, reason: &str) {
+        if !self.config.show_map || !self.config.map_auto_detect {
+            return;
+        }
+        if now - self.ocr_last_trigger_at < 7.0 {
+            return;
+        }
+        self.ocr_last_trigger_at = now;
+        self.ocr_probe_deadlines = vec![
+            now + 0.9,
+            now + 2.0,
+            now + 3.3,
+            now + 4.8,
+            now + 6.2,
+        ];
+        self.settings_ui.map_status_note =
+            "Trial detected — scanning bottom-left map banner…".to_string();
+        self.settings_dirty = true;
+        self.push_diag(now, format!("OCR burst scheduled ({reason})"));
+    }
+
+    fn build_diagnostics_report(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!("=== Entity Tracker HUD v{VERSION} Diagnostics ==="));
+        let plat = self.system.platform_diagnostics_summary();
+        if !plat.is_empty() {
+            lines.push(plat);
+        }
+        let mon_list: Vec<String> = self
+            .monitors
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}({}x{}@{},{}){}",
+                    m.name,
+                    m.width,
+                    m.height,
+                    m.x,
+                    m.y,
+                    if m.is_primary { "*" } else { "" }
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "Monitors: [{}] | Active: {} ({}x{}) | DBD window: {} | Config output: '{}'",
+            mon_list.join(", "),
+            self.active_monitor.name,
+            self.active_monitor.width,
+            self.active_monitor.height,
+            self.last_dbd_monitor.as_deref().unwrap_or("none"),
+            self.config.output
+        ));
+        lines.push(format!(
+            "Overlays: input={} map={} (auto={}, mode={}) moon={} hist={} stats={} chase={} rec={} (auto_rec={})",
+            self.config.show_input,
+            self.config.show_map,
+            self.config.map_auto_detect,
+            self.config.map_display_mode,
+            self.config.show_moonwalk,
+            self.config.show_history,
+            self.config.show_stats,
+            self.config.show_chase,
+            self.config.show_recording,
+            self.config.record_auto_audio
+        ));
+        lines.push(format!(
+            "Audio live: dbd_running={} level={:.1}dB ignore_silence={} | seen={:.1}s silence={:.1}s in_trial={} passed_load={}",
+            self.last_audio_dbd_running,
+            self.last_audio_db,
+            self.last_audio_ignored,
+            self.ocr_seen_audio_sec,
+            self.ocr_silence_sec,
+            self.record_engine.in_trial,
+            self.record_engine.passed_loadscreen
+        ));
+        lines.push(format!(
+            "Status notes: map='{}' | rec='{}'",
+            self.settings_ui.map_status_note, self.settings_ui.record_status_note
+        ));
+        lines.push("--- Recent Audio/OCR Events ---".to_string());
+        if self.diag_log.is_empty() {
+            lines.push("(none yet — launch Dead by Daylight or click Scan OCR)".to_string());
+        } else {
+            for entry in &self.diag_log {
+                lines.push(entry.clone());
+            }
+        }
+        lines.join("\n")
     }
 
     /// Apply authoritative logical monitor geometry reported by the Wayland compositor (`xdg-output`),
@@ -761,6 +884,21 @@ impl HudRuntime {
             } => {
                 let dt = (now - self.last_audio_sec).clamp(0.02, 2.0);
                 self.last_audio_sec = now;
+                let was_running = self.last_audio_dbd_running;
+                self.last_audio_db = level_db;
+                self.last_audio_dbd_running = dbd_running;
+                self.last_audio_ignored = steam_overlay_open;
+                if dbd_running != was_running {
+                    self.push_diag(
+                        now,
+                        if dbd_running {
+                            format!("DBD audio stream connected ({level_db:.1} dB)")
+                        } else {
+                            "DBD audio stream disconnected".to_string()
+                        },
+                    );
+                }
+
                 let is_rec = self.system.is_recording();
                 let cmd = self.record_engine.step(
                     level_db,
@@ -770,6 +908,58 @@ impl HudRuntime {
                     steam_overlay_open,
                     &self.config.record_auto_start,
                 );
+
+                // Forgiving Map-OCR trigger: catches fast NVMe loadscreens (>= 2.8s silence) AND
+                // Alt-Tabbed loadscreens (never blocked by unfocused mute guard — a lobby rescan is harmless).
+                if !dbd_running {
+                    self.ocr_seen_audio_sec = 0.0;
+                    self.ocr_silence_sec = 0.0;
+                    if self.ocr_matched_in_trial && self.config.show_map {
+                        self.ocr_matched_in_trial = false;
+                        self.map_state.on_lobby_return();
+                        self.clip_map_name = None;
+                        self.dirty_overlays.insert(OverlayKind::Map);
+                        self.settings_dirty = true;
+                    }
+                } else if level_db > -55.0 {
+                    if self.ocr_seen_audio_sec >= 2.0 && self.ocr_silence_sec >= 2.8 {
+                        let gap = self.ocr_silence_sec;
+                        self.schedule_spawn_ocr_probes(
+                            now,
+                            &format!("audio resumed after {gap:.1}s silence"),
+                        );
+                    }
+                    self.ocr_seen_audio_sec += dt;
+                    self.ocr_silence_sec = 0.0;
+                    if self.ocr_matched_in_trial {
+                        self.ocr_post_match_audio_sec += dt;
+                        self.ocr_post_match_silence_sec = 0.0;
+                    }
+                } else if level_db < -62.0 {
+                    self.ocr_silence_sec += dt;
+                    // Fallback lobby reset if the trial started while Alt-Tabbed (so record_engine.in_trial stayed false)
+                    if self.ocr_matched_in_trial
+                        && !steam_overlay_open
+                        && self.ocr_post_match_audio_sec >= 10.0
+                    {
+                        self.ocr_post_match_silence_sec += dt;
+                        if self.ocr_post_match_silence_sec >= 2.5 {
+                            self.ocr_matched_in_trial = false;
+                            self.ocr_post_match_audio_sec = 0.0;
+                            self.ocr_post_match_silence_sec = 0.0;
+                            if self.config.show_map {
+                                self.map_state.on_lobby_return();
+                                self.clip_map_name = None;
+                                self.settings_ui.map_status_note =
+                                    "Returned to lobby — map cleared".to_string();
+                                self.dirty_overlays.insert(OverlayKind::Map);
+                                self.settings_dirty = true;
+                                self.push_diag(now, "Post-match unload silence -> map reset");
+                            }
+                        }
+                    }
+                }
+
                 let new_armed = dbd_running
                     && self.record_engine.seen_game_audio_sec >= MIN_MENU_AUDIO_SEC;
                 let new_hint = if !dbd_running {
@@ -822,6 +1012,7 @@ impl HudRuntime {
                             self.record_state.mark_started(now);
                             self.on_recording_started(now);
                             self.dirty_overlays.insert(OverlayKind::Record);
+                            self.push_diag(now, "Auto-record started");
                         }
                     } else if cmd == Some("stop") && is_rec {
                         let note = self
@@ -831,41 +1022,98 @@ impl HudRuntime {
                         self.record_state.mark_stopped(now, &note);
                         self.on_recording_stopped(now);
                         self.dirty_overlays.insert(OverlayKind::Record);
+                        self.push_diag(now, format!("Auto-record stopped ({note})"));
                     }
                 }
                 if let Some(phase) = self.record_engine.pop_phase() {
-                    if phase == "trial_spawn" && self.config.show_map && self.config.map_auto_detect
-                    {
-                        self.ocr_probe_deadlines = vec![now + 0.7, now + 1.8, now + 3.0];
-                        self.settings_ui.map_status_note =
-                            "Trial spawned — scanning bottom-left map banner…".to_string();
-                        self.settings_dirty = true;
+                    if phase == "trial_spawn" {
+                        self.schedule_spawn_ocr_probes(now, "loadscreen -> trial_spawn");
                     } else if phase == "lobby_return" && self.config.show_map {
+                        self.ocr_matched_in_trial = false;
+                        self.ocr_post_match_audio_sec = 0.0;
+                        self.ocr_post_match_silence_sec = 0.0;
                         self.map_state.on_lobby_return();
                         self.clip_map_name = None;
                         self.settings_ui.map_status_note =
                             "Returned to lobby — map cleared".to_string();
                         self.dirty_overlays.insert(OverlayKind::Map);
                         self.settings_dirty = true;
+                        self.push_diag(now, "lobby_return -> map reset");
                     }
                 }
             }
-            PlatformEvent::OcrBannerText { text } => {
+            PlatformEvent::OcrBannerResult(res) => {
                 self.ocr_in_flight = false;
-                if let Some(m) = match_ocr_banner(&text, &self.catalog) {
+                let mut best_match = None;
+                for pass in &res.passes {
+                    if let Some(m) = match_ocr_banner(pass, &self.catalog) {
+                        if !m.realm_only {
+                            best_match = Some(m);
+                            break;
+                        }
+                        if best_match.is_none() {
+                            best_match = Some(m);
+                        }
+                    }
+                }
+
+                let luma_txt = res
+                    .avg_luma
+                    .map(|l| format!("{l:.0}"))
+                    .unwrap_or_else(|| "?".to_string());
+                let sample: String = res
+                    .passes
+                    .first()
+                    .map(|s| {
+                        s.split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(64)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if let Some(m) = best_match {
                     let map_name = self.catalog.realms[m.realm_idx].maps[m.map_idx].name.clone();
                     let realm_name = self.catalog.realms[m.realm_idx].short_name.clone();
                     self.map_state.apply_ocr_match(m);
                     self.clip_map_name = Some(map_name.clone());
                     self.ocr_probe_deadlines.clear();
+                    self.ocr_matched_in_trial = true;
+                    self.ocr_post_match_audio_sec = 0.0;
+                    self.ocr_post_match_silence_sec = 0.0;
                     self.settings_ui.map_status_note =
                         format!("Detected: {map_name} ({realm_name})");
                     self.dirty_overlays.insert(OverlayKind::Map);
                     self.settings_dirty = true;
-                } else if self.ocr_probe_deadlines.is_empty() {
-                    self.settings_ui.map_status_note =
-                        "OCR scanned — no map banner visible".to_string();
-                    self.settings_dirty = true;
+                    self.push_diag(
+                        now,
+                        format!(
+                            "OCR MATCH -> {map_name} ({realm_name}) [luma={luma_txt}, passes={}]",
+                            res.passes.len()
+                        ),
+                    );
+                } else {
+                    self.push_diag(
+                        now,
+                        format!(
+                            "OCR miss [luma={luma_txt}, passes={}, err={:?}, raw='{}']",
+                            res.passes.len(),
+                            res.error,
+                            sample
+                        ),
+                    );
+                    if self.ocr_probe_deadlines.is_empty() {
+                        self.settings_ui.map_status_note = if let Some(err) = res.error {
+                            err
+                        } else if res.avg_luma.map(|l| l < 2.0).unwrap_or(false) {
+                            "Black frame captured — switch DBD to Borderless Windowed".to_string()
+                        } else {
+                            "OCR scanned — no map banner visible".to_string()
+                        };
+                        self.settings_dirty = true;
+                    }
                 }
             }
             PlatformEvent::CatalogSynced { result } => {
@@ -1427,6 +1675,19 @@ impl HudRuntime {
                 self.settings_ui.input_access.message = msg;
                 self.settings_dirty = true;
             }
+            SettingsAction::CopyDiagnostics => {
+                let report = self.build_diagnostics_report();
+                if self.system.write_clipboard_text(&report) {
+                    self.settings_ui.diag_flash_note =
+                        "Copied diagnostics — paste directly into Discord / bug ticket".to_string();
+                } else {
+                    println!("{report}");
+                    self.settings_ui.diag_flash_note =
+                        "Clipboard tool unavailable — printed diagnostics to stdout".to_string();
+                }
+                self.diag_flash_until = now + 4.5;
+                self.settings_dirty = true;
+            }
             SettingsAction::StartWindowDrag => {
                 self.start_window_drag_requested = true;
             }
@@ -1499,10 +1760,29 @@ impl HudRuntime {
         self.ocr_in_flight = true;
         let sys = Arc::clone(&self.system);
         let mon = self.active_monitor.clone();
+        // Mask out all currently visible HUD overlays in the lower-third OCR crop
+        let mut exclude_rects = Vec::new();
+        for &kind in OverlayKind::ALL {
+            let vis = match kind {
+                OverlayKind::Input => self.config.show_input,
+                OverlayKind::History => self.config.show_history,
+                OverlayKind::Stats => self.config.show_stats,
+                OverlayKind::Chase => self.config.show_chase,
+                OverlayKind::Record => self.config.show_recording,
+                OverlayKind::Map => self.config.show_map,
+                OverlayKind::Moonwalk => self.config.show_moonwalk,
+            };
+            if vis {
+                if let Some(&(dw, dh)) = self.last_dims.get(kind.id()) {
+                    let (ox, oy) = item_origin(&self.config, kind.id(), mon.width, mon.height, dw, dh);
+                    exclude_rects.push((mon.x + ox, mon.y + oy, dw, dh));
+                }
+            }
+        }
         let tx = self.event_tx.clone();
         thread::spawn(move || {
-            let text = sys.capture_banner_ocr(&mon).unwrap_or_default();
-            let _ = tx.send(PlatformEvent::OcrBannerText { text });
+            let res: OcrCaptureResult = sys.capture_banner_ocr(&mon, &exclude_rects);
+            let _ = tx.send(PlatformEvent::OcrBannerResult(res));
         });
     }
 
@@ -1571,7 +1851,13 @@ impl HudRuntime {
             }
         }
 
-        // Scheduled spawn-banner OCR probes (+0.7s / +1.8s / +3.0s)
+        if self.diag_flash_until > 0.0 && now >= self.diag_flash_until {
+            self.diag_flash_until = 0.0;
+            self.settings_ui.diag_flash_note.clear();
+            self.settings_dirty = true;
+        }
+
+        // Scheduled spawn-banner OCR probes (+0.9s / +2.0s / +3.3s / +4.8s / +6.2s)
         if !self.ocr_probe_deadlines.is_empty() && !self.ocr_in_flight && now >= self.ocr_probe_deadlines[0] {
             self.ocr_probe_deadlines.remove(0);
             self.trigger_ocr_now();

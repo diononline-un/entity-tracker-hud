@@ -788,6 +788,53 @@ pub fn compute_banner_crop_rect(
     (cx, cy, cw, ch, exclude)
 }
 
+/// Convert screen-space overlay rectangles into crop-relative exclusion boxes inside `(cx, cy, cw, ch)`.
+pub fn compute_banner_exclude_rects(
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    ch: i32,
+    screen_rects: &[(i32, i32, i32, i32)],
+) -> Vec<(i32, i32, i32, i32)> {
+    let mut out = Vec::new();
+    for &(ox, oy, ow, oh) in screen_rects {
+        if ow <= 0 || oh <= 0 {
+            continue;
+        }
+        let ix0 = cx.max(ox);
+        let iy0 = cy.max(oy);
+        let ix1 = (cx + cw).min(ox + ow);
+        let iy1 = (cy + ch).min(oy + oh);
+        if ix1 > ix0 && iy1 > iy0 {
+            out.push((ix0 - cx, iy0 - cy, ix1 - ix0, iy1 - iy0));
+        }
+    }
+    out
+}
+
+/// Compute average RGB luminance (`0.0..=255.0`) of a PNG image (flags black Exclusive Fullscreen frames).
+pub fn png_average_luma(png_bytes: &[u8]) -> Option<f64> {
+    let (w, h, rgb) = decode_png_rgb(png_bytes)?;
+    let total = (w as usize).saturating_mul(h as usize);
+    if total == 0 {
+        return None;
+    }
+    let step = (total / 4096).max(1);
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while idx < total {
+        let base = idx * 3;
+        let r = rgb[base] as f64;
+        let g = rgb[base + 1] as f64;
+        let b = rgb[base + 2] as f64;
+        sum += 0.299 * r + 0.587 * g + 0.114 * b;
+        count += 1;
+        idx += step;
+    }
+    (count > 0).then(|| sum / count as f64)
+}
+
 fn decode_png_rgb(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -2105,5 +2152,32 @@ mod tests {
         assert_eq!(rotate_clock_180(12), 6);
         assert_eq!(rotate_clock_180(3), 9);
         assert_eq!(flip_cardinal_180("N"), "S");
+    }
+
+    #[test]
+    fn ocr_luma_exclude_rects_and_white_mask_preprocessing_work() {
+        let black_png = encode_png_rgb(32, 16, &vec![0u8; 32 * 16 * 3]);
+        assert!(png_average_luma(&black_png).unwrap() < 0.5);
+
+        let mut scene = vec![30u8; 32 * 16 * 3];
+        // Bright white text block inside noisy dark scene
+        for y in 4..10 {
+            for x in 4..12 {
+                let i = (y * 32 + x) * 3;
+                scene[i] = 245;
+                scene[i + 1] = 245;
+                scene[i + 2] = 245;
+            }
+        }
+        let scene_png = encode_png_rgb(32, 16, &scene);
+        assert!(png_average_luma(&scene_png).unwrap() > 35.0);
+        let (mask_png, contrast_png) = preprocess_banner_png_for_ocr(&scene_png, &[]);
+        assert!(mask_png.starts_with(b"\x89PNG"));
+        assert!(contrast_png.starts_with(b"\x89PNG"));
+        // Mask inverts white text to black on bright white background -> high average luma
+        assert!(png_average_luma(&mask_png).unwrap() > 180.0);
+
+        let excl = compute_banner_exclude_rects(100, 500, 800, 400, &[(50, 550, 120, 80), (950, 550, 100, 80)]);
+        assert_eq!(excl, vec![(0, 50, 70, 80)]);
     }
 }
