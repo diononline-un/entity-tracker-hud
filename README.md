@@ -32,11 +32,6 @@ One command — downloads the prebuilt SHA-256-verified single binary (~6 MB), c
 curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/scripts/install-linux.sh | bash
 ```
 
-> **Preview / build from `rust-v2` directly:**
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/rust-v2/scripts/install-linux.sh | bash
-> ```
->
 > **Linux input device access:** Pass `--setup-input` (or click **"Grant input access"** directly inside Settings) to install the passive `udev` `uaccess` rule for immediate keyboard, mouse, and controller reads without logging out. Run `entity-tracker-hud --doctor` anytime for a health check.
 
 ---

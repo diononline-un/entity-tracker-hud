@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entity Tracker HUD (Native Rust) — Convenience wrapper forwarding to scripts/install-linux.sh
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/rust-v2/rust/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/main/rust/install.sh | bash
 set -euo pipefail
 
 SCRIPT_DIR=""
@@ -13,7 +13,7 @@ if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/../scripts/install-linux.sh" ]]; then
     exec bash "$SCRIPT_DIR/../scripts/install-linux.sh" "$@"
 fi
 
-BRANCH="${ET_HUD_BRANCH:-rust-v2}"
+BRANCH="${ET_HUD_BRANCH:-main}"
 URL="https://raw.githubusercontent.com/diononline-un/entity-tracker-hud/${BRANCH}/scripts/install-linux.sh"
 if command -v curl >/dev/null 2>&1; then
     exec bash <(curl -fsSL "$URL") "$@"

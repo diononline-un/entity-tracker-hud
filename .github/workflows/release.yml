@@ -99,6 +99,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Python 3.12 for WiX harvesting
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Run Rust workspace tests (incl. native WinRT OCR)
         working-directory: rust
         run: cargo test --workspace
