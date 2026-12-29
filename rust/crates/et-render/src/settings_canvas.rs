@@ -233,7 +233,7 @@ pub fn canvas_height_for_monitor(mon_w: i32, mon_h: i32, canvas_w: u32) -> u32 {
 pub fn estimate_overlay_dims(config: &Config) -> HashMap<&'static str, (i32, i32)> {
     use et_core::history::demo_cells;
     use et_core::layout::{
-        build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
+        build_chase_layout, build_gamepad_layout, build_history_layout, build_kbm_layout,
         build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_custom,
     };
 
@@ -250,12 +250,14 @@ pub fn estimate_overlay_dims(config: &Config) -> HashMap<&'static str, (i32, i32
             (l.window_width, l.window_height)
         }
         _ => {
-            let l = build_layout(
+            let l = build_kbm_layout(
                 in_eff,
                 config.show_numbers,
                 config.show_mouse,
+                config.show_mouse_buttons,
                 config.show_m4,
                 config.show_m5,
+                config.show_scroll,
                 config.show_extra_keys,
             );
             (l.window_width, l.window_height)

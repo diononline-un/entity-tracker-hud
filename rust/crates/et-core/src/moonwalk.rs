@@ -17,11 +17,12 @@ pub const MAX_MOONWALK_TARGET_MS: i32 = 140;
 const OVERLAP_WARN_MS: f64 = 35.0;
 const GAP_WARN_MS: f64 = 38.0;
 const GAP_BREAK_MS: f64 = 165.0;
-const AUTO_HIDE_GRACE_SEC: f64 = 2.6;
+const FORWARD_ARM_WINDOW_MS: f64 = 360.0;
+const AUTO_HIDE_GRACE_SEC: f64 = 1.9;
 const RECENT_SAMPLE_CAP: usize = 10;
 
-/// Controller left-stick thresholds for rear-facing moonwalk wobble.
-const STICK_BACK_MIN_Y: f64 = 0.45;
+/// Controller left-stick thresholds for rear- or front-looking moonwalk wobble.
+const STICK_AXIS_MIN_Y: f64 = 0.45;
 const STICK_WOBBLE_TRIGGER_DEG: f64 = 11.0;
 const STICK_SPINOUT_DEG: f64 = 52.0;
 
@@ -101,6 +102,10 @@ pub struct MoonwalkSnapshot {
     pub left_key_label: String,
     pub right_key_label: String,
     pub back_key_label: String,
+    pub direction_label: String,
+    pub slip_label: String,
+    /// Normalized DBD wiggle skill-check needle position in `-1.0..=1.0` (`-1` = Left edge, `+1` = Right edge).
+    pub needle_pos: f64,
     pub stick_x: f64,
     pub stick_y: f64,
     pub stick_angle_deg: f64,
@@ -116,10 +121,15 @@ pub struct MoonwalkCoach {
     left_key: String,
     right_key: String,
     back_key: String,
+    forward_key: String,
 
     back_sources: HashSet<String>,
+    forward_sources: HashSet<String>,
     left_sources: HashSet<String>,
     right_sources: HashSet<String>,
+    /// True once a rapid A↔D flip was detected while holding W (prevents normal W+A running noise).
+    forward_armed: bool,
+    pending_forward_side: Option<(MoonwalkSide, f64)>,
 
     active_side: Option<MoonwalkSide>,
     active_started_at: Option<f64>,
@@ -166,9 +176,13 @@ impl MoonwalkCoach {
             left_key: "A".to_string(),
             right_key: "D".to_string(),
             back_key: "S".to_string(),
+            forward_key: "W".to_string(),
             back_sources: HashSet::new(),
+            forward_sources: HashSet::new(),
             left_sources: HashSet::new(),
             right_sources: HashSet::new(),
+            forward_armed: false,
+            pending_forward_side: None,
             active_side: None,
             active_started_at: None,
             overlap_started_at: None,
@@ -221,6 +235,10 @@ impl MoonwalkCoach {
             .get("S")
             .cloned()
             .unwrap_or_else(|| "S".to_string());
+        self.forward_key = key_bindings
+            .get("W")
+            .cloned()
+            .unwrap_or_else(|| "W".to_string());
 
         if mode_changed || self.verdict == MoonwalkVerdict::Idle {
             if mode_changed {
@@ -317,14 +335,14 @@ impl MoonwalkCoach {
 
     fn idle_cue(&self) -> String {
         if self.controller_mode {
-            "HOLD REAR STICK".to_string()
+            "HOLD STICK + WOBBLE".to_string()
         } else if self.only_with_s {
             format!(
-                "HOLD {} + {}/{}",
-                self.back_key, self.left_key, self.right_key
+                "{}/{} + {}/{}",
+                self.back_key, self.forward_key, self.left_key, self.right_key
             )
         } else {
-            format!("ALTERNATE {} ↔ {}", self.left_key, self.right_key)
+            format!("{} ↔ {}", self.left_key, self.right_key)
         }
     }
 
@@ -345,8 +363,28 @@ impl MoonwalkCoach {
     fn back_engaged(&self) -> bool {
         if self.controller_mode {
             self.stick_back_active
+        } else if !self.only_with_s {
+            true
         } else {
-            !self.only_with_s || !self.back_sources.is_empty()
+            let s_held = !self.back_sources.is_empty();
+            let w_held = !self.forward_sources.is_empty();
+            (s_held && !w_held) || (w_held && !s_held && self.forward_armed)
+        }
+    }
+
+    fn direction_label(&self) -> String {
+        if self.controller_mode {
+            if self.stick_y < -STICK_AXIS_MIN_Y {
+                "FWD".to_string()
+            } else {
+                "STICK".to_string()
+            }
+        } else if !self.forward_sources.is_empty() && self.back_sources.is_empty() {
+            self.forward_key.clone()
+        } else if !self.back_sources.is_empty() && self.forward_sources.is_empty() {
+            self.back_key.clone()
+        } else {
+            format!("{}/{}", self.back_key, self.forward_key)
         }
     }
 
@@ -379,25 +417,29 @@ impl MoonwalkCoach {
         self.overhold_fired = false;
     }
 
-    /// Feed a passive keyboard key press/release (`A`, `D`, `S`, or rebound equivalents).
+    /// Feed a passive keyboard key press/release (`A`, `D`, `S`, `W`, or rebound equivalents).
     pub fn on_key(&mut self, key: &str, pressed: bool, source: &str, now: f64) -> bool {
         if self.controller_mode {
             return false;
         }
         let norm = key.trim().to_uppercase();
         let is_back = norm == self.back_key;
+        let is_forward = norm == self.forward_key;
         let is_left = norm == self.left_key;
         let is_right = norm == self.right_key;
-        if !is_back && !is_left && !is_right {
+        if !is_back && !is_forward && !is_left && !is_right {
             return false;
         }
 
         let prev_back = !self.back_sources.is_empty();
+        let prev_fwd = !self.forward_sources.is_empty();
         let prev_left = !self.left_sources.is_empty();
         let prev_right = !self.right_sources.is_empty();
 
         let target_set = if is_back {
             &mut self.back_sources
+        } else if is_forward {
+            &mut self.forward_sources
         } else if is_left {
             &mut self.left_sources
         } else {
@@ -410,23 +452,68 @@ impl MoonwalkCoach {
         }
 
         let cur_back = !self.back_sources.is_empty();
+        let cur_fwd = !self.forward_sources.is_empty();
         let cur_left = !self.left_sources.is_empty();
         let cur_right = !self.right_sources.is_empty();
 
-        if prev_back == cur_back && prev_left == cur_left && prev_right == cur_right {
+        if prev_back == cur_back
+            && prev_fwd == cur_fwd
+            && prev_left == cur_left
+            && prev_right == cur_right
+        {
             return false;
         }
 
-        if is_back {
-            if !cur_back && self.only_with_s {
+        // Handle S (backward) or W (forward-looking) hold transitions
+        if is_back || is_forward {
+            // Holding both S and W cancels out
+            if cur_back && cur_fwd {
+                self.forward_armed = false;
+                self.pending_forward_side = None;
+                self.reset_active_attempt(Some(now));
+                self.verdict = MoonwalkVerdict::Idle;
+                self.cue_text = self.idle_cue();
+                return true;
+            }
+            if is_forward {
+                if !cur_fwd {
+                    let was_armed = self.forward_armed;
+                    self.forward_armed = false;
+                    self.pending_forward_side = None;
+                    if self.only_with_s && !cur_back {
+                        self.reset_active_attempt(Some(now));
+                        self.verdict = MoonwalkVerdict::Idle;
+                        self.cue_text = self.idle_cue();
+                        return was_armed;
+                    }
+                    return false;
+                }
+                // W just pressed: do NOT wake overlay yet (wait for rapid A↔D flip so normal running stays silent)
+                self.pending_forward_side = if cur_left ^ cur_right {
+                    Some((
+                        if cur_left {
+                            MoonwalkSide::Left
+                        } else {
+                            MoonwalkSide::Right
+                        },
+                        now,
+                    ))
+                } else {
+                    None
+                };
+                return false;
+            }
+            // S transition
+            if !cur_back && self.only_with_s && !(cur_fwd && self.forward_armed) {
                 self.reset_active_attempt(Some(now));
                 self.verdict = MoonwalkVerdict::Idle;
                 self.cue_text = self.idle_cue();
                 return true;
             }
             if cur_back {
+                self.forward_armed = false;
+                self.pending_forward_side = None;
                 self.last_activity_at = Some(now);
-                // If player was already holding A or D when pressing S, start timing from now.
                 if cur_left ^ cur_right {
                     let side = if cur_left {
                         MoonwalkSide::Left
@@ -436,10 +523,37 @@ impl MoonwalkCoach {
                     self.begin_side_hold(side, now);
                 } else {
                     self.verdict = MoonwalkVerdict::Idle;
-                    self.cue_text = format!("TAP {} ↔ {}", self.left_key, self.right_key);
+                    self.cue_text = format!("{} ↔ {}", self.left_key, self.right_key);
                 }
             }
             return true;
+        }
+
+        let side = if is_left {
+            MoonwalkSide::Left
+        } else {
+            MoonwalkSide::Right
+        };
+
+        // Forward-looking moonwalk (W + A↔D): arm silently only on an actual rapid A↔D alternation
+        if self.only_with_s && cur_fwd && !cur_back && !self.forward_armed {
+            if pressed {
+                if let Some((prev_side, prev_t)) = self.pending_forward_side {
+                    let elapsed_ms = (now - prev_t).max(0.0) * 1000.0;
+                    if prev_side != side && elapsed_ms <= FORWARD_ARM_WINDOW_MS {
+                        self.forward_armed = true;
+                        self.pending_forward_side = None;
+                        self.last_activity_at = Some(now);
+                        // Score the initial side hold into streak #1 and begin the new side cleanly
+                        self.run_started_at = Some(prev_t);
+                        self.record_completed_hold(prev_side, elapsed_ms, now, false);
+                        self.begin_side_hold(side, now);
+                        return true;
+                    }
+                }
+                self.pending_forward_side = Some((side, now));
+            }
+            return false;
         }
 
         if !self.back_engaged() {
@@ -447,12 +561,6 @@ impl MoonwalkCoach {
         }
 
         self.last_activity_at = Some(now);
-        let side = if is_left {
-            MoonwalkSide::Left
-        } else {
-            MoonwalkSide::Right
-        };
-
         if pressed {
             self.handle_side_down(side, now);
         } else {
@@ -646,7 +754,7 @@ impl MoonwalkCoach {
         }
     }
 
-    /// Feed passive controller left-stick `(lx, ly)` in `-1.0..=1.0` (`+ly` = down / walking backward).
+    /// Feed passive controller left-stick `(lx, ly)` in `-1.0..=1.0` (supports BOTH rear `+ly` and forward-looking `-ly`).
     pub fn on_stick(&mut self, lx: f64, ly: f64, now: f64) -> bool {
         if !self.controller_mode {
             return false;
@@ -654,7 +762,7 @@ impl MoonwalkCoach {
         self.stick_x = lx.clamp(-1.0, 1.0);
         self.stick_y = ly.clamp(-1.0, 1.0);
         let mag = (self.stick_x * self.stick_x + self.stick_y * self.stick_y).sqrt();
-        if mag < 0.20 || self.stick_y < STICK_BACK_MIN_Y {
+        if mag < 0.20 || self.stick_y.abs() < STICK_AXIS_MIN_Y {
             let was_active = self.stick_back_active;
             self.stick_back_active = false;
             self.stick_angle_deg = 0.0;
@@ -668,8 +776,8 @@ impl MoonwalkCoach {
 
         self.stick_back_active = true;
         self.last_activity_at = Some(now);
-        // Angle relative to straight backward (0° = straight down, -deg = left, +deg = right)
-        let angle_deg = self.stick_x.atan2(self.stick_y).to_degrees();
+        // Angle relative to straight back or straight forward (0° = center, -deg = left, +deg = right)
+        let angle_deg = self.stick_x.atan2(self.stick_y.abs()).to_degrees();
         self.stick_angle_deg = angle_deg;
 
         if angle_deg.abs() >= STICK_SPINOUT_DEG {
@@ -775,6 +883,26 @@ impl MoonwalkCoach {
         let visible = !self.auto_hide || active;
 
         let (avg_hold_ms, consistency_pct) = compute_rhythm_metrics(&self.recent_holds, self.target_ms);
+        let overhold_ms = self.overhold_ms();
+        let needle_pos = if self.controller_mode {
+            (self.stick_angle_deg / STICK_SPINOUT_DEG).clamp(-1.0, 1.0)
+        } else if let Some(side) = self.active_side {
+            let progress = (hold_ms / overhold_ms.max(1.0)).clamp(0.0, 1.0);
+            match side {
+                MoonwalkSide::Left => -progress,
+                MoonwalkSide::Right => progress,
+            }
+        } else {
+            0.0
+        };
+        let slip_label = match self.verdict {
+            MoonwalkVerdict::TooFast => "EARLY".to_string(),
+            MoonwalkVerdict::Overhold => "LATE".to_string(),
+            MoonwalkVerdict::Overlap => "OVERLAP".to_string(),
+            MoonwalkVerdict::Gap => "GAP".to_string(),
+            MoonwalkVerdict::SpinOut => "SPIN".to_string(),
+            _ => String::new(),
+        };
 
         MoonwalkSnapshot {
             active,
@@ -798,7 +926,7 @@ impl MoonwalkCoach {
             target_ms: self.target_ms,
             sweet_min_ms: self.sweet_min_ms(),
             sweet_max_ms: self.sweet_max_ms(),
-            overhold_ms: self.overhold_ms(),
+            overhold_ms,
             last_overlap_ms: self.last_overlap_ms,
             last_gap_ms: self.last_gap_ms,
             streak: self.streak,
@@ -812,6 +940,9 @@ impl MoonwalkCoach {
             left_key_label: self.left_key.clone(),
             right_key_label: self.right_key.clone(),
             back_key_label: self.back_key.clone(),
+            direction_label: self.direction_label(),
+            slip_label,
+            needle_pos,
             stick_x: self.stick_x,
             stick_y: self.stick_y,
             stick_angle_deg: self.stick_angle_deg,
@@ -945,5 +1076,29 @@ mod tests {
         let s3 = coach.snapshot(5.150);
         assert_eq!(s3.verdict, MoonwalkVerdict::SpinOut);
         assert_eq!(s3.streak, 0);
+    }
+
+    #[test]
+    fn forward_looking_w_ad_moonwalk_arms_without_false_triggering_normal_running() {
+        let mut coach = MoonwalkCoach::new(90, true, true, false);
+        // Normal running (W + A held alone): must NOT wake auto-hide overlay!
+        assert!(!coach.on_key("W", true, "kb1", 10.0));
+        assert!(!coach.on_key("A", true, "kb1", 10.05));
+        let running = coach.snapshot(10.10);
+        assert!(!running.visible);
+
+        // Now rapid switch to D (90ms later) while still holding W -> arms forward moonwalk!
+        coach.on_key("A", false, "kb1", 10.14);
+        assert!(coach.on_key("D", true, "kb1", 10.145));
+        let mw = coach.snapshot(10.22);
+        assert!(mw.visible);
+        assert_eq!(mw.direction_label, "W");
+        assert!(mw.streak >= 1);
+        assert!(mw.needle_pos > 0.4);
+
+        // Releasing W disarms cleanly
+        coach.on_key("D", false, "kb1", 10.235);
+        assert!(coach.on_key("W", false, "kb1", 10.24));
+        assert_eq!(coach.snapshot(10.25).verdict, MoonwalkVerdict::Idle);
     }
 }

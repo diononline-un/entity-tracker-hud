@@ -49,7 +49,8 @@ pub fn render_history_overlay(
     let ch = (layout.card_height * inv) as f32;
     let mut c = Canvas::new(pixmap, text, scale, SHADOW as f32, SHADOW as f32);
 
-    c.draw_glass_panel(cw, ch, config.panel_alpha as f32);
+    let hist_alpha = config.effective_alpha("history") as f32;
+    c.draw_glass_panel(cw, ch, hist_alpha);
 
     if let Some(hy) = layout.header_y {
         let center_y = (hy * inv) as f32;
@@ -69,7 +70,7 @@ pub fn render_history_overlay(
             snap.losses(),
             snap.cells.len()
         );
-        let ds = config.panel_alpha <= 0.05;
+        let ds = hist_alpha <= 0.05;
         let w_used = c.draw_text(
             &head,
             8.0,
@@ -119,7 +120,7 @@ pub fn render_history_overlay(
             &config.font,
             false,
             TextAlign::Left,
-            config.panel_alpha <= 0.05,
+            hist_alpha <= 0.05,
             None,
         );
         return;
@@ -147,7 +148,7 @@ pub fn render_history_overlay(
         let (rx, ry, rw, rh) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
         let (fill, fg, border) = palette_colors(&config.history_palette, &cell.result);
         let cut = cell.result == "loss";
-        if config.panel_alpha <= 0.05 {
+        if hist_alpha <= 0.05 {
             c.draw_cut_corner_cell(rx, ry + 1.0, rw, rh, cut, (0.0, 0.0, 0.0, 0.42), None, 0.0);
         }
         c.draw_cut_corner_cell(rx, ry, rw, rh, cut, fill, border, 0.9);
@@ -190,7 +191,8 @@ pub fn render_stats_overlay_with_matchups(
     let ch = (layout.card_height * inv) as f32;
     let mut c = Canvas::new(pixmap, text, scale, SHADOW as f32, SHADOW as f32);
 
-    c.draw_glass_panel(cw, ch, config.panel_alpha as f32);
+    let stats_alpha = config.effective_alpha("stats") as f32;
+    c.draw_glass_panel(cw, ch, stats_alpha);
 
     if !snap.has_token {
         let hint = if snap.status.is_empty() {
@@ -207,7 +209,7 @@ pub fn render_stats_overlay_with_matchups(
             &config.font,
             false,
             TextAlign::Center,
-            config.panel_alpha <= 0.05,
+            stats_alpha <= 0.05,
             None,
         );
         return;

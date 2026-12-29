@@ -1,5 +1,37 @@
 [
   {
+    "version": "2.2.0",
+    "date": "2026-12-29",
+    "title": "Auto-map OCR & Hyprland scaling fix, Zen maps, Wiggle Moonwalk bar & slimmer HUD",
+    "summary": "Automatic map detection, lobby map reset, and game-audio auto-recording work reliably across Linux and Windows again, and Wayland fractional scaling (including Hyprland) now places every overlay dead-center. You also get a distraction-free Zen map mode, a DBD Wiggle-bar Moonwalk Coach with forward W+AD support, and per-overlay opacity right on Layout.",
+    "changes": [
+      {
+        "tag": "fixed",
+        "text": "Automatic map detection on trial spawn, lobby map reset, and Dead by Daylight audio detection on both Linux (multi-stream PipeWire + Tesseract language fallback) and Windows (multi-session WASAPI)"
+      },
+      {
+        "tag": "fixed",
+        "text": "Overlay offset on Hyprland and other Wayland compositors with fractional display scaling or portrait monitors"
+      },
+      {
+        "tag": "new",
+        "text": "Zen mode for Callout Maps (Main Building & Killer Shack only, cycleable via F6) plus a separate Clock dial opacity slider"
+      },
+      {
+        "tag": "new",
+        "text": "Moonwalk Coach now supports forward-looking W + A/D moonwalks alongside backward S + A/D in a minimal DBD Wiggle Skill-Check bar"
+      },
+      {
+        "tag": "new",
+        "text": "Per-overlay opacity sliders right next to each overlay's scale on Layout, a global Quit HUD hotkey (default F10), and automatic OBS WebSocket recording fallback on Linux"
+      },
+      {
+        "tag": "changed",
+        "text": "Slimmer Input HUD with a compact mouse compass by default (LMB/RMB buttons are now optional in Settings → Input)"
+      }
+    ]
+  },
+  {
     "version": "2.1.0",
     "date": "2026-12-29",
     "title": "Multi-monitor fix, fullscreen Settings & full hotkey editor",

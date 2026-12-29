@@ -2,6 +2,7 @@
 //! passive PipeWire audio monitor (`parec`), passive banner OCR (`grim`/`import` + `tesseract`),
 //! `gpu-screen-recorder`, desktop launcher installer, and `--doctor`.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -9,11 +10,12 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use et_core::map_callout::{compute_banner_crop_rect, prepare_raw_banner_png_for_ocr};
+use et_core::obs_recorder::ObsRecorder;
 use et_core::recorder::{default_dbd_video_dir, rms_dbfs_s16le, SteamOverlayTracker};
 
 use crate::platform::linux::evdev_input;
@@ -42,6 +44,7 @@ struct GsrSession {
 
 pub struct LinuxSystem {
     recorder: Mutex<Option<GsrSession>>,
+    obs: Mutex<ObsRecorder>,
 }
 
 impl Default for LinuxSystem {
@@ -54,6 +57,7 @@ impl LinuxSystem {
     pub fn new() -> Self {
         Self {
             recorder: Mutex::new(None),
+            obs: Mutex::new(ObsRecorder::new(None, None, None)),
         }
     }
 }
@@ -244,38 +248,31 @@ impl PlatformSystem for LinuxSystem {
             }
         }
 
-        // 2. Hyprland JSON monitors
+        // 2. Hyprland JSON monitors (convert physical width/height -> logical via scale & transform)
         if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl") {
             if let Ok(res) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
                 if res.status.success() {
-                    if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&res.stdout) {
-                        let out: Vec<MonitorInfo> = arr
-                            .iter()
-                            .filter_map(|m| {
-                                let w = m["width"].as_i64()? as i32;
-                                let h = m["height"].as_i64()? as i32;
-                                if w <= 0 || h <= 0 {
-                                    return None;
-                                }
-                                Some(MonitorInfo {
-                                    name: m["name"].as_str().unwrap_or("Monitor").to_string(),
-                                    x: m["x"].as_i64().unwrap_or(0) as i32,
-                                    y: m["y"].as_i64().unwrap_or(0) as i32,
-                                    width: w,
-                                    height: h,
-                                    is_primary: m["focused"].as_bool().unwrap_or(false),
-                                })
-                            })
-                            .collect();
-                        if !out.is_empty() {
-                            return out;
-                        }
+                    let out = parse_hyprland_monitors_json(&res.stdout);
+                    if !out.is_empty() {
+                        return out;
                     }
                 }
             }
         }
 
-        // 3. xrandr fallback (X11 / XWayland / Xvfb)
+        // 3. Sway JSON outputs (`rect` is already logical)
+        if env::var_os("SWAYSOCK").is_some() && which("swaymsg") {
+            if let Ok(res) = Command::new("swaymsg").args(["-t", "get_outputs"]).output() {
+                if res.status.success() {
+                    let out = parse_sway_outputs_json(&res.stdout);
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+
+        // 4. xrandr fallback (X11 / XWayland / Xvfb)
         if env::var_os("DISPLAY").is_some() && which("xrandr") {
             if let Ok(res) = Command::new("xrandr").arg("--query").output() {
                 if res.status.success() {
@@ -344,6 +341,21 @@ impl PlatformSystem for LinuxSystem {
                         for m in arr {
                             if m["focused"].as_bool().unwrap_or(false) {
                                 if let Some(n) = m["name"].as_str() {
+                                    return n.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if env::var_os("SWAYSOCK").is_some() && which("swaymsg") {
+            if let Ok(res) = Command::new("swaymsg").args(["-t", "get_outputs"]).output() {
+                if res.status.success() {
+                    if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&res.stdout) {
+                        for o in arr {
+                            if o["focused"].as_bool().unwrap_or(false) {
+                                if let Some(n) = o["name"].as_str() {
                                     return n.to_string();
                                 }
                             }
@@ -430,6 +442,19 @@ impl PlatformSystem for LinuxSystem {
             }
         }
 
+        // 3. Sway: locate DBD node in tree -> owning output name
+        if env::var_os("SWAYSOCK").is_some() && which("swaymsg") {
+            if let Ok(res) = Command::new("swaymsg").args(["-t", "get_tree"]).output() {
+                if res.status.success() {
+                    if let Ok(tree) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+                        if let Some(out) = find_sway_dbd_output(&tree, None) {
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+        }
+
         None
     }
 
@@ -445,6 +470,29 @@ impl PlatformSystem for LinuxSystem {
                         let a = v["app_id"].as_str().unwrap_or("");
                         let t = v["title"].as_str().unwrap_or("");
                         return matches_dbd(a) || matches_dbd(t);
+                    }
+                }
+            }
+        }
+        if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl") {
+            if let Ok(res) = Command::new("hyprctl").args(["activewindow", "-j"]).output() {
+                if res.status.success() {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+                        let c = v["class"].as_str().unwrap_or("");
+                        let ic = v["initialClass"].as_str().unwrap_or("");
+                        let t = v["title"].as_str().unwrap_or("");
+                        return matches_dbd(c) || matches_dbd(ic) || matches_dbd(t);
+                    }
+                }
+            }
+        }
+        if env::var_os("SWAYSOCK").is_some() && which("swaymsg") {
+            if let Ok(res) = Command::new("swaymsg").args(["-t", "get_tree"]).output() {
+                if res.status.success() {
+                    if let Ok(tree) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+                        if let Some(is_dbd) = is_sway_focused_dbd(&tree) {
+                            return is_dbd;
+                        }
                     }
                 }
             }
@@ -487,31 +535,26 @@ impl PlatformSystem for LinuxSystem {
         if !which("tesseract") {
             return None;
         }
+        let lang = detect_tesseract_lang();
         let processed = prepare_raw_banner_png_for_ocr(&png_bytes, &exclude);
-        let mut child = Command::new("tesseract")
-            .args(["stdin", "stdout", "--psm", "6", "-l", "eng+deu"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .or_else(|_| {
-                Command::new("tesseract")
-                    .args(["stdin", "stdout", "--psm", "6", "-l", "eng"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-            })
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&processed);
+
+        let mut best: Option<String> = None;
+        for (img, psm) in [
+            (processed.as_slice(), "11"),
+            (processed.as_slice(), "6"),
+            (png_bytes.as_slice(), "11"),
+        ] {
+            if let Some(txt) = run_tesseract_png(img, psm, lang) {
+                let alnum = txt.chars().filter(|c| c.is_alphanumeric()).count();
+                if alnum >= 4 {
+                    return Some(txt);
+                }
+                if best.is_none() && !txt.is_empty() {
+                    best = Some(txt);
+                }
+            }
         }
-        let out = child.wait_with_output().ok()?;
-        if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            None
-        }
+        best
     }
 
     fn start_recording(
@@ -525,7 +568,10 @@ impl PlatformSystem for LinuxSystem {
             return Ok("Already recording".to_string());
         }
         if !which("gpu-screen-recorder") {
-            return Err("gpu-screen-recorder not installed".to_string());
+            drop(guard);
+            let obs = self.obs.lock().unwrap();
+            obs.start()?;
+            return Ok("OBS recording started".to_string());
         }
         let base_dir = default_dbd_video_dir();
         let hook_script = resolve_post_save_script();
@@ -619,6 +665,16 @@ impl PlatformSystem for LinuxSystem {
     fn stop_recording(&self, min_seconds: i32) -> Result<String, String> {
         let mut guard = self.recorder.lock().unwrap();
         let Some(mut sess) = guard.take() else {
+            drop(guard);
+            let obs = self.obs.lock().unwrap();
+            if obs.is_running() {
+                let discarded = obs.stop(true, false, min_seconds.max(0) as u64);
+                return Ok(if discarded {
+                    "Short clip discarded".to_string()
+                } else {
+                    "OBS recording stopped".to_string()
+                });
+            }
             return Ok("Not recording".to_string());
         };
         let elapsed = sess.started_at.elapsed().as_secs_f64();
@@ -685,7 +741,16 @@ impl PlatformSystem for LinuxSystem {
             }
             return true;
         }
-        false
+        drop(guard);
+        self.obs.lock().unwrap().is_running()
+    }
+
+    fn recorder_backend_label(&self) -> String {
+        if which("gpu-screen-recorder") {
+            "gpu-screen-recorder".to_string()
+        } else {
+            "OBS WebSocket (127.0.0.1:4455)".to_string()
+        }
     }
 
     fn has_external_post_save_hook(&self) -> bool {
@@ -806,8 +871,175 @@ pub fn resolve_post_save_script() -> Option<PathBuf> {
     None
 }
 
-/// Passive PipeWire per-app audio RMS monitor (`pactl list sink-inputs` + `parec --monitor-stream`).
-pub fn spawn_pipewire_audio_monitor(tx: Sender<PlatformEvent>, stop: Arc<AtomicBool>) {
+fn detect_tesseract_lang() -> &'static str {
+    static LANG: OnceLock<String> = OnceLock::new();
+    LANG.get_or_init(|| {
+        let Ok(out) = Command::new("tesseract").arg("--list-langs").output() else {
+            return "eng".to_string();
+        };
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let langs: HashSet<String> = combined
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if langs.contains("deu") && langs.contains("eng") {
+            "deu+eng".to_string()
+        } else if langs.contains("deu") {
+            "deu".to_string()
+        } else {
+            "eng".to_string()
+        }
+    })
+    .as_str()
+}
+
+fn run_tesseract_png(png_bytes: &[u8], psm: &str, lang: &str) -> Option<String> {
+    let mut child = Command::new("tesseract")
+        .args(["stdin", "stdout", "--psm", psm, "-l", lang])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(png_bytes);
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_hyprland_monitors_json(bytes: &[u8]) -> Vec<MonitorInfo> {
+    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|m| {
+            let phys_w = m["width"].as_f64()?;
+            let phys_h = m["height"].as_f64()?;
+            if phys_w <= 0.0 || phys_h <= 0.0 {
+                return None;
+            }
+            let scale = m["scale"].as_f64().unwrap_or(1.0).max(0.25);
+            let transform = m["transform"].as_i64().unwrap_or(0);
+            let mut w = (phys_w / scale).round() as i32;
+            let mut h = (phys_h / scale).round() as i32;
+            if transform.rem_euclid(2) == 1 {
+                std::mem::swap(&mut w, &mut h);
+            }
+            Some(MonitorInfo {
+                name: m["name"].as_str().unwrap_or("Monitor").to_string(),
+                x: m["x"].as_i64().unwrap_or(0) as i32,
+                y: m["y"].as_i64().unwrap_or(0) as i32,
+                width: w.max(1),
+                height: h.max(1),
+                is_primary: m["focused"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn parse_sway_outputs_json(bytes: &[u8]) -> Vec<MonitorInfo> {
+    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|o| {
+            if !o["active"].as_bool().unwrap_or(true) {
+                return None;
+            }
+            let rect = o.get("rect")?;
+            let w = rect["width"].as_i64()? as i32;
+            let h = rect["height"].as_i64()? as i32;
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            Some(MonitorInfo {
+                name: o["name"].as_str().unwrap_or("Monitor").to_string(),
+                x: rect["x"].as_i64().unwrap_or(0) as i32,
+                y: rect["y"].as_i64().unwrap_or(0) as i32,
+                width: w,
+                height: h,
+                is_primary: o["focused"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn find_sway_dbd_output(node: &serde_json::Value, cur_output: Option<&str>) -> Option<String> {
+    let next_out = if node["type"].as_str() == Some("output") {
+        node["name"].as_str().or(cur_output)
+    } else {
+        cur_output
+    };
+    let app_id = node["app_id"].as_str().unwrap_or("");
+    let name = node["name"].as_str().unwrap_or("");
+    let wclass = node
+        .pointer("/window_properties/class")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if matches_dbd(app_id) || matches_dbd(name) || matches_dbd(wclass) {
+        if let Some(o) = next_out {
+            if !o.is_empty() && o != "__i3" {
+                return Some(o.to_string());
+            }
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(arr) = node[key].as_array() {
+            for child in arr {
+                if let Some(found) = find_sway_dbd_output(child, next_out) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_sway_focused_dbd(node: &serde_json::Value) -> Option<bool> {
+    if node["focused"].as_bool().unwrap_or(false) && node["type"].as_str() != Some("root") {
+        let app_id = node["app_id"].as_str().unwrap_or("");
+        let name = node["name"].as_str().unwrap_or("");
+        let wclass = node
+            .pointer("/window_properties/class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Some(matches_dbd(app_id) || matches_dbd(name) || matches_dbd(wclass));
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(arr) = node[key].as_array() {
+            for child in arr {
+                if let Some(found) = is_sway_focused_dbd(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Passive multi-stream PipeWire per-app audio RMS monitor (`pactl -f json list sink-inputs` +
+/// one `parec --monitor-stream` per DBD sink-input, taking `max(dBFS)` across all streams).
+///
+/// Proton/Wine Dead by Daylight opens multiple PipeWire sink-inputs where the first entries are
+/// frequently permanently silent while the live audio runs on a higher-numbered stream. Monitoring
+/// every matching stream simultaneously mirrors Python `AudioAutoMonitor` and fixes Auto-Record,
+/// trial-spawn OCR triggers, and lobby-return map resets.
+pub fn spawn_pipewire_audio_monitor(
+    sys: Arc<dyn PlatformSystem>,
+    tx: Sender<PlatformEvent>,
+    stop: Arc<AtomicBool>,
+) {
     if !which("pactl") || !which("parec") {
         return;
     }
@@ -816,57 +1048,172 @@ pub fn spawn_pipewire_audio_monitor(tx: Sender<PlatformEvent>, stop: Arc<AtomicB
         .spawn(move || {
             let mut steam = SteamOverlayTracker::new(None, true);
             let t0 = Instant::now();
+            let levels: Arc<Mutex<HashMap<u32, (f64, Instant)>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+
+            struct StreamWorker {
+                stop_flag: Arc<AtomicBool>,
+                alive: Arc<AtomicBool>,
+                pid: Arc<Mutex<Option<u32>>>,
+            }
+
+            let mut workers: HashMap<u32, StreamWorker> = HashMap::new();
+            let mut active_ids: Vec<u32> = Vec::new();
+            let mut last_scan = Instant::now() - Duration::from_secs(10);
+            let mut last_focus_check = Instant::now() - Duration::from_secs(10);
+            let mut cached_focused = true;
+            let mut unfocused_has_audio = false;
+
+            let stop_worker = |w: StreamWorker| {
+                w.stop_flag.store(true, Ordering::Relaxed);
+                if let Some(pid) = *w.pid.lock().unwrap() {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+            };
+
             while !stop.load(Ordering::Relaxed) {
-                let Some(sink_idx) = find_dbd_sink_input() else {
+                let now_inst = Instant::now();
+                if now_inst.duration_since(last_scan) >= Duration::from_millis(2500) {
+                    last_scan = now_inst;
+                    active_ids = find_dbd_sink_inputs();
+                    let active_set: HashSet<u32> = active_ids.iter().copied().collect();
+
+                    // Stop removed or exited stream workers
+                    let stale: Vec<u32> = workers
+                        .iter()
+                        .filter(|(id, w)| !active_set.contains(id) || !w.alive.load(Ordering::Relaxed))
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in stale {
+                        if let Some(w) = workers.remove(&id) {
+                            stop_worker(w);
+                        }
+                        levels.lock().unwrap().remove(&id);
+                    }
+
+                    // Spawn a lightweight reader thread for every new DBD sink-input
+                    for &id in &active_ids {
+                        if workers.contains_key(&id) {
+                            continue;
+                        }
+                        let w_stop = Arc::new(AtomicBool::new(false));
+                        let w_alive = Arc::new(AtomicBool::new(true));
+                        let w_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+                        let t_stop = Arc::clone(&stop);
+                        let t_wstop = Arc::clone(&w_stop);
+                        let t_alive = Arc::clone(&w_alive);
+                        let t_pid = Arc::clone(&w_pid);
+                        let t_levels = Arc::clone(&levels);
+
+                        let _ = thread::Builder::new()
+                            .name(format!("et-parec-{id}"))
+                            .spawn(move || {
+                                if let Ok(mut child) = Command::new("parec")
+                                    .args([
+                                        "--monitor-stream",
+                                        &id.to_string(),
+                                        "--format=s16le",
+                                        "--rate=16000",
+                                        "--channels=1",
+                                        "--latency-msec=40",
+                                    ])
+                                    .stdout(Stdio::piped())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    *t_pid.lock().unwrap() = Some(child.id());
+                                    if let Some(mut stdout) = child.stdout.take() {
+                                        let mut buf = vec![0u8; 3200]; // 100 ms @ 16 kHz mono s16le
+                                        while !t_stop.load(Ordering::Relaxed)
+                                            && !t_wstop.load(Ordering::Relaxed)
+                                        {
+                                            match stdout.read_exact(&mut buf) {
+                                                Ok(()) => {
+                                                    let db = rms_dbfs_s16le(&buf);
+                                                    t_levels
+                                                        .lock()
+                                                        .unwrap()
+                                                        .insert(id, (db, Instant::now()));
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    }
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                }
+                                *t_pid.lock().unwrap() = None;
+                                t_alive.store(false, Ordering::Relaxed);
+                            });
+
+                        workers.insert(
+                            id,
+                            StreamWorker {
+                                stop_flag: w_stop,
+                                alive: w_alive,
+                                pid: w_pid,
+                            },
+                        );
+                    }
+                }
+
+                if active_ids.is_empty() {
+                    unfocused_has_audio = false;
                     let _ = tx.send(PlatformEvent::AudioSample {
                         dbd_running: false,
                         level_db: -120.0,
                         steam_overlay_open: false,
                     });
-                    thread::sleep(Duration::from_millis(1200));
+                    thread::sleep(Duration::from_millis(500));
                     continue;
-                };
+                }
 
-                let Ok(mut child) = Command::new("parec")
-                    .args([
-                        "--monitor-stream",
-                        &sink_idx.to_string(),
-                        "--format=s16le",
-                        "--rate=16000",
-                        "--channels=1",
-                        "--latency-msec=80",
-                    ])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                else {
-                    thread::sleep(Duration::from_secs(2));
-                    continue;
-                };
-
-                if let Some(mut stdout) = child.stdout.take() {
-                    let mut buf = vec![0u8; 3200]; // 100 ms @ 16 kHz mono s16le
-                    while !stop.load(Ordering::Relaxed) {
-                        match stdout.read_exact(&mut buf) {
-                            Ok(()) => {
-                                let db = rms_dbfs_s16le(&buf);
-                                let now_s = t0.elapsed().as_secs_f64();
-                                if db > -55.0 {
-                                    steam.notify_active_audio(now_s);
-                                }
-                                let ov = steam.is_active(now_s);
-                                let _ = tx.send(PlatformEvent::AudioSample {
-                                    dbd_running: true,
-                                    level_db: db,
-                                    steam_overlay_open: ov,
-                                });
+                let max_db = {
+                    let guard = levels.lock().unwrap();
+                    let cutoff = Duration::from_millis(1500);
+                    let mut best = -120.0_f64;
+                    for &id in &active_ids {
+                        if let Some(&(db, ts)) = guard.get(&id) {
+                            if ts.elapsed() <= cutoff && db > best {
+                                best = db;
                             }
-                            Err(_) => break,
                         }
                     }
+                    best
+                };
+
+                let now_s = t0.elapsed().as_secs_f64();
+                // Check compositor window focus when silent (for Mute-Focus immunity) or periodically
+                // during active audio so we auto-learn whether DBD plays audio while unfocused.
+                let need_focus = max_db < -62.0
+                    || now_inst.duration_since(last_focus_check) >= Duration::from_secs(2);
+                if need_focus {
+                    cached_focused = sys.is_dbd_focused();
+                    last_focus_check = now_inst;
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+
+                if max_db > -55.0 {
+                    steam.notify_active_audio(now_s);
+                    if !cached_focused {
+                        unfocused_has_audio = true;
+                    }
+                }
+                let ignore_silence =
+                    steam.is_active(now_s) || (!unfocused_has_audio && !cached_focused);
+
+                let _ = tx.send(PlatformEvent::AudioSample {
+                    dbd_running: true,
+                    level_db: max_db,
+                    steam_overlay_open: ignore_silence,
+                });
+                thread::sleep(Duration::from_millis(250));
+            }
+
+            for (_, w) in workers {
+                stop_worker(w);
             }
         })
         .ok();
@@ -953,24 +1300,68 @@ pub fn spawn_monitor_watcher(
         });
 }
 
-fn find_dbd_sink_input() -> Option<u32> {
-    let res = Command::new("pactl").args(["list", "sink-inputs"]).output().ok()?;
-    if !res.status.success() {
-        return None;
+pub(crate) fn parse_pactl_dbd_sink_inputs_json(bytes: &[u8]) -> Vec<u32> {
+    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for item in arr {
+        let Some(idx) = item["index"].as_u64() else {
+            continue;
+        };
+        let props = &item["properties"];
+        let candidates = [
+            props["application.name"].as_str().unwrap_or(""),
+            props["application.process.binary"].as_str().unwrap_or(""),
+            props["node.name"].as_str().unwrap_or(""),
+            props["media.name"].as_str().unwrap_or(""),
+        ];
+        if candidates.iter().any(|s| matches_dbd(s)) {
+            ids.push(idx as u32);
+        }
     }
-    let text = String::from_utf8_lossy(&res.stdout);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn parse_pactl_dbd_sink_inputs_text(text: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
     let mut current_id: Option<u32> = None;
+    let mut matched = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
             current_id = rest.trim().parse::<u32>().ok();
+            matched = false;
         } else if let Some(id) = current_id {
-            if matches_dbd(trimmed) {
-                return Some(id);
+            if !matched && matches_dbd(trimmed) {
+                ids.push(id);
+                matched = true;
             }
         }
     }
-    None
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub fn find_dbd_sink_inputs() -> Vec<u32> {
+    if let Ok(res) = Command::new("pactl")
+        .args(["-f", "json", "list", "sink-inputs"])
+        .output()
+    {
+        if res.status.success() {
+            return parse_pactl_dbd_sink_inputs_json(&res.stdout);
+        }
+    }
+    let Ok(res) = Command::new("pactl").args(["list", "sink-inputs"]).output() else {
+        return Vec::new();
+    };
+    if !res.status.success() {
+        return Vec::new();
+    }
+    parse_pactl_dbd_sink_inputs_text(&String::from_utf8_lossy(&res.stdout))
 }
 
 pub fn install_desktop_entry() -> Result<PathBuf, String> {
@@ -1033,14 +1424,73 @@ pub fn run_doctor() {
     println!("Passive evdev   : {} ({msg})", if ok { "OK" } else { "ACTION NEEDED" });
     println!("secret-tool     : {}", if which("secret-tool") { "OK" } else { "missing (use ENTITY_TRACKER_TOKEN)" });
     println!("grim            : {}", if which("grim") { "OK" } else { "missing" });
-    println!("tesseract       : {}", if which("tesseract") { "OK" } else { "missing (auto map OCR disabled)" });
-    println!("pactl / parec   : {} / {}", if which("pactl") { "OK" } else { "missing" }, if which("parec") { "OK" } else { "missing" });
-    println!("gpu-screen-rec  : {}", if which("gpu-screen-recorder") { "OK" } else { "missing" });
+    println!(
+        "tesseract       : {}",
+        if which("tesseract") {
+            format!("OK (langs: {})", detect_tesseract_lang())
+        } else {
+            "missing (auto map OCR disabled)".to_string()
+        }
+    );
+    println!(
+        "pactl / parec   : {} / {}",
+        if which("pactl") { "OK" } else { "missing" },
+        if which("parec") { "OK" } else { "missing" }
+    );
+    if which("pactl") {
+        let dbd_streams = find_dbd_sink_inputs();
+        println!(
+            "DBD audio streams: {}",
+            if dbd_streams.is_empty() {
+                "none detected (Dead by Daylight not running)".to_string()
+            } else {
+                format!("{} stream(s) {:?}", dbd_streams.len(), dbd_streams)
+            }
+        );
+    }
+    println!(
+        "Recorder backend: {}",
+        if which("gpu-screen-recorder") {
+            "gpu-screen-recorder"
+        } else {
+            "OBS WebSocket fallback (ws://127.0.0.1:4455)"
+        }
+    );
     if let Some(script) = resolve_post_save_script() {
         println!("Post-save hook  : ACTIVE ({})", script.display());
     } else if has_personal_gdrive_upload_setup() {
         println!("Post-save hook  : ACTIVE (built-in queue -> dbd-drive-upload.service)");
     } else {
         println!("Post-save hook  : local save only (~/Videos/DBD)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyprland_monitors_json_applies_fractional_scale_and_portrait_transform() {
+        let sample = br#"[
+            {"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.25,"transform":0,"focused":true},
+            {"name":"DP-2","x":2048,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":1,"focused":false},
+            {"name":"HDMI-A-1","x":3488,"y":0,"width":3840,"height":2160,"scale":1.5,"transform":0,"focused":false}
+        ]"#;
+        let mons = parse_hyprland_monitors_json(sample);
+        assert_eq!(mons.len(), 3);
+        assert_eq!((mons[0].name.as_str(), mons[0].width, mons[0].height), ("DP-1", 2048, 1152));
+        assert_eq!((mons[1].name.as_str(), mons[1].width, mons[1].height), ("DP-2", 1440, 2560));
+        assert_eq!((mons[2].name.as_str(), mons[2].width, mons[2].height), ("HDMI-A-1", 2560, 1440));
+    }
+
+    #[test]
+    fn pactl_json_finds_all_dbd_sink_inputs_not_just_first() {
+        let sample = br#"[
+            {"index": 4318, "properties": {"application.name": "Dead by Daylight", "application.process.binary": "wine64-preloader"}},
+            {"index": 4320, "properties": {"application.name": "Discord", "node.name": "WEBRTC VoiceEngine"}},
+            {"index": 4357, "properties": {"application.name": "Dead by Daylight", "node.name": "DeadByDaylight-Win64-Shipping.exe"}},
+            {"index": 4381, "properties": {"application.name": "Dead by Daylight", "media.name": "AudioStream"}}
+        ]"#;
+        assert_eq!(parse_pactl_dbd_sink_inputs_json(sample), vec![4318, 4357, 4381]);
     }
 }

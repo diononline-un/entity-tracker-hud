@@ -145,7 +145,11 @@ pub fn run_linux(args: &CliArgs) -> Result<(), String> {
 
     if !args.demo {
         evdev_input::spawn_evdev_reader(tx.clone(), Arc::clone(&stop));
-        system::spawn_pipewire_audio_monitor(tx.clone(), Arc::clone(&stop));
+        system::spawn_pipewire_audio_monitor(
+            Arc::clone(&sys) as Arc<dyn crate::platform::PlatformSystem>,
+            tx.clone(),
+            Arc::clone(&stop),
+        );
         system::spawn_monitor_watcher(
             Arc::clone(&sys) as Arc<dyn crate::platform::PlatformSystem>,
             tx,

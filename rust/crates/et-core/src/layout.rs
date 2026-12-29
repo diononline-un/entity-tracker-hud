@@ -386,6 +386,195 @@ pub fn build_layout(
     }
 }
 
+/// Slim, sleek KBM layout for live HUD rendering: tighter padding, optional LMB/RMB body,
+/// and compact compass-first mouse cluster so the card stays unobtrusive during matches.
+#[allow(clippy::too_many_arguments)]
+pub fn build_kbm_layout(
+    scale: f64,
+    show_numbers: bool,
+    show_mouse: bool,
+    show_mouse_buttons: bool,
+    show_m4: bool,
+    show_m5: bool,
+    show_scroll: bool,
+    show_extra_keys: bool,
+) -> Layout {
+    let pad = 7.0;
+    let key = 19.0;
+    let gap = 3.0;
+    let num_h = 13.0;
+    let num_gap = 2.5;
+    let num_row_gap = 4.0;
+    let shift_w = 29.0;
+    let ctrl_w = 29.0;
+    let alt_w = 25.0;
+    let mouse_gap = 7.0;
+
+    let left_width = shift_w + gap + key * 4.0 + gap * 3.0;
+    let has_sides = show_m4 || show_m5;
+    let mouse_col_w = if !show_mouse {
+        0.0
+    } else if has_sides {
+        44.0
+    } else if show_mouse_buttons {
+        26.0
+    } else {
+        28.0
+    };
+
+    let mut card_width = pad * 2.0 + left_width;
+    if show_mouse {
+        card_width += mouse_gap + mouse_col_w;
+    }
+
+    let mut y = pad;
+    let mut keycaps = BTreeMap::new();
+
+    if show_numbers {
+        let num_w = (left_width - num_gap * 4.0) / 5.0;
+        for (idx, label) in ["1", "2", "3", "4", "5"].iter().enumerate() {
+            let x = pad + idx as f64 * (num_w + num_gap);
+            keycaps.insert((*label).to_string(), Rect::new(x, y, num_w, num_h));
+        }
+        y += num_h + num_row_gap;
+    }
+
+    let alpha_x = pad + shift_w + gap;
+    if show_extra_keys {
+        for (idx, label) in ["Q", "W", "E", "R"].iter().enumerate() {
+            keycaps.insert(
+                (*label).to_string(),
+                Rect::new(alpha_x + idx as f64 * (key + gap), y, key, key),
+            );
+        }
+    } else {
+        keycaps.insert("W".to_string(), Rect::new(alpha_x + (key + gap), y, key, key));
+        keycaps.insert(
+            "E".to_string(),
+            Rect::new(alpha_x + (key + gap) * 2.0, y, key, key),
+        );
+    }
+    y += key + gap;
+
+    keycaps.insert("SHIFT".to_string(), Rect::new(pad, y, shift_w, key));
+    for (idx, label) in ["A", "S", "D", "F"].iter().enumerate() {
+        keycaps.insert(
+            (*label).to_string(),
+            Rect::new(alpha_x + idx as f64 * (key + gap), y, key, key),
+        );
+    }
+    y += key + gap;
+
+    keycaps.insert("CTRL".to_string(), Rect::new(pad, y, ctrl_w, key));
+    if show_extra_keys {
+        keycaps.insert(
+            "ALT".to_string(),
+            Rect::new(pad + ctrl_w + gap, y, alt_w, key),
+        );
+        let space_x = pad + ctrl_w + gap + alt_w + gap;
+        let space_w = left_width - (ctrl_w + gap + alt_w + gap);
+        keycaps.insert("SPACE".to_string(), Rect::new(space_x, y, space_w, key));
+    } else {
+        let space_x = pad + ctrl_w + gap;
+        let space_w = left_width - (ctrl_w + gap);
+        keycaps.insert("SPACE".to_string(), Rect::new(space_x, y, space_w, key));
+    }
+    y += key;
+
+    let mut card_height = y + pad;
+    let mut mouse_body = None;
+    let mut mouse_sides = BTreeMap::new();
+    let mut compass_center = (0.0, 0.0);
+    let mut compass_radius = 0.0;
+
+    if show_mouse {
+        let mouse_x = pad + left_width + mouse_gap;
+        if show_mouse_buttons {
+            let body_w = 24.0;
+            let body_h = if show_scroll { 34.0 } else { 28.0 };
+            let body_x = if has_sides {
+                mouse_x + 19.0
+            } else {
+                mouse_x + (mouse_col_w - body_w) / 2.0
+            };
+            compass_radius = 10.5;
+            let top_y = pad + 1.0;
+            compass_center = (body_x + body_w / 2.0, top_y + compass_radius);
+            let body_y = top_y + compass_radius * 2.0 + 4.0;
+            mouse_body = Some(Rect::new(body_x, body_y, body_w, body_h));
+            if show_m5 {
+                mouse_sides.insert("M5".to_string(), Rect::new(mouse_x, body_y + 1.0, 16.0, 14.0));
+            }
+            if show_m4 {
+                mouse_sides.insert("M4".to_string(), Rect::new(mouse_x, body_y + 17.0, 16.0, 14.0));
+            }
+            let mut mouse_bottom = body_y + body_h;
+            for rect in mouse_sides.values() {
+                mouse_bottom = mouse_bottom.max(rect.y + rect.h);
+            }
+            card_height = card_height.max(mouse_bottom + pad);
+        } else {
+            // Sleek compass-only mouse (no chunky LMB/RMB block!)
+            compass_radius = 12.0;
+            let comp_cx = if has_sides {
+                mouse_x + 19.0 + 12.5
+            } else {
+                mouse_x + mouse_col_w / 2.0
+            };
+            let comp_cy = if show_scroll {
+                pad + compass_radius + 4.0
+            } else {
+                card_height / 2.0
+            };
+            compass_center = (comp_cx, comp_cy);
+            if show_m5 {
+                let sy = (card_height / 2.0 - 16.0).max(pad);
+                mouse_sides.insert("M5".to_string(), Rect::new(mouse_x, sy, 16.0, 14.0));
+            }
+            if show_m4 {
+                let sy = (card_height / 2.0 + 2.0).max(pad + 17.0);
+                mouse_sides.insert("M4".to_string(), Rect::new(mouse_x, sy, 16.0, 14.0));
+            }
+            let mut mouse_bottom = comp_cy + compass_radius + if show_scroll { 22.0 } else { 0.0 };
+            for rect in mouse_sides.values() {
+                mouse_bottom = mouse_bottom.max(rect.y + rect.h);
+            }
+            card_height = card_height.max(mouse_bottom + pad);
+        }
+    }
+
+    let mut close_button = Rect::new(card_width - 15.0, 4.0, 11.0, 11.0);
+
+    if (scale - 1.0).abs() > f64::EPSILON {
+        for r in keycaps.values_mut() {
+            *r = r.scaled(scale);
+        }
+        mouse_body = mouse_body.map(|r| r.scaled(scale));
+        for r in mouse_sides.values_mut() {
+            *r = r.scaled(scale);
+        }
+        compass_center = (compass_center.0 * scale, compass_center.1 * scale);
+        compass_radius *= scale;
+        close_button = close_button.scaled(scale);
+        card_width *= scale;
+        card_height *= scale;
+    }
+
+    Layout {
+        scale,
+        card_width,
+        card_height,
+        window_width: card_width + SHADOW * 2.0 * scale,
+        window_height: card_height + SHADOW * 2.0 * scale,
+        keycaps,
+        mouse_body,
+        mouse_sides,
+        compass_center,
+        compass_radius,
+        close_button,
+    }
+}
+
 pub fn build_gamepad_layout(style: &str, scale: f64) -> GamepadLayout {
     let norm_style = if style.trim().eq_ignore_ascii_case("playstation") {
         "playstation"
@@ -728,21 +917,22 @@ pub fn build_stats_layout_custom(
     }
 }
 
+/// Minimal DBD Wiggle Skill-Check layout for the Moonwalk Coach (`228 × 46`).
 pub fn build_moonwalk_layout(scale: f64) -> MoonwalkLayout {
-    let cw = 264.0;
-    let ch = 96.0;
-    let pad = 8.0;
-    let header_rect = Rect::new(pad, 6.0, cw - pad * 2.0, 16.0);
-    let mid_y = 26.0;
-    let tile_w = 38.0;
-    let tile_h = 38.0;
-    let left_tile = Rect::new(pad, mid_y, tile_w, tile_h);
-    let right_tile = Rect::new(cw - pad - tile_w, mid_y, tile_w, tile_h);
-    let mid_x = pad + tile_w + 6.0;
-    let mid_w = cw - (pad + tile_w + 6.0) * 2.0;
-    let meter_rect = Rect::new(mid_x, mid_y, mid_w, 16.0);
-    let cue_rect = Rect::new(mid_x, mid_y + 20.0, mid_w, 18.0);
-    let footer_rect = Rect::new(pad, 70.0, cw - pad * 2.0, 20.0);
+    let cw = 228.0;
+    let ch = 46.0;
+    let pad = 6.0;
+    let tile_w = 22.0;
+    let tile_h = 22.0;
+    let top_y = 6.0;
+    let left_tile = Rect::new(pad, top_y, tile_w, tile_h);
+    let right_tile = Rect::new(cw - pad - tile_w, top_y, tile_w, tile_h);
+    let track_x = pad + tile_w + 5.0;
+    let track_w = cw - (pad + tile_w + 5.0) * 2.0;
+    let meter_rect = Rect::new(track_x, top_y + 2.0, track_w, 18.0);
+    let header_rect = Rect::new(pad, top_y, cw - pad * 2.0, 0.0);
+    let cue_rect = Rect::new(track_x, top_y + 2.0, track_w, 18.0);
+    let footer_rect = Rect::new(pad, top_y + tile_h + 3.0, cw - pad * 2.0, 11.0);
 
     let s = scale.clamp(0.5, 2.5);
     let card_width = cw * s;
@@ -862,7 +1052,7 @@ pub fn build_map_layout(
     display_mode: &str,
 ) -> MapCalloutLayout {
     let dm = match display_mode {
-        "clock" | "minimal" => display_mode,
+        "clock" | "minimal" | "zen" => display_mode,
         _ => "box",
     };
 
@@ -896,7 +1086,7 @@ pub fn build_map_layout(
         (cw, MAP_IDLE_H)
     } else {
         let dual = floor_count >= 2;
-        if dm == "minimal" {
+        if dm == "minimal" || dm == "zen" {
             let cw = if dual {
                 MAP_MINIMAL_DUAL_W
             } else {

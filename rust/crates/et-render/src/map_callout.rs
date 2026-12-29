@@ -50,7 +50,7 @@ pub fn render_map_callout_overlay_with_stats(
     }
 
     let dm = match config.map_display_mode.as_str() {
-        "clock" | "minimal" => config.map_display_mode.as_str(),
+        "clock" | "minimal" | "zen" => config.map_display_mode.as_str(),
         _ => "box",
     };
     let map_alpha = (config.map_alpha as f32).clamp(0.0, 1.0);
@@ -479,7 +479,9 @@ fn draw_floor_dial(
     config: &Config,
 ) {
     let (bx, by, bw, bh) = (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32);
-    let frameless = matches!(display_mode, "clock" | "minimal");
+    let frameless = matches!(display_mode, "clock" | "minimal" | "zen");
+    let zen = display_mode == "zen";
+    let clock_alpha = (config.map_clock_alpha as f32).clamp(0.0, 1.0);
     if !frameless && map_alpha > 0.02 {
         c.fill_and_stroke_rect(
             bx,
@@ -499,46 +501,70 @@ fn draw_floor_dial(
     let cx = arena_x + arena_s / 2.0;
     let cy = arena_y + arena_s / 2.0;
 
-    // 1. Clock dial
-    let r_ring = arena_s / 2.0 + 3.2;
-    let hours: &[i32] = if display_mode == "minimal" {
-        &[12, 3, 6, 9]
-    } else {
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    };
-    for &hour in hours {
-        let theta = (((hour % 12) as f32) * 30.0).to_radians();
-        let dx = theta.sin();
-        let dy = -theta.cos();
-        let t = (r_ring / dx.abs().max(1e-5)).min(r_ring / dy.abs().max(1e-5));
-        let hx = cx + dx * t;
-        let hy = cy + dy * t;
-        if hour == 12 {
-            c.fill_rect(hx - 8.5, hy - 5.5, 17.0, 11.0, (ET_BG.0, ET_BG.1, ET_BG.2, if frameless { 0.72 } else { 0.45 }));
-            c.fill_and_stroke_rect(
-                hx - 8.5,
-                hy - 5.5,
-                17.0,
-                11.0,
-                (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 0.24),
-                (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 0.94),
-                0.9,
-            );
-            c.draw_text("12", hx, hy + 0.1, 7.5, (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0), &config.font, true, TextAlign::Center, frameless, None);
+    // 1. Clock dial (controlled independently by `map_clock_alpha`)
+    if clock_alpha > 0.01 {
+        let r_ring = arena_s / 2.0 + 3.2;
+        let hours: &[i32] = if display_mode == "minimal" {
+            &[12, 3, 6, 9]
         } else {
-            let col = if frameless { ET_TEXT_BRIGHT } else { ET_TEXT_DIM };
-            c.draw_text(
-                &hour.to_string(),
-                hx,
-                hy + 0.1,
-                6.8,
-                (col.0, col.1, col.2, 0.92),
-                &config.font,
-                matches!(hour, 3 | 6 | 9),
-                TextAlign::Center,
-                frameless || map_alpha < 0.35,
-                None,
-            );
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        };
+        for &hour in hours {
+            let theta = (((hour % 12) as f32) * 30.0).to_radians();
+            let dx = theta.sin();
+            let dy = -theta.cos();
+            let t = (r_ring / dx.abs().max(1e-5)).min(r_ring / dy.abs().max(1e-5));
+            let hx = cx + dx * t;
+            let hy = cy + dy * t;
+            if hour == 12 {
+                c.fill_rect(
+                    hx - 8.5,
+                    hy - 5.5,
+                    17.0,
+                    11.0,
+                    (
+                        ET_BG.0,
+                        ET_BG.1,
+                        ET_BG.2,
+                        (if frameless { 0.72 } else { 0.45 }) * clock_alpha,
+                    ),
+                );
+                c.fill_and_stroke_rect(
+                    hx - 8.5,
+                    hy - 5.5,
+                    17.0,
+                    11.0,
+                    (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 0.24 * clock_alpha),
+                    (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 0.94 * clock_alpha),
+                    0.9,
+                );
+                c.draw_text(
+                    "12",
+                    hx,
+                    hy + 0.1,
+                    7.5,
+                    (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, clock_alpha),
+                    &config.font,
+                    true,
+                    TextAlign::Center,
+                    frameless && clock_alpha > 0.35,
+                    None,
+                );
+            } else {
+                let col = if frameless { ET_TEXT_BRIGHT } else { ET_TEXT_DIM };
+                c.draw_text(
+                    &hour.to_string(),
+                    hx,
+                    hy + 0.1,
+                    6.8,
+                    (col.0, col.1, col.2, 0.96 * clock_alpha),
+                    &config.font,
+                    matches!(hour, 3 | 6 | 9),
+                    TextAlign::Center,
+                    (frameless || map_alpha < 0.35) && clock_alpha > 0.35,
+                    None,
+                );
+            }
         }
     }
 
@@ -550,23 +576,31 @@ fn draw_floor_dial(
             .map(|&(ox, oy)| (arena_x + ox as f32 * arena_s, arena_y + oy as f32 * arena_s))
             .collect();
         let floor_fill_a = match display_mode {
+            "zen" => (map_alpha * 0.42).clamp(0.0, 0.48),
             "minimal" => (map_alpha * 0.50).clamp(0.08, 0.55),
             "clock" => (map_alpha * 0.72).clamp(0.14, 0.76),
             _ => (map_alpha * 0.94).clamp(0.16, 0.94),
         };
-        c.fill_polygon(&pts, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, floor_fill_a));
+        if floor_fill_a > 0.01 {
+            c.fill_polygon(&pts, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, floor_fill_a));
+        }
 
         // Subtle dashed quadrant lines bounded to outline bbox
         let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
         let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
         let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
         let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-        let grid_col = (ET_BORDER_STRONG.0, ET_BORDER_STRONG.1, ET_BORDER_STRONG.2, if frameless { 0.42 } else { 0.55 });
+        let grid_col = (
+            ET_BORDER_STRONG.0,
+            ET_BORDER_STRONG.1,
+            ET_BORDER_STRONG.2,
+            (if frameless { 0.42 } else { 0.55 }) * map_alpha.max(0.25),
+        );
         c.stroke_line_dashed(cx, min_y, cx, max_y, grid_col, 0.8, &[2.5, 3.5]);
         c.stroke_line_dashed(min_x, cy, max_x, cy, grid_col, 0.8, &[2.5, 3.5]);
 
         let stroke_col = if frameless {
-            (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 0.78)
+            (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, (0.35 + map_alpha * 0.55).min(0.88))
         } else {
             (ET_BORDER_STRONG.0, ET_BORDER_STRONG.1, ET_BORDER_STRONG.2, 0.95)
         };
@@ -592,10 +626,16 @@ fn draw_floor_dial(
         c.draw_text(&upper, tag_x + tag_w / 2.0, tag_y + 5.8, 6.4, (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 0.96), &config.font, true, TextAlign::Center, false, None);
     }
 
-    // 3. Structures & gates
+    // 3. Structures & gates (Zen mode shows ONLY Main Building + Killer Shack!)
     let mut used_callouts = HashSet::new();
     let mut placed_pills: Vec<(f32, f32, f32, f32)> = Vec::new();
-    for st in floor.structures.iter().filter(|s| s.kind != "gate") {
+    for st in floor.structures.iter().filter(|s| {
+        if zen {
+            matches!(s.kind.as_str(), "main" | "shack")
+        } else {
+            s.kind != "gate"
+        }
+    }) {
         draw_structure(
             c,
             st,
@@ -609,8 +649,10 @@ fn draw_floor_dial(
             &config.font,
         );
     }
-    for st in floor.structures.iter().filter(|s| s.kind == "gate") {
-        draw_gate_tick(c, &floor.outline, st, arena_x, arena_y, arena_s, arena_s);
+    if !zen {
+        for st in floor.structures.iter().filter(|s| s.kind == "gate") {
+            draw_gate_tick(c, &floor.outline, st, arena_x, arena_y, arena_s, arena_s);
+        }
     }
 
     // 4. Compact badges & text landmark pins
@@ -619,7 +661,7 @@ fn draw_floor_dial(
             draw_compact_role_pin(c, co, arena_x, arena_y, arena_s, arena_s, &mut placed_pills, &config.font);
         }
     }
-    if display_mode != "minimal" {
+    if !matches!(display_mode, "minimal" | "zen") {
         for co in &floor.callouts {
             if matches!(co.role.as_str(), "landmark" | "stairs") {
                 draw_callout_pin(c, co, arena_x, arena_y, arena_s, arena_s, &mut placed_pills, &config.font);

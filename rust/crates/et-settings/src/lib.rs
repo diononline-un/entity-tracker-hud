@@ -58,6 +58,7 @@ pub const MAP_DISPLAY_LABELS: &[&str] = &[
     "Box (Full card & legend)",
     "Map + Clock (Frameless)",
     "Minimal (Schematic only)",
+    "Zen (Main & Shack only)",
 ];
 
 pub const INPUT_MODE_LABELS: &[&str] = &[
@@ -83,6 +84,7 @@ pub const STATS_PERIOD_LABELS: &[&str] = &[
 /// Every configurable global & callout hotkey exposed in the Controls tab.
 pub const ALL_HOTKEY_FIELDS: &[&str] = &[
     "settings_hotkey",
+    "quit_hotkey",
     "record_toggle_key",
     "highlight_bookmark_key",
     "chase_toggle_key",
@@ -138,6 +140,7 @@ enum DropdownId {
 enum SliderId {
     MasterScale,
     ItemScale(usize),
+    ItemAlpha(usize),
     RecordMinMinutes,
     RecordWarnMinutes,
     RecordIdleSeconds,
@@ -146,6 +149,7 @@ enum SliderId {
     MoonwalkTargetMs,
     HistoryLimit,
     MapAlpha,
+    MapClockAlpha,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +232,7 @@ pub struct SettingsUi {
     pub keyring_available: bool,
     pub history_status: String,
     pub map_status_note: String,
+    pub record_status_note: String,
     pub update_banner: UpdateBannerState,
     pub input_access: InputAccessState,
     pub is_linux: bool,
@@ -281,6 +286,7 @@ impl SettingsUi {
             keyring_available: true,
             history_status: String::new(),
             map_status_note: String::new(),
+            record_status_note: String::new(),
             update_banner: UpdateBannerState {
                 busy: false,
                 button_label: format!("v{VERSION} · Updates"),
@@ -693,6 +699,17 @@ impl SettingsUi {
                     }
                 }
             }
+            SliderId::ItemAlpha(idx) => {
+                if let Some(&(item_id, _, _)) = OVERLAY_ITEMS.get(idx) {
+                    self.selected_item = item_id;
+                    let pct = (frac * 100.0).round().clamp(0.0, 100.0);
+                    let val = (pct / 100.0 * 100.0).round() / 100.0;
+                    if (config.effective_alpha(item_id) - val).abs() > 1e-4 {
+                        let field = config.set_item_alpha(item_id, val);
+                        actions.push(SettingsAction::ConfigChanged(field.to_string()));
+                    }
+                }
+            }
             SliderId::RecordMinMinutes => {
                 let raw = frac * 10.0;
                 let stepped = ((raw / 0.5).round() * 0.5).clamp(0.0, 10.0);
@@ -726,8 +743,16 @@ impl SettingsUi {
             SliderId::PanelAlpha => {
                 let pct = (frac * 100.0).round().clamp(0.0, 100.0);
                 let val = (pct / 100.0 * 100.0).round() / 100.0;
-                if (config.panel_alpha - val).abs() > 1e-4 {
+                if (config.panel_alpha - val).abs() > 1e-4
+                    || config.input_alpha.is_some()
+                    || config.history_alpha.is_some()
+                    || config.stats_alpha.is_some()
+                    || config.chase_alpha.is_some()
+                    || config.record_alpha.is_some()
+                    || config.moonwalk_alpha.is_some()
+                {
                     config.panel_alpha = val;
+                    config.clear_per_item_alphas();
                     actions.push(SettingsAction::ConfigChanged("panel_alpha".to_string()));
                 }
             }
@@ -765,6 +790,14 @@ impl SettingsUi {
                 if (config.map_alpha - val).abs() > 1e-4 {
                     config.map_alpha = val;
                     actions.push(SettingsAction::ConfigChanged("map_alpha".to_string()));
+                }
+            }
+            SliderId::MapClockAlpha => {
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0);
+                let val = (pct / 100.0 * 100.0).round() / 100.0;
+                if (config.map_clock_alpha - val).abs() > 1e-4 {
+                    config.map_clock_alpha = val;
+                    actions.push(SettingsAction::ConfigChanged("map_clock_alpha".to_string()));
                 }
             }
         }
@@ -826,6 +859,10 @@ impl SettingsUi {
             }
             "show_mouse" => {
                 config.show_mouse = !config.show_mouse;
+                true
+            }
+            "show_mouse_buttons" => {
+                config.show_mouse_buttons = !config.show_mouse_buttons;
                 true
             }
             "show_scroll" => {
@@ -2003,8 +2040,9 @@ impl SettingsUi {
         );
         c.draw_text(
             &format!(
-                "Toggle: {}",
-                format_hotkey_label(&config.settings_hotkey)
+                "UI: {} · Quit: {}",
+                format_hotkey_label(&config.settings_hotkey),
+                format_hotkey_label(&config.quit_hotkey)
             ),
             14.0,
             sum_y + 54.0,
@@ -2591,40 +2629,24 @@ impl SettingsUi {
         });
         ly += 40.0;
 
-        // Quick opacity controls right on Layout (mirrors Input / Callouts opacity live)
+        // Master card opacity right on Layout (syncs all cards; per-card sliders live on the right!)
         let card_pct = (config.panel_alpha * 100.0).round();
         ly = self.draw_slider_row_in(
             c,
             x,
             ly,
             left_w - 1.0,
-            "Card opacity (%)",
-            138.0,
+            "Master opacity (all)",
+            146.0,
             SliderId::PanelAlpha,
             card_pct,
             0.0,
             100.0,
-            &format!("{}", card_pct as i32),
+            &format!("{}%", card_pct as i32),
             None,
             font,
         );
-        let map_pct = (config.map_alpha * 100.0).round();
-        ly = self.draw_slider_row_in(
-            c,
-            x,
-            ly,
-            left_w - 1.0,
-            "Map opacity (%)",
-            138.0,
-            SliderId::MapAlpha,
-            map_pct,
-            0.0,
-            100.0,
-            &format!("{}", map_pct as i32),
-            None,
-            font,
-        );
-        ly += 4.0;
+        ly += 6.0;
 
         c.draw_text(
             "Boxes match exact real pixel size on the selected display · corner handle resizes (Ctrl = all).",
@@ -2638,9 +2660,21 @@ impl SettingsUi {
             false,
             Some(left_w - 28.0),
         );
-        ly += 22.0;
+        c.draw_text(
+            "Tune each overlay's Size (left) & Opacity (right) directly in the stacked list →",
+            x + 14.0,
+            ly + 24.0,
+            10.5,
+            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+            font,
+            false,
+            TextAlign::Left,
+            false,
+            Some(left_w - 28.0),
+        );
+        ly += 38.0;
 
-        // ── Right: Master Scale + ALL 7 Element Scales Stacked ───────────────
+        // ── Right: Master Scale + ALL 7 Element Scales & Opacities Stacked ───
         let mut ry = start_y;
         draw_space_header(
             c,
@@ -2648,7 +2682,7 @@ impl SettingsUi {
             ry,
             right_w,
             30.0,
-            "All scales & overlays",
+            "All scales & opacity",
             None,
             true,
             font,
@@ -2783,10 +2817,15 @@ impl SettingsUi {
                 in_scroll_body: true,
             });
 
-            // Bottom strip: dedicated scale slider for this element
+            // Bottom strip: side-by-side Size (scale) + Opacity (alpha) sliders for this element!
+            let inner_w = row_r.w - 20.0;
+            let gap_mid = 10.0_f32;
+            let scale_w = ((inner_w - gap_mid) * 0.52).floor();
+            let alpha_w = (inner_w - gap_mid - scale_w).max(90.0);
+
             let sc = get_item_scale(config, item_id);
-            let sr = Rect::new(row_r.x + 12.0, row_r.y + 29.0, row_r.w - 20.0, 22.0);
-            let dragging = matches!(self.dragging_slider, Some((SliderId::ItemScale(i), _)) if i == idx);
+            let sr = Rect::new(row_r.x + 12.0, row_r.y + 29.0, scale_w, 22.0);
+            let dragging_sc = matches!(self.dragging_slider, Some((SliderId::ItemScale(i), _)) if i == idx);
             draw_slider(
                 c,
                 sr,
@@ -2796,11 +2835,31 @@ impl SettingsUi {
                 &format!("{sc:.2}×"),
                 font,
                 self.is_hovered(sr, true),
-                dragging,
+                dragging_sc,
             );
             self.hit_regions.push(HitRegion {
                 rect: sr,
                 id: HitId::Slider(SliderId::ItemScale(idx)),
+                in_scroll_body: true,
+            });
+
+            let al_pct = (config.effective_alpha(item_id) * 100.0).round();
+            let ar = Rect::new(sr.x + sr.w + gap_mid, row_r.y + 29.0, alpha_w, 22.0);
+            let dragging_al = matches!(self.dragging_slider, Some((SliderId::ItemAlpha(i), _)) if i == idx);
+            draw_slider(
+                c,
+                ar,
+                al_pct,
+                0.0,
+                100.0,
+                &format!("{}%", al_pct as i32),
+                font,
+                self.is_hovered(ar, true),
+                dragging_al,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: ar,
+                id: HitId::Slider(SliderId::ItemAlpha(idx)),
                 in_scroll_body: true,
             });
 
@@ -2924,10 +2983,11 @@ impl SettingsUi {
         ly += 6.0;
 
         if is_kbm {
-            let items: [(&str, &'static str, bool); 6] = [
+            let items: [(&str, &'static str, bool); 7] = [
                 ("Number row 1–5", "show_numbers", config.show_numbers),
                 ("Killer & extra keys", "show_extra_keys", config.show_extra_keys),
-                ("Mouse cluster", "show_mouse", config.show_mouse),
+                ("Mouse compass", "show_mouse", config.show_mouse),
+                ("Show LMB / RMB buttons", "show_mouse_buttons", config.show_mouse_buttons),
                 ("Scroll wheel & M3", "show_scroll", config.show_scroll),
                 ("Thumb button M4", "show_m4", config.show_m4),
                 ("Thumb button M5", "show_m5", config.show_m5),
@@ -3115,7 +3175,7 @@ impl SettingsUi {
             x,
             ly,
             left_w - 1.0,
-            "Auto-hide overlay when idle (shows on S + strafe)",
+            "Auto-hide overlay when idle (S or W + A↔D)",
             "moonwalk_auto_hide",
             config.moonwalk_auto_hide,
             font,
@@ -3125,7 +3185,7 @@ impl SettingsUi {
             x,
             ly,
             left_w - 1.0,
-            "Require S key held (off = dry A↔D practice)",
+            "Only track while moonwalking (S / W + A↔D)",
             "moonwalk_only_with_s",
             config.moonwalk_only_with_s,
             font,
@@ -3169,10 +3229,10 @@ impl SettingsUi {
         draw_space_header(c, right_x, ry, right_w, 30.0, "Timing guide (100% passive)", None, false, font);
         ry += 44.0;
         let tips = [
-            ("Sweet spot", "Green band = crisp A↔D cadence matching your target ms.", ET_GOOD),
-            ("Slight drift", "Amber band = slightly early or late hold, still chaining.", ET_AMBER),
-            ("Overhold / overlap", "Red = held one side too long or pressed A+D together.", ET_BLOOD),
-            ("Controller support", "Automatically tracks left-stick alternation in Xbox / PS mode.", ET_SURVIVOR),
+            ("Wiggle Skill-Check bar", "Switch A ↔ D right as the needle enters the green Great Zone.", ET_GOOD),
+            ("Back & forward moonwalk", "Supports both S + A↔D (rear) and W + A↔D (forward-looking).", ET_SURVIVOR),
+            ("Zero running noise", "Normal W + A running stays hidden; arms on first rapid A↔D flip.", ET_AMBER),
+            ("Controller support", "Tracks rear & front left-stick wobble in Xbox / PS mode.", ET_BLOOD),
         ];
         for (head, desc, col) in tips {
             c.fill_rect(right_x + 14.0, ry + 3.0, 3.0, 30.0, (col.0, col.1, col.2, 0.95));
@@ -3691,7 +3751,24 @@ impl SettingsUi {
             false,
             Some(left_w - 28.0),
         );
-        ly += 30.0;
+        ly += 26.0;
+        if !self.record_status_note.is_empty() {
+            let connected = self.record_status_note.contains("Connected");
+            let col = if connected { ET_GOOD } else { ET_TEXT_DIM };
+            c.draw_text(
+                &self.record_status_note,
+                x + 14.0,
+                ly + 10.0,
+                10.5,
+                (col.0, col.1, col.2, 1.0),
+                font,
+                connected,
+                TextAlign::Left,
+                false,
+                Some(left_w - 28.0),
+            );
+            ly += 22.0;
+        }
 
         let mut ry = start_y;
         draw_space_header(c, right_x, ry, right_w, 30.0, "Duration cues & shortcuts", None, false, font);
@@ -3861,13 +3938,29 @@ impl SettingsUi {
             x,
             ly,
             left_w - 1.0,
-            "Map backdrop opacity (%)",
-            174.0,
+            "Map opacity (%)",
+            162.0,
             SliderId::MapAlpha,
             map_pct,
             0.0,
             100.0,
-            &format!("{}", map_pct as i32),
+            &format!("{}%", map_pct as i32),
+            None,
+            font,
+        );
+        let clk_pct = (config.map_clock_alpha * 100.0).round();
+        ly = self.draw_slider_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Clock dial opacity (%)",
+            162.0,
+            SliderId::MapClockAlpha,
+            clk_pct,
+            0.0,
+            100.0,
+            &format!("{}%", clk_pct as i32),
             None,
             font,
         );
@@ -4016,7 +4109,7 @@ impl SettingsUi {
                 ),
                 "Type-to-filter picker",
             ),
-            (format_hotkey_label(&config.map_mode_cycle_key), "Cycle Box / Clock / Min"),
+            (format_hotkey_label(&config.map_mode_cycle_key), "Cycle Box / Clock / Min / Zen"),
             (format_hotkey_label(&config.map_flip_key), "180° clock & shack flip"),
             (format_hotkey_label(&config.map_hide_key), "Hide / show in trial"),
             (format_hotkey_label(&config.map_rescan_key), "Scan spawn banner (OCR)"),
@@ -4285,6 +4378,7 @@ impl SettingsUi {
         ly += 36.0;
         for (lbl, field) in [
             ("Show / hide Settings window", "settings_hotkey"),
+            ("Quit Entity Tracker HUD", "quit_hotkey"),
             ("Manual start / stop recording", "record_toggle_key"),
             ("Stamp highlight bookmark", "highlight_bookmark_key"),
         ] {
@@ -4308,7 +4402,7 @@ impl SettingsUi {
         for (lbl, field) in [
             ("Open type-to-filter map picker", "map_picker_key"),
             ("Alternate map picker key", "map_picker_alt_key"),
-            ("Cycle display mode (Box / Clock / Min)", "map_mode_cycle_key"),
+            ("Cycle display mode (Box/Clock/Min/Zen)", "map_mode_cycle_key"),
             ("Hide / show callout map in trial", "map_hide_key"),
         ] {
             ly = self.draw_hotkey_bind_row(c, x, ly, left_w - 1.0, lbl, field, config, &conflicts, font);

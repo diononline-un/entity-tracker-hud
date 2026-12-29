@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use et_core::map_callout::{compute_banner_crop_rect, prepare_raw_banner_png_for_ocr};
 use et_core::obs_recorder::ObsRecorder;
-use et_core::recorder::peak_to_dbfs;
+use et_core::recorder::{peak_to_dbfs, SteamOverlayTracker};
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Graphics::Imaging::{BitmapDecoder, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -271,7 +271,16 @@ impl PlatformSystem for WindowsSystem {
             compute_banner_crop_rect(monitor.x, monitor.y, monitor.width, monitor.height, None);
         let png = capture_region_png_gdi(gx, gy, rw, rh)?;
         let processed = prepare_raw_banner_png_for_ocr(&png, &exclude);
-        run_winrt_ocr_png(&processed)
+        let first = run_winrt_ocr_png(&processed);
+        let has_enough = first
+            .as_ref()
+            .map(|s| s.chars().filter(|c| c.is_alphanumeric()).count() >= 4)
+            .unwrap_or(false);
+        if has_enough {
+            first
+        } else {
+            run_winrt_ocr_png(&png).or(first)
+        }
     }
 
     fn start_recording(
@@ -297,6 +306,10 @@ impl PlatformSystem for WindowsSystem {
 
     fn is_recording(&self) -> bool {
         self.obs.lock().unwrap().is_running()
+    }
+
+    fn recorder_backend_label(&self) -> String {
+        "OBS WebSocket (127.0.0.1:4455)".to_string()
     }
 
     fn launch_updated_binary(
@@ -563,26 +576,56 @@ pub fn run_winrt_ocr_png(png_bytes: &[u8]) -> Option<String> {
 }
 
 /// Passive WASAPI per-application peak audio meter for Dead by Daylight (`DeadByDaylight`).
-pub fn spawn_wasapi_audio_monitor(tx: Sender<PlatformEvent>, stop: Arc<AtomicBool>) {
+/// Scans ALL matching WASAPI audio sessions and takes `max(peak)` (DBD often registers a silent
+/// helper session alongside the live audio session) plus Steam overlay & Mute-Focus immunity.
+pub fn spawn_wasapi_audio_monitor(
+    sys: Arc<dyn PlatformSystem>,
+    tx: Sender<PlatformEvent>,
+    stop: Arc<AtomicBool>,
+) {
     thread::Builder::new()
         .name("et-win-wasapi".to_string())
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
+            let mut steam = SteamOverlayTracker::new(None, true);
+            let t0 = Instant::now();
+            let mut unfocused_has_audio = false;
+            let mut last_focus_check = Instant::now() - Duration::from_secs(10);
+            let mut cached_focused = true;
+
             while !stop.load(Ordering::Relaxed) {
                 let (running, peak) = sample_dbd_wasapi_peak();
                 let db = if running {
                     peak_to_dbfs(peak as f64)
                 } else {
+                    unfocused_has_audio = false;
                     -120.0
+                };
+                let ignore_silence = if running {
+                    let now_s = t0.elapsed().as_secs_f64();
+                    let now_inst = Instant::now();
+                    if db < -62.0 || now_inst.duration_since(last_focus_check) >= Duration::from_secs(2) {
+                        cached_focused = sys.is_dbd_focused();
+                        last_focus_check = now_inst;
+                    }
+                    if db > -55.0 {
+                        steam.notify_active_audio(now_s);
+                        if !cached_focused {
+                            unfocused_has_audio = true;
+                        }
+                    }
+                    steam.is_active(now_s) || (!unfocused_has_audio && !cached_focused)
+                } else {
+                    false
                 };
                 let _ = tx.send(PlatformEvent::AudioSample {
                     dbd_running: running,
                     level_db: db,
-                    steam_overlay_open: false,
+                    steam_overlay_open: ignore_silence,
                 });
-                thread::sleep(Duration::from_millis(if running { 100 } else { 1000 }));
+                thread::sleep(Duration::from_millis(if running { 200 } else { 1000 }));
             }
             unsafe {
                 CoUninitialize();
@@ -610,6 +653,8 @@ fn sample_dbd_wasapi_peak() -> (bool, f32) {
             return (false, 0.0);
         };
         let count = sessions.GetCount().unwrap_or(0);
+        let mut found = false;
+        let mut max_peak = 0.0_f32;
         for idx in 0..count {
             let Ok(ctrl) = sessions.GetSession(idx) else {
                 continue;
@@ -630,15 +675,18 @@ fn sample_dbd_wasapi_peak() -> (bool, f32) {
                 .unwrap_or_default()
                 .to_lowercase();
             if id_str.contains("deadbydaylight") || disp.contains("dead by daylight") {
+                found = true;
                 let peak = ctrl
                     .cast::<IAudioMeterInformation>()
                     .ok()
                     .and_then(|m| m.GetPeakValue().ok())
                     .unwrap_or(0.0);
-                return (true, peak);
+                if peak > max_peak {
+                    max_peak = peak;
+                }
             }
         }
-        (false, 0.0)
+        (found, max_peak)
     }
 }
 

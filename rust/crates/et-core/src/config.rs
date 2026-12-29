@@ -14,7 +14,7 @@ use crate::recorder::{
     DEFAULT_WARN_MINUTES,
 };
 
-pub const MAP_DISPLAY_MODES: &[&str] = &["box", "clock", "minimal"];
+pub const MAP_DISPLAY_MODES: &[&str] = &["box", "clock", "minimal", "zen"];
 pub const INPUT_MODES: &[&str] = &["kbm", "xbox", "playstation"];
 
 /// Return true if `key` is a valid bindable global/callout hotkey (or `""` = unbound).
@@ -209,6 +209,7 @@ pub struct Config {
     pub show_numbers: bool,
     pub show_extra_keys: bool,
     pub show_mouse: bool,
+    pub show_mouse_buttons: bool,
     pub show_m4: bool,
     pub show_m5: bool,
     pub show_scroll: bool,
@@ -217,6 +218,13 @@ pub struct Config {
     pub keyboard_device: String,
     pub controller_device: String,
     pub settings_hotkey: String,
+    pub quit_hotkey: String,
+    pub input_alpha: Option<f64>,
+    pub history_alpha: Option<f64>,
+    pub stats_alpha: Option<f64>,
+    pub chase_alpha: Option<f64>,
+    pub record_alpha: Option<f64>,
+    pub moonwalk_alpha: Option<f64>,
     pub show_history: bool,
     pub history_anchor: String,
     pub history_scale: f64,
@@ -273,6 +281,7 @@ pub struct Config {
     pub map_pos_x: Option<f64>,
     pub map_pos_y: Option<f64>,
     pub map_alpha: f64,
+    pub map_clock_alpha: f64,
     pub map_display_mode: String,
     pub map_picker_key: String,
     pub map_picker_alt_key: String,
@@ -322,6 +331,7 @@ impl Default for Config {
             show_numbers: true,
             show_extra_keys: true,
             show_mouse: true,
+            show_mouse_buttons: false,
             show_m4: true,
             show_m5: true,
             show_scroll: true,
@@ -330,6 +340,13 @@ impl Default for Config {
             keyboard_device: String::new(),
             controller_device: String::new(),
             settings_hotkey: "F8".to_string(),
+            quit_hotkey: "F10".to_string(),
+            input_alpha: None,
+            history_alpha: None,
+            stats_alpha: None,
+            chase_alpha: None,
+            record_alpha: None,
+            moonwalk_alpha: None,
             show_history: false,
             history_anchor: "top-left".to_string(),
             history_scale: 1.0,
@@ -386,6 +403,7 @@ impl Default for Config {
             map_pos_x: None,
             map_pos_y: None,
             map_alpha: 0.52,
+            map_clock_alpha: 0.90,
             map_display_mode: "box".to_string(),
             map_picker_key: "F5".to_string(),
             map_picker_alt_key: "KPDOT".to_string(),
@@ -425,6 +443,68 @@ impl Config {
         scaled.clamp(0.5, 2.5)
     }
 
+    /// Resolve per-overlay background opacity (falling back to global `panel_alpha`).
+    pub fn effective_alpha(&self, item_id: &str) -> f64 {
+        let raw = match item_id {
+            "input" => self.input_alpha.unwrap_or(self.panel_alpha),
+            "history" => self.history_alpha.unwrap_or(self.panel_alpha),
+            "stats" => self.stats_alpha.unwrap_or(self.panel_alpha),
+            "chase" => self.chase_alpha.unwrap_or(self.panel_alpha),
+            "record" => self.record_alpha.unwrap_or(self.panel_alpha),
+            "map" => self.map_alpha,
+            "moonwalk" => self.moonwalk_alpha.unwrap_or(self.panel_alpha),
+            _ => self.panel_alpha,
+        };
+        raw.clamp(0.0, 1.0)
+    }
+
+    pub fn set_item_alpha(&mut self, item_id: &str, alpha: f64) -> &'static str {
+        let val = (alpha.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        match item_id {
+            "input" => {
+                self.input_alpha = Some(val);
+                "input_alpha"
+            }
+            "history" => {
+                self.history_alpha = Some(val);
+                "history_alpha"
+            }
+            "stats" => {
+                self.stats_alpha = Some(val);
+                "stats_alpha"
+            }
+            "chase" => {
+                self.chase_alpha = Some(val);
+                "chase_alpha"
+            }
+            "record" => {
+                self.record_alpha = Some(val);
+                "record_alpha"
+            }
+            "map" => {
+                self.map_alpha = val;
+                "map_alpha"
+            }
+            "moonwalk" => {
+                self.moonwalk_alpha = Some(val);
+                "moonwalk_alpha"
+            }
+            _ => {
+                self.panel_alpha = val;
+                "panel_alpha"
+            }
+        }
+    }
+
+    pub fn clear_per_item_alphas(&mut self) {
+        self.input_alpha = None;
+        self.history_alpha = None;
+        self.stats_alpha = None;
+        self.chase_alpha = None;
+        self.record_alpha = None;
+        self.moonwalk_alpha = None;
+    }
+
     pub fn bound_key(&self, slot: &str) -> String {
         let slot_norm = slot.to_uppercase();
         if let Some(target) = self.key_bindings.get(&slot_norm) {
@@ -460,6 +540,7 @@ impl Config {
     pub fn reset_all_hotkeys(&mut self) {
         let d = Self::default();
         self.settings_hotkey = d.settings_hotkey;
+        self.quit_hotkey = d.quit_hotkey;
         self.chase_toggle_key = d.chase_toggle_key;
         self.chase_cancel_key = d.chase_cancel_key;
         self.chase_reset_key = d.chase_reset_key;
@@ -483,6 +564,7 @@ impl Config {
     pub fn hotkey_field(&self, field: &str) -> &str {
         match field {
             "settings_hotkey" => &self.settings_hotkey,
+            "quit_hotkey" => &self.quit_hotkey,
             "chase_toggle_key" => &self.chase_toggle_key,
             "chase_cancel_key" => &self.chase_cancel_key,
             "chase_reset_key" => &self.chase_reset_key,
@@ -512,6 +594,7 @@ impl Config {
         }
         let slot = match field {
             "settings_hotkey" => &mut self.settings_hotkey,
+            "quit_hotkey" => &mut self.quit_hotkey,
             "chase_toggle_key" => &mut self.chase_toggle_key,
             "chase_cancel_key" => &mut self.chase_cancel_key,
             "chase_reset_key" => &mut self.chase_reset_key,
@@ -624,6 +707,9 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
     if let Some(b) = tbl.get("show_mouse").and_then(val_bool) {
         cfg.show_mouse = b;
     }
+    if let Some(b) = tbl.get("show_mouse_buttons").and_then(val_bool) {
+        cfg.show_mouse_buttons = b;
+    }
     if let Some(b) = tbl.get("show_m4").and_then(val_bool) {
         cfg.show_m4 = b;
     }
@@ -653,6 +739,27 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
     }
     if let Some(s) = tbl.get("settings_hotkey").and_then(val_str) {
         cfg.settings_hotkey = parse_hotkey_value(&s, "F8");
+    }
+    if let Some(s) = tbl.get("quit_hotkey").and_then(val_str) {
+        cfg.quit_hotkey = parse_hotkey_value(&s, "F10");
+    }
+    if let Some(f) = tbl.get("input_alpha").and_then(val_f64) {
+        cfg.input_alpha = Some(f.clamp(0.0, 1.0));
+    }
+    if let Some(f) = tbl.get("history_alpha").and_then(val_f64) {
+        cfg.history_alpha = Some(f.clamp(0.0, 1.0));
+    }
+    if let Some(f) = tbl.get("stats_alpha").and_then(val_f64) {
+        cfg.stats_alpha = Some(f.clamp(0.0, 1.0));
+    }
+    if let Some(f) = tbl.get("chase_alpha").and_then(val_f64) {
+        cfg.chase_alpha = Some(f.clamp(0.0, 1.0));
+    }
+    if let Some(f) = tbl.get("record_alpha").and_then(val_f64) {
+        cfg.record_alpha = Some(f.clamp(0.0, 1.0));
+    }
+    if let Some(f) = tbl.get("moonwalk_alpha").and_then(val_f64) {
+        cfg.moonwalk_alpha = Some(f.clamp(0.0, 1.0));
     }
     if let Some(b) = tbl.get("show_history").and_then(val_bool) {
         cfg.show_history = b;
@@ -860,6 +967,9 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
     if let Some(f) = tbl.get("map_alpha").and_then(val_f64) {
         cfg.map_alpha = f.clamp(0.0, 1.0);
     }
+    if let Some(f) = tbl.get("map_clock_alpha").and_then(val_f64) {
+        cfg.map_clock_alpha = f.clamp(0.0, 1.0);
+    }
     if let Some(s) = tbl.get("map_display_mode").and_then(val_str) {
         let m = s.to_lowercase();
         cfg.map_display_mode = if MAP_DISPLAY_MODES.contains(&m.as_str()) {
@@ -989,6 +1099,7 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("show_numbers = {}", cfg.show_numbers),
         format!("show_extra_keys = {}", cfg.show_extra_keys),
         format!("show_mouse = {}", cfg.show_mouse),
+        format!("show_mouse_buttons = {}", cfg.show_mouse_buttons),
         format!("show_m4 = {}", cfg.show_m4),
         format!("show_m5 = {}", cfg.show_m5),
         format!("show_scroll = {}", cfg.show_scroll),
@@ -996,6 +1107,7 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("keyboard_device = {}", q(&cfg.keyboard_device)),
         format!("controller_device = {}", q(&cfg.controller_device)),
         format!("settings_hotkey = {}", q(&cfg.settings_hotkey)),
+        format!("quit_hotkey = {}", q(&cfg.quit_hotkey)),
         format!("show_history = {}", cfg.show_history),
         format!("history_anchor = {}", q(&cfg.history_anchor)),
         format!("history_scale = {}", cfg.history_scale),
@@ -1081,6 +1193,7 @@ pub fn format_config_toml(cfg: &Config) -> String {
     }
     lines.extend([
         format!("map_alpha = {}", cfg.map_alpha),
+        format!("map_clock_alpha = {}", cfg.map_clock_alpha),
         format!("map_display_mode = {}", q(&cfg.map_display_mode)),
         format!("map_picker_key = {}", q(&cfg.map_picker_key)),
         format!("map_picker_alt_key = {}", q(&cfg.map_picker_alt_key)),
@@ -1112,6 +1225,18 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("moonwalk_auto_hide = {}", cfg.moonwalk_auto_hide),
         format!("moonwalk_only_with_s = {}", cfg.moonwalk_only_with_s),
     ]);
+    for (k, v) in [
+        ("input_alpha", cfg.input_alpha),
+        ("history_alpha", cfg.history_alpha),
+        ("stats_alpha", cfg.stats_alpha),
+        ("chase_alpha", cfg.chase_alpha),
+        ("record_alpha", cfg.record_alpha),
+        ("moonwalk_alpha", cfg.moonwalk_alpha),
+    ] {
+        if let Some(a) = v {
+            lines.push(format!("{k} = {a:.2}"));
+        }
+    }
 
     let clean_binds = normalize_key_bindings(&cfg.key_bindings);
     if !clean_binds.is_empty() {

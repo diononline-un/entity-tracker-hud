@@ -124,12 +124,13 @@ pub fn render_input_overlay(
     let scale = layout.scale() as f32;
     let mut c = Canvas::new(pixmap, text, scale, SHADOW as f32, SHADOW as f32);
 
+    let input_alpha = config.effective_alpha("input") as f32;
     match layout {
         InputLayout::Kbm(l) => {
             c.draw_glass_panel(
                 (l.card_width / l.scale) as f32,
                 (l.card_height / l.scale) as f32,
-                config.panel_alpha as f32,
+                input_alpha,
             );
             draw_kbm(&mut c, l, snap, config, anim, accent);
             draw_close(&mut c, l.close_button.scaled(1.0 / l.scale), anim.hover_close, accent);
@@ -138,7 +139,7 @@ pub fn render_input_overlay(
             c.draw_glass_panel(
                 (g.card_width / g.scale) as f32,
                 (g.card_height / g.scale) as f32,
-                config.panel_alpha as f32,
+                input_alpha,
             );
             draw_gamepad(&mut c, g, snap, config, anim, accent);
             draw_close(&mut c, g.close_button.scaled(1.0 / g.scale), anim.hover_close, accent);
@@ -217,131 +218,159 @@ fn draw_kbm(
         );
     }
 
-    let Some(raw_body) = layout.mouse_body else {
+    let has_compass = layout.compass_radius > 0.5;
+    if !has_compass && layout.mouse_body.is_none() && layout.mouse_sides.is_empty() {
         return;
-    };
-    let body = raw_body.scaled(inv);
-    let cx = (layout.compass_center.0 * inv) as f32;
-    let cy = (layout.compass_center.1 * inv) as f32;
-    let radius = (layout.compass_radius * inv) as f32;
+    }
 
-    c.fill_circle(cx, cy, radius, (0.094, 0.094, 0.110, 0.86));
-    c.stroke_circle(cx, cy, radius, (0.400, 0.400, 0.439, 0.72), 0.9);
+    if has_compass {
+        let cx = (layout.compass_center.0 * inv) as f32;
+        let cy = (layout.compass_center.1 * inv) as f32;
+        let radius = (layout.compass_radius * inv) as f32;
 
-    for angle in [0_i32, 90, 180, 270] {
-        let rad = (angle as f32).to_radians();
-        let inner = radius - 3.2;
-        let outer = radius - 1.3;
-        let (col, lw) = if angle == 270 {
-            ((1.000, 0.200, 0.294, 0.95), 1.3)
+        c.fill_circle(cx, cy, radius, (0.094, 0.094, 0.110, 0.86));
+        c.stroke_circle(cx, cy, radius, (0.400, 0.400, 0.439, 0.72), 0.9);
+
+        for angle in [0_i32, 90, 180, 270] {
+            let rad = (angle as f32).to_radians();
+            let inner = radius - 3.2;
+            let outer = radius - 1.3;
+            let (col, lw) = if angle == 270 {
+                ((1.000, 0.200, 0.294, 0.95), 1.3)
+            } else {
+                ((0.400, 0.400, 0.439, 0.72), 0.9)
+            };
+            c.stroke_line(
+                cx + rad.cos() * inner,
+                cy + rad.sin() * inner,
+                cx + rad.cos() * outer,
+                cy + rad.sin() * outer,
+                col,
+                lw,
+                LineCap::Butt,
+            );
+        }
+
+        let (vx, vy) = snap.motion;
+        let mag = vx.hypot(vy);
+        let strength = (mag / 1800.0).min(1.0) as f32;
+        if strength > 0.02 {
+            let angle = (vy as f32).atan2(vx as f32);
+            let len = radius * 0.72 * strength;
+            let end_x = cx + angle.cos() * len;
+            let end_y = cy + angle.sin() * len;
+            c.stroke_line(cx, cy, end_x, end_y, with_alpha(accent, 0.96), 1.7, LineCap::Square);
+            c.fill_circle(end_x, end_y, 1.7, with_alpha(accent, 0.96));
         } else {
-            ((0.400, 0.400, 0.439, 0.72), 0.9)
-        };
+            c.fill_circle(cx, cy, 1.5, (0.969, 0.969, 0.976, 0.75));
+        }
+
+        // Compact scroll indicator tucked right beneath the compass when LMB/RMB shell is hidden
+        if layout.mouse_body.is_none() && config.show_scroll {
+            let wheel_a = anim.val("M3");
+            let palm_cx = cx;
+            let palm_cy = cy + radius + 11.0;
+            let up_col = if snap.scroll > 0 { with_alpha(accent, 0.98) } else { (0.400, 0.400, 0.439, 0.58) };
+            let dn_col = if snap.scroll < 0 { with_alpha(accent, 0.98) } else { (0.400, 0.400, 0.439, 0.58) };
+            let m3_col = if wheel_a > 0.25 { with_alpha(accent, 0.98) } else { (0.616, 0.616, 0.663, 0.74) };
+            c.stroke_line(palm_cx - 3.2, palm_cy - 3.6, palm_cx, palm_cy - 6.6, up_col, 1.2, LineCap::Square);
+            c.stroke_line(palm_cx, palm_cy - 6.6, palm_cx + 3.2, palm_cy - 3.6, up_col, 1.2, LineCap::Square);
+            c.draw_text("M3", palm_cx, palm_cy + 0.3, 5.2, m3_col, &config.font, true, TextAlign::Center, false, None);
+            c.stroke_line(palm_cx - 3.2, palm_cy + 3.8, palm_cx, palm_cy + 6.8, dn_col, 1.2, LineCap::Square);
+            c.stroke_line(palm_cx, palm_cy + 6.8, palm_cx + 3.2, palm_cy + 3.8, dn_col, 1.2, LineCap::Square);
+        }
+    }
+
+    if let Some(raw_body) = layout.mouse_body {
+        let body = raw_body.scaled(inv);
+        let (bx0, by0, bw, bh) = (body.x as f32, body.y as f32, body.w as f32, body.h as f32);
+        c.fill_and_stroke_rect(
+            bx0,
+            by0,
+            bw,
+            bh,
+            (0.094, 0.094, 0.110, 0.86),
+            (0.400, 0.400, 0.439, 0.65),
+            0.85,
+        );
+
+        let is_wide = bw >= 32.0;
+        let btn_h = if is_wide { 20.0_f32 } else { (bh * 0.46).max(12.0) };
+        let half_w = bw / 2.0;
+        for (name, bx, lbl, x_nudge) in [("M1", bx0, "LMB", -1.5_f32), ("M2", bx0 + half_w, "RMB", 1.5)] {
+            let a = anim.val(name);
+            if a > 0.01 {
+                c.fill_rect(bx, by0, half_w, btn_h, with_alpha(accent, 0.92 * a));
+            }
+            if is_wide {
+                let lbl_col = mix_rgba((0.871, 0.871, 0.890, 0.76), on_fg, a);
+                c.draw_text(
+                    lbl,
+                    bx + half_w / 2.0 + x_nudge,
+                    by0 + btn_h / 2.0 + 0.5,
+                    5.4,
+                    lbl_col,
+                    &config.font,
+                    true,
+                    TextAlign::Center,
+                    false,
+                    None,
+                );
+            }
+        }
+
         c.stroke_line(
-            cx + rad.cos() * inner,
-            cy + rad.sin() * inner,
-            cx + rad.cos() * outer,
-            cy + rad.sin() * outer,
-            col,
-            lw,
+            bx0 + half_w,
+            by0 + 1.0,
+            bx0 + half_w,
+            by0 + btn_h,
+            (0.149, 0.149, 0.173, 0.96),
+            0.85,
             LineCap::Butt,
         );
-    }
-
-    let (vx, vy) = snap.motion;
-    let mag = vx.hypot(vy);
-    let strength = (mag / 1800.0).min(1.0) as f32;
-    if strength > 0.02 {
-        let angle = (vy as f32).atan2(vx as f32);
-        let len = radius * 0.72 * strength;
-        let end_x = cx + angle.cos() * len;
-        let end_y = cy + angle.sin() * len;
-        c.stroke_line(cx, cy, end_x, end_y, with_alpha(accent, 0.96), 1.7, LineCap::Square);
-        c.fill_circle(end_x, end_y, 1.7, with_alpha(accent, 0.96));
-    } else {
-        c.fill_circle(cx, cy, 1.5, (0.969, 0.969, 0.976, 0.75));
-    }
-
-    // Mouse shell
-    let (bx0, by0, bw, bh) = (body.x as f32, body.y as f32, body.w as f32, body.h as f32);
-    c.fill_and_stroke_rect(
-        bx0,
-        by0,
-        bw,
-        bh,
-        (0.094, 0.094, 0.110, 0.86),
-        (0.400, 0.400, 0.439, 0.65),
-        0.85,
-    );
-
-    let btn_h = 20.0_f32;
-    let half_w = bw / 2.0;
-    for (name, bx, lbl, x_nudge) in [("M1", bx0, "LMB", -1.5_f32), ("M2", bx0 + half_w, "RMB", 1.5)] {
-        let a = anim.val(name);
-        if a > 0.01 {
-            c.fill_rect(bx, by0, half_w, btn_h, with_alpha(accent, 0.92 * a));
-        }
-        let lbl_col = mix_rgba((0.871, 0.871, 0.890, 0.76), on_fg, a);
-        c.draw_text(
-            lbl,
-            bx + half_w / 2.0 + x_nudge,
-            by0 + btn_h / 2.0 + 0.5,
-            5.4,
-            lbl_col,
-            &config.font,
-            true,
-            TextAlign::Center,
-            false,
-            None,
+        c.stroke_line(
+            bx0 + 1.0,
+            by0 + btn_h,
+            bx0 + bw - 1.0,
+            by0 + btn_h,
+            (0.149, 0.149, 0.173, 0.96),
+            0.85,
+            LineCap::Butt,
         );
-    }
 
-    c.stroke_line(
-        bx0 + half_w,
-        by0 + 1.0,
-        bx0 + half_w,
-        by0 + btn_h,
-        (0.149, 0.149, 0.173, 0.96),
-        0.85,
-        LineCap::Butt,
-    );
-    c.stroke_line(
-        bx0 + 1.0,
-        by0 + btn_h,
-        bx0 + bw - 1.0,
-        by0 + btn_h,
-        (0.149, 0.149, 0.173, 0.96),
-        0.85,
-        LineCap::Butt,
-    );
+        let wheel_a = anim.val("M3");
+        let wheel_w = if is_wide { 5.6_f32 } else { 4.0_f32 };
+        let wheel_h = if is_wide { 11.0_f32 } else { 8.0_f32 };
+        let wheel_x = bx0 + half_w - wheel_w / 2.0;
+        let wheel_y = by0 + (btn_h - wheel_h) * 0.45;
+        c.fill_and_stroke_rect(
+            wheel_x,
+            wheel_y,
+            wheel_w,
+            wheel_h,
+            mix_rgba((0.220, 0.220, 0.250, 0.92), with_alpha(accent, 0.98), wheel_a),
+            mix_rgba((0.480, 0.480, 0.520, 0.82), with_alpha(accent, 1.0), wheel_a),
+            0.7,
+        );
 
-    let wheel_a = anim.val("M3");
-    let wheel_w = 5.6_f32;
-    let wheel_h = 11.0_f32;
-    let wheel_x = bx0 + half_w - wheel_w / 2.0;
-    let wheel_y = by0 + 4.5;
-    c.fill_and_stroke_rect(
-        wheel_x,
-        wheel_y,
-        wheel_w,
-        wheel_h,
-        mix_rgba((0.220, 0.220, 0.250, 0.92), with_alpha(accent, 0.98), wheel_a),
-        mix_rgba((0.480, 0.480, 0.520, 0.82), with_alpha(accent, 1.0), wheel_a),
-        0.7,
-    );
+        if config.show_scroll {
+            let palm_cx = bx0 + half_w;
+            let palm_cy = by0 + btn_h + (bh - btn_h) / 2.0;
+            let up_col = if snap.scroll > 0 { with_alpha(accent, 0.98) } else { (0.400, 0.400, 0.439, 0.58) };
+            let dn_col = if snap.scroll < 0 { with_alpha(accent, 0.98) } else { (0.400, 0.400, 0.439, 0.58) };
+            let m3_col = if wheel_a > 0.25 { with_alpha(accent, 0.98) } else { (0.616, 0.616, 0.663, 0.70) };
 
-    if config.show_scroll {
-        let palm_cx = bx0 + half_w;
-        let palm_cy = by0 + btn_h + (bh - btn_h) / 2.0;
-        let up_col = if snap.scroll > 0 { with_alpha(accent, 0.98) } else { (0.400, 0.400, 0.439, 0.58) };
-        let dn_col = if snap.scroll < 0 { with_alpha(accent, 0.98) } else { (0.400, 0.400, 0.439, 0.58) };
-        let m3_col = if wheel_a > 0.25 { with_alpha(accent, 0.98) } else { (0.616, 0.616, 0.663, 0.70) };
-
-        c.stroke_line(palm_cx - 3.6, palm_cy - 4.2, palm_cx, palm_cy - 7.4, up_col, 1.25, LineCap::Square);
-        c.stroke_line(palm_cx, palm_cy - 7.4, palm_cx + 3.6, palm_cy - 4.2, up_col, 1.25, LineCap::Square);
-        c.draw_text("M3", palm_cx, palm_cy + 0.3, 5.4, m3_col, &config.font, true, TextAlign::Center, false, None);
-        c.stroke_line(palm_cx - 3.6, palm_cy + 4.4, palm_cx, palm_cy + 7.6, dn_col, 1.25, LineCap::Square);
-        c.stroke_line(palm_cx, palm_cy + 7.6, palm_cx + 3.6, palm_cy + 4.4, dn_col, 1.25, LineCap::Square);
+            let dx = if is_wide { 3.6 } else { 2.8 };
+            let dy_in = if is_wide { 4.2 } else { 3.2 };
+            let dy_out = if is_wide { 7.4 } else { 5.8 };
+            c.stroke_line(palm_cx - dx, palm_cy - dy_in, palm_cx, palm_cy - dy_out, up_col, 1.2, LineCap::Square);
+            c.stroke_line(palm_cx, palm_cy - dy_out, palm_cx + dx, palm_cy - dy_in, up_col, 1.2, LineCap::Square);
+            if is_wide {
+                c.draw_text("M3", palm_cx, palm_cy + 0.3, 5.4, m3_col, &config.font, true, TextAlign::Center, false, None);
+            }
+            c.stroke_line(palm_cx - dx, palm_cy + dy_in, palm_cx, palm_cy + dy_out, dn_col, 1.2, LineCap::Square);
+            c.stroke_line(palm_cx, palm_cy + dy_out, palm_cx + dx, palm_cy + dy_in, dn_col, 1.2, LineCap::Square);
+        }
     }
 
     for (name, raw_r) in &layout.mouse_sides {

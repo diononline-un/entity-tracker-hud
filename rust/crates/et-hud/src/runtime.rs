@@ -23,7 +23,7 @@ use et_core::history::{
     HomeStatsSnapshot, PlatformInsights,
 };
 use et_core::layout::{
-    build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
+    build_chase_layout, build_gamepad_layout, build_history_layout, build_kbm_layout,
     build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_custom,
     InputLayout,
 };
@@ -34,6 +34,7 @@ use et_core::map_callout::{
 use et_core::moonwalk::MoonwalkCoach;
 use et_core::recorder::{
     count_queued_uploads, default_dbd_video_dir, format_clock, AutoRecordEngine, RecordState,
+    MIN_MENU_AUDIO_SEC,
 };
 use et_core::state::OverlayState;
 use et_core::updater::{check_for_update, download_and_apply_update, UpdateApplyOutcome, UpdateInfo};
@@ -99,6 +100,8 @@ pub struct HudRuntime {
     ocr_in_flight: bool,
 
     monitors: Vec<MonitorInfo>,
+    /// Authoritative compositor-native logical monitor geometry (Wayland `xdg-output`).
+    compositor_monitors: Option<Vec<MonitorInfo>>,
     active_monitor: MonitorInfo,
     last_dbd_monitor: Option<String>,
     last_active_output: String,
@@ -106,6 +109,7 @@ pub struct HudRuntime {
     event_tx: Sender<PlatformEvent>,
 
     settings_hk_sources: HashSet<String>,
+    quit_hk_sources: HashSet<String>,
     record_hk_sources: HashSet<String>,
     bookmark_hk_sources: HashSet<String>,
     map_mode_hk_sources: HashSet<String>,
@@ -179,6 +183,10 @@ impl HudRuntime {
 
         let monitor_names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
         let mut settings_ui = SettingsUi::new(&config, monitor_names, system.is_linux());
+        settings_ui.record_status_note = format!(
+            "Backend: {} · Waiting for Dead by Daylight audio",
+            system.recorder_backend_label()
+        );
         settings_ui.set_active_monitor_info(
             active_monitor.name.clone(),
             active_monitor.width,
@@ -314,12 +322,14 @@ impl HudRuntime {
             ocr_probe_deadlines: Vec::new(),
             ocr_in_flight: false,
             monitors,
+            compositor_monitors: None,
             active_monitor,
             last_dbd_monitor: dbd_mon,
             last_active_output: active_name,
             system,
             event_tx,
             settings_hk_sources: HashSet::new(),
+            quit_hk_sources: HashSet::new(),
             record_hk_sources: HashSet::new(),
             bookmark_hk_sources: HashSet::new(),
             map_mode_hk_sources: HashSet::new(),
@@ -365,6 +375,22 @@ impl HudRuntime {
         self.settings_dirty = true;
     }
 
+    /// Apply authoritative logical monitor geometry reported by the Wayland compositor (`xdg-output`),
+    /// preventing fractional-scale or portrait-rotation drift across Hyprland, niri, Sway, and KDE.
+    pub fn apply_compositor_monitors(&mut self, monitors: Vec<MonitorInfo>) {
+        if monitors.is_empty() {
+            return;
+        }
+        let names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
+        if self.settings_ui.monitor_names != names {
+            self.settings_ui.monitor_names = names;
+            self.settings_dirty = true;
+        }
+        self.compositor_monitors = Some(monitors.clone());
+        self.monitors = monitors;
+        self.refresh_active_monitor();
+    }
+
     fn refresh_active_monitor(&mut self) {
         let next = pick_monitor(
             &self.monitors,
@@ -401,12 +427,14 @@ impl HudRuntime {
         match self.config.input_mode.as_str() {
             "xbox" => InputLayout::Gamepad(build_gamepad_layout("xbox", eff_scale)),
             "playstation" => InputLayout::Gamepad(build_gamepad_layout("playstation", eff_scale)),
-            _ => InputLayout::Kbm(build_layout(
+            _ => InputLayout::Kbm(build_kbm_layout(
                 eff_scale,
                 self.config.show_numbers,
                 self.config.show_mouse,
+                self.config.show_mouse_buttons,
                 self.config.show_m4,
                 self.config.show_m5,
+                self.config.show_scroll,
                 self.config.show_extra_keys,
             )),
         }
@@ -416,6 +444,9 @@ impl HudRuntime {
         let now = self.elapsed_sec();
         match event {
             PlatformEvent::Quit => {
+                if self.system.is_recording() {
+                    let _ = self.system.stop_recording(self.config.record_min_seconds);
+                }
                 self.quit_requested = true;
             }
             PlatformEvent::ShowSettings => {
@@ -434,7 +465,7 @@ impl HudRuntime {
                 dbd_monitor,
                 active_monitor,
             } => {
-                if !monitors.is_empty() {
+                if self.compositor_monitors.is_none() && !monitors.is_empty() {
                     let names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
                     if self.settings_ui.monitor_names != names {
                         self.settings_ui.monitor_names = names;
@@ -739,7 +770,45 @@ impl HudRuntime {
                     steam_overlay_open,
                     &self.config.record_auto_start,
                 );
-                if self.config.record_auto_audio && self.config.show_recording {
+                let new_armed = dbd_running
+                    && self.record_engine.seen_game_audio_sec >= MIN_MENU_AUDIO_SEC;
+                let new_hint = if !dbd_running {
+                    String::new()
+                } else if self.record_engine.in_trial {
+                    "IN TRIAL".to_string()
+                } else if self.record_engine.passed_loadscreen {
+                    "LOADING".to_string()
+                } else if new_armed {
+                    "DBD LIVE".to_string()
+                } else {
+                    String::new()
+                };
+                if self.record_state.auto_armed != new_armed
+                    || self.record_state.audio_hint != new_hint
+                {
+                    self.record_state.auto_armed = new_armed;
+                    self.record_state.audio_hint = new_hint;
+                    self.dirty_overlays.insert(OverlayKind::Record);
+                }
+
+                let backend = self.system.recorder_backend_label();
+                let next_rec_note = if !dbd_running {
+                    format!("Backend: {backend} · Waiting for Dead by Daylight audio")
+                } else if self.record_engine.in_trial {
+                    format!("Backend: {backend} · DBD Audio: Connected (in trial)")
+                } else if self.record_engine.passed_loadscreen {
+                    format!("Backend: {backend} · DBD Audio: Loadscreen detected")
+                } else if new_armed {
+                    format!("Backend: {backend} · DBD Audio: Connected (auto-detect armed)")
+                } else {
+                    format!("Backend: {backend} · DBD Audio: Detected (arming…)")
+                };
+                if self.settings_ui.record_status_note != next_rec_note {
+                    self.settings_ui.record_status_note = next_rec_note;
+                    self.settings_dirty = true;
+                }
+
+                if self.config.record_auto_audio {
                     if cmd == Some("start") && !is_rec {
                         if self
                             .system
@@ -768,9 +837,14 @@ impl HudRuntime {
                     if phase == "trial_spawn" && self.config.show_map && self.config.map_auto_detect
                     {
                         self.ocr_probe_deadlines = vec![now + 0.7, now + 1.8, now + 3.0];
+                        self.settings_ui.map_status_note =
+                            "Trial spawned — scanning bottom-left map banner…".to_string();
+                        self.settings_dirty = true;
                     } else if phase == "lobby_return" && self.config.show_map {
                         self.map_state.on_lobby_return();
                         self.clip_map_name = None;
+                        self.settings_ui.map_status_note =
+                            "Returned to lobby — map cleared".to_string();
                         self.dirty_overlays.insert(OverlayKind::Map);
                         self.settings_dirty = true;
                     }
@@ -787,6 +861,10 @@ impl HudRuntime {
                     self.settings_ui.map_status_note =
                         format!("Detected: {map_name} ({realm_name})");
                     self.dirty_overlays.insert(OverlayKind::Map);
+                    self.settings_dirty = true;
+                } else if self.ocr_probe_deadlines.is_empty() {
+                    self.settings_ui.map_status_note =
+                        "OCR scanned — no map banner visible".to_string();
                     self.settings_dirty = true;
                 }
             }
@@ -862,6 +940,18 @@ impl HudRuntime {
         }
 
         if text_focused {
+            return;
+        }
+
+        // 1b. Universal Quit HUD hotkey (default F10) — stops any active recording cleanly
+        if !self.config.quit_hotkey.is_empty()
+            && key == self.config.quit_hotkey
+            && Self::edge_trigger_hotkey(&mut self.quit_hk_sources, pressed, source, oneshot)
+        {
+            if self.system.is_recording() {
+                let _ = self.system.stop_recording(self.config.record_min_seconds);
+            }
+            self.quit_requested = true;
             return;
         }
 
@@ -1191,14 +1281,14 @@ impl HudRuntime {
             SettingsAction::ConfigChanged(field) => {
                 self.save_config_now();
                 if field == "output" || field == "reset" {
-                    self.monitors = {
+                    if let Some(ref wl_mons) = self.compositor_monitors {
+                        self.monitors = wl_mons.clone();
+                    } else {
                         let m = self.system.detect_monitors();
-                        if m.is_empty() {
-                            self.monitors.clone()
-                        } else {
-                            m
+                        if !m.is_empty() {
+                            self.monitors = m;
                         }
-                    };
+                    }
                     self.last_dbd_monitor = self.system.dbd_monitor_name();
                     self.last_active_output = self.system.active_monitor_name();
                     self.active_monitor = pick_monitor(
@@ -1345,6 +1435,9 @@ impl HudRuntime {
                 self.settings_dirty = true;
             }
             SettingsAction::QuitApp => {
+                if self.system.is_recording() {
+                    let _ = self.system.stop_recording(self.config.record_min_seconds);
+                }
                 self.quit_requested = true;
             }
         }

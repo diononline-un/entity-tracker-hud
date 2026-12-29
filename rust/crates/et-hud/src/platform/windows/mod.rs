@@ -58,7 +58,11 @@ pub fn run_windows(args: &CliArgs) -> Result<(), String> {
 
     if !args.demo {
         input::spawn_xinput_poller(tx.clone(), Arc::clone(&stop));
-        system::spawn_wasapi_audio_monitor(tx.clone(), Arc::clone(&stop));
+        system::spawn_wasapi_audio_monitor(
+            Arc::clone(&sys) as Arc<dyn crate::platform::PlatformSystem>,
+            tx.clone(),
+            Arc::clone(&stop),
+        );
         system::spawn_monitor_watcher(
             Arc::clone(&sys) as Arc<dyn crate::platform::PlatformSystem>,
             tx,

@@ -25,7 +25,7 @@ pub fn render_chase_overlay(
     c.draw_glass_panel(
         (layout.card_width * inv) as f32,
         (layout.card_height * inv) as f32,
-        config.panel_alpha as f32,
+        config.effective_alpha("chase") as f32,
     );
 
     // Timer box
@@ -167,7 +167,7 @@ pub fn render_record_overlay(
     c.draw_glass_panel(
         (layout.card_width * inv) as f32,
         (layout.card_height * inv) as f32,
-        config.panel_alpha as f32,
+        config.effective_alpha("record") as f32,
     );
 
     let pr = layout.pill_rect.scaled(inv);

@@ -15,7 +15,7 @@ use et_core::history::{
     HistoryCell, HistorySnapshot,
 };
 use et_core::layout::{
-    build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
+    build_chase_layout, build_gamepad_layout, build_history_layout, build_kbm_layout, build_layout,
     build_map_layout, build_record_layout, build_stats_layout, InputLayout,
 };
 use et_core::map_callout::{
@@ -456,6 +456,26 @@ pub fn run_render_previews(out_dir: &Path) -> Result<BTreeMap<String, (u32, u32)
     render_input_overlay(&mut pm, &mut text, &snap, &cfg, &kbm_lay, &anim);
     save("input_kbm", &pm, &mut sizes)?;
 
+    // 1b. Slim v2.2 Input KBM (compass-only mouse, no LMB/RMB blocks by default)
+    let mut slim_cfg = cfg.clone();
+    slim_cfg.show_mouse_buttons = false;
+    slim_cfg.show_scroll = false;
+    let kbm_slim_lay = InputLayout::Kbm(build_kbm_layout(
+        1.0,
+        slim_cfg.show_numbers,
+        slim_cfg.show_mouse,
+        slim_cfg.show_mouse_buttons,
+        false,
+        false,
+        slim_cfg.show_scroll,
+        slim_cfg.show_extra_keys,
+    ));
+    let mut anim_slim = InputAnimator::new();
+    anim_slim.tick(0.25, &snap, &slim_cfg, &kbm_slim_lay);
+    let mut pm = new_pixmap(kbm_slim_lay.window_width(), kbm_slim_lay.window_height());
+    render_input_overlay(&mut pm, &mut text, &snap, &slim_cfg, &kbm_slim_lay, &anim_slim);
+    save("input_kbm_slim", &pm, &mut sizes)?;
+
     // 2. Input Xbox
     let mut xbox_cfg = cfg.clone();
     xbox_cfg.input_mode = "xbox".to_string();
@@ -639,6 +659,17 @@ pub fn run_render_previews(out_dir: &Path) -> Result<BTreeMap<String, (u32, u32)
         Some("67% ESC · 12G"),
     );
     save("map_single_api_stats", &pm, &mut sizes)?;
+
+    let mut cfg_zen = cfg.clone();
+    cfg_zen.map_display_mode = "zen".to_string();
+    let zen_lay = build_map_layout("active", 1, false, 1.0, 5, "zen");
+    let mut pm = new_pixmap(zen_lay.window_width, zen_lay.window_height);
+    render_map_callout_overlay(&mut pm, &mut text, &map_api_st.snapshot(1.0), &cfg_zen, &zen_lay);
+    save("map_zen", &pm, &mut sizes)?;
+
+    ui.active_tab = SettingsTab::Maps;
+    let pm = render_settings_pixmap(&mut ui, &mut text, &cfg_zen, Some(&catalog), Some(&map_st));
+    save("settings_callouts", &pm, &mut sizes)?;
 
     ui.active_tab = SettingsTab::Input;
     let mut cfg_mw = cfg.clone();

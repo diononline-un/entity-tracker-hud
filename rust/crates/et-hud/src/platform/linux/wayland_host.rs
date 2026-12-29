@@ -38,7 +38,7 @@ use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_s
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use crate::platform::linux::system::read_linux_clipboard_text;
-use crate::platform::{OverlayFrame, OverlayKind, PlatformEvent};
+use crate::platform::{MonitorInfo, OverlayFrame, OverlayKind, PlatformEvent};
 use crate::runtime::HudRuntime;
 
 struct WlOverlaySlot {
@@ -144,6 +144,55 @@ fn decode_evdev_key_to_uikey(key: u32, shift: bool) -> Option<UiKey> {
 }
 
 impl WaylandApp {
+    /// Extract compositor-native logical monitor geometry directly from Wayland `wl_output` /
+    /// `zxdg_output_v1` — immune to Hyprland/Sway/KDE fractional scaling and portrait transform drift.
+    fn wayland_monitors(&self) -> Vec<MonitorInfo> {
+        let mut out = Vec::new();
+        for wl_out in self.output_state.outputs() {
+            let Some(info) = self.output_state.info(&wl_out) else {
+                continue;
+            };
+            let name = info.name.clone().unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let (x, y) = info.logical_position.unwrap_or((0, 0));
+            let (w, h) = if let Some((lw, lh)) = info.logical_size {
+                (lw, lh)
+            } else if let Some(mode) = info.modes.iter().find(|m| m.current).or_else(|| info.modes.first()) {
+                let sf = info.scale_factor.max(1);
+                let mut mw = (mode.dimensions.0 + sf / 2) / sf;
+                let mut mh = (mode.dimensions.1 + sf / 2) / sf;
+                if matches!(
+                    info.transform,
+                    wl_output::Transform::_90
+                        | wl_output::Transform::_270
+                        | wl_output::Transform::Flipped90
+                        | wl_output::Transform::Flipped270
+                ) {
+                    std::mem::swap(&mut mw, &mut mh);
+                }
+                (mw, mh)
+            } else {
+                continue;
+            };
+            if w > 0 && h > 0 {
+                out.push(MonitorInfo {
+                    name,
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    is_primary: x == 0 && y == 0,
+                });
+            }
+        }
+        if !out.is_empty() && !out.iter().any(|m| m.is_primary) {
+            out[0].is_primary = true;
+        }
+        out
+    }
+
     fn find_wl_output(&self, output_name: &str) -> Option<wl_output::WlOutput> {
         if output_name.is_empty() {
             return None;
@@ -258,8 +307,17 @@ impl WaylandApp {
 
         let w = frame.width.max(1);
         let h = frame.height.max(1);
-        let lx = frame.local_x.max(0);
-        let ly = frame.local_y.max(0);
+        let (lx, ly) = if let Some(out) = self.find_wl_output(&frame.output_name) {
+            if let Some((ow, oh)) = self.output_state.info(&out).and_then(|i| i.logical_size) {
+                let max_x = (ow - w as i32).max(0);
+                let max_y = (oh - h as i32).max(0);
+                (frame.local_x.clamp(0, max_x), frame.local_y.clamp(0, max_y))
+            } else {
+                (frame.local_x.max(0), frame.local_y.max(0))
+            }
+        } else {
+            (frame.local_x.max(0), frame.local_y.max(0))
+        };
 
         let needs_recreate = match self.overlays.get(&frame.kind) {
             None => true,
@@ -712,9 +770,14 @@ pub fn run_wayland_loop(
     // Layer::Overlay Settings is ALWAYS on top of fullscreen apps & never buried behind windows
     runtime.settings_always_on_top = true;
 
-    // Two roundtrips ensure wl_output names (DP-1, DP-2, HDMI-A-1) are populated before first layer surface
+    // Two roundtrips ensure wl_output names & xdg-output logical sizes are populated before first layer surface
     let _ = event_queue.roundtrip(&mut app);
     let _ = event_queue.roundtrip(&mut app);
+    let initial_wl_mons = app.wayland_monitors();
+    if !initial_wl_mons.is_empty() {
+        runtime.apply_compositor_monitors(initial_wl_mons);
+    }
+    app.outputs_changed = false;
 
     let mut last_settings_bgra: Option<(u32, u32, Vec<u8>)> = None;
     let mut settings_needs_blit = false;
@@ -736,6 +799,10 @@ pub fn run_wayland_loop(
 
         if app.outputs_changed {
             app.outputs_changed = false;
+            let wl_mons = app.wayland_monitors();
+            if !wl_mons.is_empty() {
+                runtime.apply_compositor_monitors(wl_mons);
+            }
             runtime.mark_all_dirty();
         }
 

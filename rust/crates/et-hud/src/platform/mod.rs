@@ -181,6 +181,10 @@ pub trait PlatformSystem: Send + Sync {
     ) -> Result<String, String>;
     fn stop_recording(&self, min_seconds: i32) -> Result<String, String>;
     fn is_recording(&self) -> bool;
+    /// Human-readable active recording backend label shown in Settings -> Recording.
+    fn recorder_backend_label(&self) -> String {
+        "Recording".to_string()
+    }
     /// True when an external upload queue / post-save hook owns finalized clips (e.g. personal GDrive rclone service).
     fn has_external_post_save_hook(&self) -> bool {
         false
