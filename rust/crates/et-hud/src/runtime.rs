@@ -45,8 +45,10 @@ use et_render::input::{render_input_overlay, InputAnimator};
 use et_render::map_callout::render_map_callout_overlay_with_stats;
 use et_render::moonwalk::render_moonwalk_overlay;
 use et_render::new_pixmap;
-use et_render::settings_canvas::{item_origin, WINDOW_HEIGHT, WINDOW_WIDTH};
-use et_settings::events::SettingsAction;
+use et_render::settings_canvas::{
+    estimate_overlay_dims, item_origin, WINDOW_HEIGHT, WINDOW_WIDTH,
+};
+use et_settings::events::{SettingsAction, UiEvent};
 use et_settings::SettingsUi;
 use tiny_skia::Pixmap;
 
@@ -58,6 +60,10 @@ pub struct HudRuntime {
     pub config_path: PathBuf,
     pub demo_mode: bool,
     pub settings_visible: bool,
+    pub settings_focused: bool,
+    /// True on Wayland `Layer::Overlay` where Settings always renders above fullscreen apps.
+    pub settings_always_on_top: bool,
+    pub force_reopen_settings: bool,
     pub quit_requested: bool,
     pub start_window_drag_requested: bool,
     pub quit_after: Option<f64>,
@@ -65,6 +71,9 @@ pub struct HudRuntime {
     start_instant: Instant,
     last_tick_sec: f64,
     last_audio_sec: f64,
+    last_record_redraw: f64,
+    last_record_active: bool,
+    last_chase_redraw: f64,
     state: OverlayState,
     animator: InputAnimator,
     chase: ChaseState,
@@ -91,6 +100,8 @@ pub struct HudRuntime {
 
     monitors: Vec<MonitorInfo>,
     active_monitor: MonitorInfo,
+    last_dbd_monitor: Option<String>,
+    last_active_output: String,
     system: Arc<dyn PlatformSystem>,
     event_tx: Sender<PlatformEvent>,
 
@@ -98,6 +109,7 @@ pub struct HudRuntime {
     record_hk_sources: HashSet<String>,
     bookmark_hk_sources: HashSet<String>,
     map_mode_hk_sources: HashSet<String>,
+    callout_hk_sources: HashMap<String, HashSet<String>>,
     update_info: Option<UpdateInfo>,
     update_checked: bool,
     pending_restart: Option<UpdateApplyOutcome>,
@@ -162,11 +174,16 @@ impl HudRuntime {
             }
         };
         let active_name = system.active_monitor_name();
-        let active_monitor = pick_monitor(&monitors, &config.output, &active_name);
+        let dbd_mon = system.dbd_monitor_name();
+        let active_monitor = pick_monitor(&monitors, &config.output, dbd_mon.as_deref(), &active_name);
 
         let monitor_names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
         let mut settings_ui = SettingsUi::new(&config, monitor_names, system.is_linux());
-        settings_ui.monitor_size = (active_monitor.width, active_monitor.height);
+        settings_ui.set_active_monitor_info(
+            active_monitor.name.clone(),
+            active_monitor.width,
+            active_monitor.height,
+        );
 
         let (token, keyring_avail) = system.read_token();
         settings_ui.keyring_available = keyring_avail;
@@ -248,14 +265,8 @@ impl HudRuntime {
             dirty_overlays.insert(k);
         }
 
-        let mut last_dims = HashMap::new();
-        last_dims.insert("input", (240, 120));
-        last_dims.insert("history", (160, 56));
-        last_dims.insert("stats", (346, 152));
-        last_dims.insert("chase", (240, 62));
-        last_dims.insert("record", (180, 48));
-        last_dims.insert("map", (244, 276));
-        last_dims.insert("moonwalk", (280, 112));
+        let last_dims = estimate_overlay_dims(&config);
+        settings_ui.set_overlay_dims(last_dims.clone());
 
         let last_seen_match_id = insights_snap
             .latest_match
@@ -267,12 +278,18 @@ impl HudRuntime {
             config_path,
             demo_mode: args.demo,
             settings_visible: !args.no_settings,
+            settings_focused: false,
+            settings_always_on_top: false,
+            force_reopen_settings: false,
             quit_requested: false,
             start_window_drag_requested: false,
             quit_after: args.quit_after,
             start_instant: Instant::now(),
             last_tick_sec: 0.0,
             last_audio_sec: 0.0,
+            last_record_redraw: -10.0,
+            last_record_active: false,
+            last_chase_redraw: -10.0,
             state: OverlayState::default(),
             animator: InputAnimator::new(),
             chase,
@@ -298,12 +315,15 @@ impl HudRuntime {
             ocr_in_flight: false,
             monitors,
             active_monitor,
+            last_dbd_monitor: dbd_mon,
+            last_active_output: active_name,
             system,
             event_tx,
             settings_hk_sources: HashSet::new(),
             record_hk_sources: HashSet::new(),
             bookmark_hk_sources: HashSet::new(),
             map_mode_hk_sources: HashSet::new(),
+            callout_hk_sources: HashMap::new(),
             update_info: None,
             update_checked: false,
             pending_restart: None,
@@ -334,11 +354,46 @@ impl HudRuntime {
         }
     }
 
-    fn mark_all_dirty(&mut self) {
+    pub fn mark_all_dirty(&mut self) {
         for &k in OverlayKind::ALL {
             self.dirty_overlays.insert(k);
         }
         self.settings_dirty = true;
+    }
+
+    pub fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+    }
+
+    fn refresh_active_monitor(&mut self) {
+        let next = pick_monitor(
+            &self.monitors,
+            &self.config.output,
+            self.last_dbd_monitor.as_deref(),
+            &self.last_active_output,
+        );
+        if next != self.active_monitor {
+            self.active_monitor = next;
+            self.settings_ui.set_active_monitor_info(
+                self.active_monitor.name.clone(),
+                self.active_monitor.width,
+                self.active_monitor.height,
+            );
+            self.mark_all_dirty();
+        }
+    }
+
+    fn show_and_focus_settings(&mut self) {
+        let already_visible = self.settings_visible;
+        self.settings_visible = true;
+        self.settings_dirty = true;
+        if already_visible && !self.settings_focused {
+            self.force_reopen_settings = true;
+        }
+        if !self.update_checked && !self.demo_mode {
+            self.update_checked = true;
+            self.start_update_check(false);
+        }
     }
 
     fn current_input_layout(&self) -> InputLayout {
@@ -364,20 +419,34 @@ impl HudRuntime {
                 self.quit_requested = true;
             }
             PlatformEvent::ShowSettings => {
-                self.settings_visible = true;
-                self.settings_dirty = true;
-                if !self.update_checked && !self.demo_mode {
-                    self.update_checked = true;
-                    self.start_update_check(false);
+                self.show_and_focus_settings();
+            }
+            PlatformEvent::TrayActivate | PlatformEvent::ToggleSettings => {
+                if self.settings_visible && (self.settings_always_on_top || self.settings_focused) {
+                    self.settings_visible = false;
+                    self.settings_dirty = true;
+                } else {
+                    self.show_and_focus_settings();
                 }
             }
-            PlatformEvent::ToggleSettings => {
-                self.settings_visible = !self.settings_visible;
-                self.settings_dirty = true;
-                if self.settings_visible && !self.update_checked && !self.demo_mode {
-                    self.update_checked = true;
-                    self.start_update_check(false);
+            PlatformEvent::MonitorUpdate {
+                monitors,
+                dbd_monitor,
+                active_monitor,
+            } => {
+                if !monitors.is_empty() {
+                    let names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
+                    if self.settings_ui.monitor_names != names {
+                        self.settings_ui.monitor_names = names;
+                        self.settings_dirty = true;
+                    }
+                    self.monitors = monitors;
                 }
+                self.last_dbd_monitor = dbd_monitor;
+                if !active_monitor.is_empty() {
+                    self.last_active_output = active_monitor;
+                }
+                self.refresh_active_monitor();
             }
             PlatformEvent::TrayToggleOverlay(kind) => {
                 let field = match kind {
@@ -448,6 +517,16 @@ impl HudRuntime {
                 pressed,
                 source,
             } => {
+                if self.settings_visible && self.settings_ui.is_capturing_hotkey() {
+                    if pressed {
+                        let acts = self.settings_ui.capture_hotkey_token(&name, &mut self.config);
+                        self.settings_dirty = true;
+                        for act in acts {
+                            self.apply_settings_action(act, now);
+                        }
+                    }
+                    return;
+                }
                 let text_focused =
                     self.settings_visible && self.settings_ui.is_text_entry_focused();
                 if self.config.show_map && self.map_state.picker_open && pressed && !text_focused {
@@ -467,6 +546,10 @@ impl HudRuntime {
                     }
                 }
                 self.dirty_overlays.insert(OverlayKind::Input);
+                // Allow standard keys bound in Controls (e.g. A–Z, 0–9, SPACE, TAB, CAPS) to fire hotkeys
+                if !self.map_state.picker_open {
+                    self.handle_hotkey(&name, pressed, &source, false, now);
+                }
             }
             PlatformEvent::Modifier {
                 name,
@@ -487,12 +570,28 @@ impl HudRuntime {
                 pressed,
                 source,
             } => {
+                if self.settings_visible
+                    && self.settings_ui.is_capturing_hotkey()
+                    && matches!(name.as_str(), "M4" | "M5")
+                {
+                    if pressed {
+                        let acts = self.settings_ui.capture_hotkey_token(&name, &mut self.config);
+                        self.settings_dirty = true;
+                        for act in acts {
+                            self.apply_settings_action(act, now);
+                        }
+                    }
+                    return;
+                }
                 if pressed {
                     self.state.press_button(&name, &source);
                 } else {
                     self.state.release_button(&name, &source);
                 }
                 self.dirty_overlays.insert(OverlayKind::Input);
+                if matches!(name.as_str(), "M4" | "M5") {
+                    self.handle_hotkey(&name, pressed, &source, false, now);
+                }
             }
             PlatformEvent::MouseMotion { dx, dy } => {
                 self.state.add_motion(dx, dy);
@@ -566,22 +665,53 @@ impl HudRuntime {
                 pressed,
                 source,
             } => {
-                self.handle_hotkey(&key, pressed, &source, now);
+                if self.settings_visible && self.settings_ui.is_capturing_hotkey() {
+                    if pressed {
+                        let acts = self.settings_ui.capture_hotkey_token(&key, &mut self.config);
+                        self.settings_dirty = true;
+                        for act in acts {
+                            self.apply_settings_action(act, now);
+                        }
+                    }
+                    return;
+                }
+                self.handle_hotkey(&key, pressed, &source, false, now);
             }
             PlatformEvent::Numpad { key } => {
+                if self.settings_visible && self.settings_ui.is_capturing_hotkey() {
+                    let acts = self.settings_ui.capture_hotkey_token(&key, &mut self.config);
+                    self.settings_dirty = true;
+                    for act in acts {
+                        self.apply_settings_action(act, now);
+                    }
+                    return;
+                }
                 let text_focused =
                     self.settings_visible && self.settings_ui.is_text_entry_focused();
-                if self.config.show_map && !text_focused {
-                    if let Some(act) = self.map_state.handle_numpad(&key, now) {
-                        if act == "rescan" {
-                            self.trigger_ocr_now();
+                if text_focused {
+                    return;
+                }
+                // While the type-to-filter picker is open, KP1..KP5 pick items & KPENTER confirms
+                if self.config.show_map && self.map_state.picker_open {
+                    if matches!(key.as_str(), "KP1" | "KP2" | "KP3" | "KP4" | "KP5" | "KPENTER") {
+                        if self.map_state.handle_numpad(&key, now).is_some() {
+                            self.dirty_overlays.insert(OverlayKind::Map);
+                            self.settings_dirty = true;
+                            return;
                         }
-                        self.dirty_overlays.insert(OverlayKind::Map);
-                        self.settings_dirty = true;
                     }
                 }
+                self.handle_hotkey(&key, true, "numpad", true, now);
             }
             PlatformEvent::PickerKey { key } => {
+                if self.settings_visible && self.settings_ui.is_capturing_hotkey() {
+                    let acts = self.settings_ui.capture_hotkey_token(&key, &mut self.config);
+                    self.settings_dirty = true;
+                    for act in acts {
+                        self.apply_settings_action(act, now);
+                    }
+                    return;
+                }
                 let text_focused =
                     self.settings_visible && self.settings_ui.is_text_entry_focused();
                 if self.config.show_map && self.map_state.picker_open && !text_focused {
@@ -589,6 +719,8 @@ impl HudRuntime {
                         self.dirty_overlays.insert(OverlayKind::Map);
                         self.settings_dirty = true;
                     }
+                } else if !text_focused {
+                    self.handle_hotkey(&key, true, "picker", true, now);
                 }
             }
             PlatformEvent::AudioSample {
@@ -690,23 +822,40 @@ impl HudRuntime {
         }
     }
 
-    fn handle_hotkey(&mut self, key: &str, pressed: bool, source: &str, now: f64) {
+    fn edge_trigger_hotkey(
+        sources: &mut HashSet<String>,
+        pressed: bool,
+        source: &str,
+        oneshot: bool,
+    ) -> bool {
+        if oneshot {
+            return pressed;
+        }
+        let was = !sources.is_empty();
+        if pressed {
+            sources.insert(source.to_string());
+        } else {
+            sources.remove(source);
+        }
+        pressed && !was
+    }
+
+    fn handle_hotkey(&mut self, key: &str, pressed: bool, source: &str, oneshot: bool, now: f64) {
+        if key.is_empty() {
+            return;
+        }
         let text_focused = self.settings_visible && self.settings_ui.is_text_entry_focused();
 
         // 1. Universal Settings toggle hotkey (default F8)
-        if key == self.config.settings_hotkey {
-            let was = !self.settings_hk_sources.is_empty();
-            if pressed {
-                self.settings_hk_sources.insert(source.to_string());
-            } else {
-                self.settings_hk_sources.remove(source);
-            }
-            if pressed && !was && !text_focused {
-                self.settings_visible = !self.settings_visible;
-                self.settings_dirty = true;
-                if self.settings_visible && !self.update_checked && !self.demo_mode {
-                    self.update_checked = true;
-                    self.start_update_check(false);
+        if !self.config.settings_hotkey.is_empty() && key == self.config.settings_hotkey {
+            if Self::edge_trigger_hotkey(&mut self.settings_hk_sources, pressed, source, oneshot)
+                && !text_focused
+            {
+                if self.settings_visible && (self.settings_always_on_top || self.settings_focused) {
+                    self.settings_visible = false;
+                    self.settings_dirty = true;
+                } else {
+                    self.show_and_focus_settings();
                 }
             }
             return;
@@ -716,9 +865,13 @@ impl HudRuntime {
             return;
         }
 
-        // 2. Chase Stopwatch hotkeys (F1/F2/F3)
+        // 2. Chase Stopwatch hotkeys (F1/F2/F3 or user-configured Controls)
         if self.config.show_chase
-            && self
+            && (key == self.config.chase_toggle_key
+                || key == self.config.chase_cancel_key
+                || key == self.config.chase_reset_key)
+        {
+            if self
                 .chase
                 .handle_hotkey(
                     key,
@@ -730,85 +883,121 @@ impl HudRuntime {
                     now,
                 )
                 .is_some()
-        {
-            self.dirty_overlays.insert(OverlayKind::Chase);
+            {
+                self.dirty_overlays.insert(OverlayKind::Chase);
+            }
+            if oneshot {
+                let _ = self.chase.handle_hotkey(
+                    key,
+                    false,
+                    source,
+                    &self.config.chase_toggle_key,
+                    &self.config.chase_cancel_key,
+                    &self.config.chase_reset_key,
+                    now,
+                );
+            }
         }
 
-        // 3. Manual Recorder toggle hotkey (F4)
-        if self.config.show_recording && key == self.config.record_toggle_key {
-            let was = !self.record_hk_sources.is_empty();
-            if pressed {
-                self.record_hk_sources.insert(source.to_string());
-            } else {
-                self.record_hk_sources.remove(source);
-            }
-            if pressed && !was {
-                if self.system.is_recording() {
-                    let note = self
-                        .system
-                        .stop_recording(self.config.record_min_seconds)
-                        .unwrap_or_default();
-                    self.record_state.mark_stopped(now, &note);
-                    self.on_recording_stopped(now);
-                    self.record_engine.on_manual_toggle(false);
-                } else if self
+        // 3. Manual Recorder toggle hotkey (F4 or user-configured)
+        if self.config.show_recording
+            && !self.config.record_toggle_key.is_empty()
+            && key == self.config.record_toggle_key
+            && Self::edge_trigger_hotkey(&mut self.record_hk_sources, pressed, source, oneshot)
+        {
+            if self.system.is_recording() {
+                let note = self
                     .system
-                    .start_recording(
-                        self.config.record_min_seconds,
-                        &self.active_monitor.name,
-                        &self.config.record_mic,
-                    )
-                    .is_ok()
-                {
-                    self.record_state.mark_started(now);
-                    self.on_recording_started(now);
-                    self.record_engine.on_manual_toggle(true);
-                }
-                self.dirty_overlays.insert(OverlayKind::Record);
+                    .stop_recording(self.config.record_min_seconds)
+                    .unwrap_or_default();
+                self.record_state.mark_stopped(now, &note);
+                self.on_recording_stopped(now);
+                self.record_engine.on_manual_toggle(false);
+            } else if self
+                .system
+                .start_recording(
+                    self.config.record_min_seconds,
+                    &self.active_monitor.name,
+                    &self.config.record_mic,
+                )
+                .is_ok()
+            {
+                self.record_state.mark_started(now);
+                self.on_recording_started(now);
+                self.record_engine.on_manual_toggle(true);
             }
+            self.dirty_overlays.insert(OverlayKind::Record);
         }
 
         // 4. Highlight Bookmark hotkey (default F7)
-        if key == self.config.highlight_bookmark_key {
-            let was = !self.bookmark_hk_sources.is_empty();
-            if pressed {
-                self.bookmark_hk_sources.insert(source.to_string());
-            } else {
-                self.bookmark_hk_sources.remove(source);
-            }
-            if pressed && !was {
-                self.stamp_highlight_bookmark(now);
-            }
-        }
-
-        // 5. Map Picker hotkey (F5)
-        if self.config.show_map
-            && self
-                .map_state
-                .handle_hotkey(key, pressed, source, &self.config.map_picker_key, now)
-                .is_some()
+        if !self.config.highlight_bookmark_key.is_empty()
+            && key == self.config.highlight_bookmark_key
+            && Self::edge_trigger_hotkey(&mut self.bookmark_hk_sources, pressed, source, oneshot)
         {
-            self.dirty_overlays.insert(OverlayKind::Map);
+            self.stamp_highlight_bookmark(now);
         }
 
-        // 6. Map Display Mode cycle hotkey (F6)
-        if self.config.show_map && key == self.config.map_mode_cycle_key {
-            let was = !self.map_mode_hk_sources.is_empty();
-            if pressed {
-                self.map_mode_hk_sources.insert(source.to_string());
-            } else {
-                self.map_mode_hk_sources.remove(source);
+        // 5. Map Display Mode cycle hotkey (default F6)
+        if self.config.show_map
+            && !self.config.map_mode_cycle_key.is_empty()
+            && key == self.config.map_mode_cycle_key
+            && Self::edge_trigger_hotkey(&mut self.map_mode_hk_sources, pressed, source, oneshot)
+        {
+            let idx = MAP_DISPLAY_MODES
+                .iter()
+                .position(|&m| m == self.config.map_display_mode)
+                .unwrap_or(0);
+            let next = MAP_DISPLAY_MODES[(idx + 1) % MAP_DISPLAY_MODES.len()];
+            self.config.map_display_mode = next.to_string();
+            self.save_config_now();
+            self.last_dims = estimate_overlay_dims(&self.config);
+            self.settings_ui.set_overlay_dims(self.last_dims.clone());
+            self.dirty_overlays.insert(OverlayKind::Map);
+            self.settings_dirty = true;
+        }
+
+        // 6. All configurable Callout map controls (Picker, Flip, Hide, Rescan, Idle, Realm/Map/Variant)
+        if self.config.show_map {
+            let map_bindings: [(&str, &str); 11] = [
+                ("picker", self.config.map_picker_key.as_str()),
+                ("picker", self.config.map_picker_alt_key.as_str()),
+                ("flip", self.config.map_flip_key.as_str()),
+                ("hide", self.config.map_hide_key.as_str()),
+                ("rescan", self.config.map_rescan_key.as_str()),
+                ("idle", self.config.map_idle_key.as_str()),
+                ("prev_realm", self.config.map_prev_realm_key.as_str()),
+                ("next_realm", self.config.map_next_realm_key.as_str()),
+                ("prev_map", self.config.map_prev_map_key.as_str()),
+                ("next_map", self.config.map_next_map_key.as_str()),
+                ("prev_variant", self.config.map_prev_variant_key.as_str()),
+            ];
+            let mut matched_action: Option<&'static str> = None;
+            for (act, bound) in map_bindings {
+                if !bound.is_empty() && key == bound {
+                    matched_action = Some(act);
+                    break;
+                }
             }
-            if pressed && !was {
-                let idx = MAP_DISPLAY_MODES
-                    .iter()
-                    .position(|&m| m == self.config.map_display_mode)
-                    .unwrap_or(0);
-                let next = MAP_DISPLAY_MODES[(idx + 1) % MAP_DISPLAY_MODES.len()];
-                self.config.map_display_mode = next.to_string();
-                self.save_config_now();
-                self.dirty_overlays.insert(OverlayKind::Map);
-                self.settings_dirty = true;
+            if matched_action.is_none()
+                && !self.config.map_next_variant_key.is_empty()
+                && key == self.config.map_next_variant_key
+            {
+                matched_action = Some("next_variant");
+            }
+            if let Some(action) = matched_action {
+                let entry = self
+                    .callout_hk_sources
+                    .entry(action.to_string())
+                    .or_default();
+                if Self::edge_trigger_hotkey(entry, pressed, source, oneshot) {
+                    if let Some(res) = self.map_state.trigger_action(action, now) {
+                        if res == "rescan" {
+                            self.trigger_ocr_now();
+                        }
+                        self.dirty_overlays.insert(OverlayKind::Map);
+                        self.settings_dirty = true;
+                    }
+                }
             }
         }
     }
@@ -983,17 +1172,49 @@ impl HudRuntime {
         self.dirty_overlays.insert(OverlayKind::Record);
     }
 
-    fn apply_settings_action(&mut self, action: SettingsAction, _now: f64) {
+    fn apply_settings_action(&mut self, action: SettingsAction, now: f64) {
         match action {
+            SettingsAction::RequestPaste => {
+                if let Some(text) = self.system.read_clipboard_text() {
+                    let follow = self.settings_ui.handle_event(
+                        UiEvent::Paste(text),
+                        &mut self.config,
+                        Some(&self.catalog),
+                        Some(&mut self.map_state),
+                    );
+                    self.settings_dirty = true;
+                    for act in follow {
+                        self.apply_settings_action(act, now);
+                    }
+                }
+            }
             SettingsAction::ConfigChanged(field) => {
                 self.save_config_now();
                 if field == "output" || field == "reset" {
-                    let active_name = self.system.active_monitor_name();
-                    self.active_monitor =
-                        pick_monitor(&self.monitors, &self.config.output, &active_name);
-                    self.settings_ui.monitor_size =
-                        (self.active_monitor.width, self.active_monitor.height);
+                    self.monitors = {
+                        let m = self.system.detect_monitors();
+                        if m.is_empty() {
+                            self.monitors.clone()
+                        } else {
+                            m
+                        }
+                    };
+                    self.last_dbd_monitor = self.system.dbd_monitor_name();
+                    self.last_active_output = self.system.active_monitor_name();
+                    self.active_monitor = pick_monitor(
+                        &self.monitors,
+                        &self.config.output,
+                        self.last_dbd_monitor.as_deref(),
+                        &self.last_active_output,
+                    );
+                    self.settings_ui.set_active_monitor_info(
+                        self.active_monitor.name.clone(),
+                        self.active_monitor.width,
+                        self.active_monitor.height,
+                    );
                 }
+                self.last_dims = estimate_overlay_dims(&self.config);
+                self.settings_ui.set_overlay_dims(self.last_dims.clone());
                 if field == "map_custom_variants" || field == "reset" {
                     self.map_state
                         .set_include_custom_variants(self.config.map_custom_variants);
@@ -1213,28 +1434,46 @@ impl HudRuntime {
         self.state.update(dt);
         let snap = self.state.snapshot();
         let input_layout = self.current_input_layout();
-        self.animator.tick(dt as f32, &snap, &self.config, &input_layout);
-        if self.config.show_input {
+        let input_anim_changed =
+            self.animator.tick(dt as f32, &snap, &self.config, &input_layout);
+        if self.config.show_input && input_anim_changed {
             self.dirty_overlays.insert(OverlayKind::Input);
         }
 
-        // Active chase / recorder / moonwalk timers animate continuously
+        // Active chase / recorder / moonwalk timers animate only when active (near-0% idle CPU!)
         if self.config.show_chase && self.chase.snapshot(now).running {
-            self.dirty_overlays.insert(OverlayKind::Chase);
+            if now - self.last_chase_redraw >= 0.05 {
+                self.last_chase_redraw = now;
+                self.dirty_overlays.insert(OverlayKind::Chase);
+            }
         }
         if self.config.show_recording {
             if now - self.last_upload_scan >= 3.0 {
                 self.last_upload_scan = now;
                 let dir = default_dbd_video_dir().join("queue");
-                self.record_state.queued_uploads = count_queued_uploads(&dir);
+                let new_q = count_queued_uploads(&dir);
+                if new_q != self.record_state.queued_uploads {
+                    self.record_state.queued_uploads = new_q;
+                    self.dirty_overlays.insert(OverlayKind::Record);
+                }
             }
-            self.dirty_overlays.insert(OverlayKind::Record);
+            let r_snap = self.record_state.snapshot(
+                now,
+                self.config.record_warn_minutes,
+                self.config.record_idle_remind_sec,
+                self.config.record_auto_audio,
+            );
+            let rec_animating = r_snap.running || r_snap.idle_pulsing || !r_snap.status.is_empty();
+            if rec_animating && (now - self.last_record_redraw >= 0.12) {
+                self.last_record_redraw = now;
+                self.dirty_overlays.insert(OverlayKind::Record);
+            } else if !rec_animating && self.last_record_active {
+                self.dirty_overlays.insert(OverlayKind::Record);
+            }
+            self.last_record_active = rec_animating;
         }
         if self.config.show_moonwalk {
-            if self.demo_mode {
-                // Keep demo preview crisp without drifting into overhold
-                self.dirty_overlays.insert(OverlayKind::Moonwalk);
-            } else if self.moonwalk.tick(now) {
+            if !self.demo_mode && self.moonwalk.tick(now) {
                 self.dirty_overlays.insert(OverlayKind::Moonwalk);
             }
         }
@@ -1306,6 +1545,9 @@ impl HudRuntime {
                     visible: false,
                     x: mon.x,
                     y: mon.y,
+                    local_x: 0,
+                    local_y: 0,
+                    output_name: mon.name.clone(),
                     width: 1,
                     height: 1,
                     bgra: Vec::new(),
@@ -1323,6 +1565,9 @@ impl HudRuntime {
                     visible: true,
                     x: mon.x + ox,
                     y: mon.y + oy,
+                    local_x: ox,
+                    local_y: oy,
+                    output_name: mon.name.clone(),
                     width: dw as u32,
                     height: dh as u32,
                     bgra: Vec::new(),
@@ -1467,6 +1712,9 @@ impl HudRuntime {
                 visible: true,
                 x: mon.x + ox,
                 y: mon.y + oy,
+                local_x: ox,
+                local_y: oy,
+                output_name: mon.name.clone(),
                 width: w,
                 height: h,
                 bgra: pixmap_to_bgra_premul(&pm),
@@ -1508,10 +1756,22 @@ impl Drop for HudRuntime {
     }
 }
 
-fn pick_monitor(monitors: &[MonitorInfo], preferred: &str, active_name: &str) -> MonitorInfo {
+fn pick_monitor(
+    monitors: &[MonitorInfo],
+    preferred: &str,
+    dbd_monitor: Option<&str>,
+    active_name: &str,
+) -> MonitorInfo {
     if !preferred.is_empty() {
         if let Some(m) = monitors.iter().find(|m| m.name == preferred) {
             return m.clone();
+        }
+    }
+    if let Some(dbd) = dbd_monitor {
+        if !dbd.is_empty() {
+            if let Some(m) = monitors.iter().find(|m| m.name == dbd) {
+                return m.clone();
+            }
         }
     }
     if !active_name.is_empty() {

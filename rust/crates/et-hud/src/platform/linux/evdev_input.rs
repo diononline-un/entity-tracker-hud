@@ -439,7 +439,7 @@ fn decode_evdev_event(
                 });
             }
 
-            // Picker control keys
+            // Picker control keys + extra bindable navigation/numpad-op/punctuation hotkeys
             if let Some(pk) = match key {
                 Key::KEY_BACKSPACE => Some("BACKSPACE"),
                 Key::KEY_ENTER => Some("ENTER"),
@@ -448,6 +448,47 @@ fn decode_evdev_event(
             } {
                 return (value == 1).then(|| PlatformEvent::PickerKey {
                     key: pk.to_string(),
+                });
+            }
+
+            if let Some(extra) = match key {
+                Key::KEY_INSERT => Some("INSERT"),
+                Key::KEY_DELETE => Some("DELETE"),
+                Key::KEY_HOME => Some("HOME"),
+                Key::KEY_END => Some("END"),
+                Key::KEY_PAGEUP => Some("PGUP"),
+                Key::KEY_PAGEDOWN => Some("PGDN"),
+                Key::KEY_UP => Some("UP"),
+                Key::KEY_DOWN => Some("DOWN"),
+                Key::KEY_LEFT => Some("LEFT"),
+                Key::KEY_RIGHT => Some("RIGHT"),
+                Key::KEY_KPPLUS => Some("KPPLUS"),
+                Key::KEY_KPMINUS => Some("KPMINUS"),
+                Key::KEY_KPASTERISK => Some("KPMULT"),
+                Key::KEY_KPSLASH => Some("KPDIV"),
+                Key::KEY_PAUSE => Some("PAUSE"),
+                Key::KEY_SCROLLLOCK => Some("SCROLLLOCK"),
+                Key::KEY_SYSRQ => Some("PRINT"),
+                Key::KEY_MINUS => Some("-"),
+                Key::KEY_EQUAL => Some("="),
+                Key::KEY_LEFTBRACE => Some("["),
+                Key::KEY_RIGHTBRACE => Some("]"),
+                Key::KEY_SEMICOLON => Some(";"),
+                Key::KEY_APOSTROPHE => Some("'"),
+                Key::KEY_COMMA => Some(","),
+                Key::KEY_DOT => Some("."),
+                Key::KEY_SLASH => Some("/"),
+                Key::KEY_BACKSLASH => Some("\\"),
+                Key::KEY_GRAVE => Some("`"),
+                _ => None,
+            } {
+                if value == 2 {
+                    return None;
+                }
+                return Some(PlatformEvent::Hotkey {
+                    key: extra.to_string(),
+                    pressed: value == 1,
+                    source: source.to_string(),
                 });
             }
 

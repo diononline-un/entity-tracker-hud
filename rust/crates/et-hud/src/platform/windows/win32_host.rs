@@ -26,26 +26,28 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, KillTimer,
-    LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HICON,
-    HTCAPTION, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetCursorPos, KillTimer, LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, HICON, HTCAPTION, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, IDC_ARROW,
+    IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, ULW_ALPHA, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INPUT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::platform::windows::input::{decode_wm_input, register_passive_raw_input};
+use crate::platform::windows::system::read_win32_clipboard_text;
 use crate::platform::{OverlayFrame, OverlayKind, PlatformEvent};
 use crate::runtime::HudRuntime;
 
@@ -236,7 +238,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_TRAY_ICON => {
             let sub = (lparam.0 & 0xFFFF) as u32;
             if sub == WM_LBUTTONUP {
-                PENDING_EVENTS.with(|q| q.borrow_mut().push(PlatformEvent::ToggleSettings));
+                PENDING_EVENTS.with(|q| q.borrow_mut().push(PlatformEvent::TrayActivate));
             } else if sub == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             }
@@ -246,7 +248,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
                 CMD_TRAY_SETTINGS => {
-                    PENDING_EVENTS.with(|q| q.borrow_mut().push(PlatformEvent::ToggleSettings));
+                    PENDING_EVENTS.with(|q| q.borrow_mut().push(PlatformEvent::ShowSettings));
                 }
                 CMD_TRAY_MOONWALK => {
                     PENDING_EVENTS.with(|q| {
@@ -327,6 +329,25 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            let mods = current_mods();
+            if (vk == b'V' as u16 && mods.ctrl) || (vk == VK_INSERT.0 && mods.shift) {
+                if let Some(text) = read_win32_clipboard_text() {
+                    PENDING_EVENTS.with(|q| {
+                        q.borrow_mut()
+                            .push(PlatformEvent::SettingsUi(UiEvent::Paste(text)));
+                    });
+                }
+                return LRESULT(0);
+            }
+            if vk == b'A' as u16 && mods.ctrl {
+                PENDING_EVENTS.with(|q| {
+                    q.borrow_mut().push(PlatformEvent::SettingsUi(UiEvent::KeyDown {
+                        key: UiKey::Char('a'),
+                        mods,
+                    }));
+                });
+                return LRESULT(0);
+            }
             let key = match vk {
                 v if v == VK_ESCAPE.0 => Some(UiKey::Escape),
                 v if v == VK_RETURN.0 => Some(UiKey::Enter),
@@ -342,7 +363,6 @@ unsafe extern "system" fn settings_wnd_proc(
                 _ => None,
             };
             if let Some(k) = key {
-                let mods = current_mods();
                 PENDING_EVENTS.with(|q| {
                     q.borrow_mut()
                         .push(PlatformEvent::SettingsUi(UiEvent::KeyDown { key: k, mods }));
@@ -351,15 +371,17 @@ unsafe extern "system" fn settings_wnd_proc(
             return LRESULT(0);
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if !ch.is_control() {
-                    let mods = current_mods();
-                    PENDING_EVENTS.with(|q| {
-                        q.borrow_mut().push(PlatformEvent::SettingsUi(UiEvent::KeyDown {
-                            key: UiKey::Char(ch),
-                            mods,
-                        }));
-                    });
+            let mods = current_mods();
+            if !mods.ctrl && !mods.alt {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        PENDING_EVENTS.with(|q| {
+                            q.borrow_mut().push(PlatformEvent::SettingsUi(UiEvent::KeyDown {
+                                key: UiKey::Char(ch),
+                                mods,
+                            }));
+                        });
+                    }
                 }
             }
             return LRESULT(0);
@@ -676,12 +698,40 @@ pub fn run_win32_loop(
             }
         }
 
+        if runtime.force_reopen_settings {
+            runtime.force_reopen_settings = false;
+            unsafe {
+                let _ = SetWindowPos(
+                    set_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = BringWindowToTop(set_hwnd);
+                let _ = SetForegroundWindow(set_hwnd);
+            }
+            settings_shown = true;
+        }
         if runtime.settings_visible != settings_shown {
             settings_shown = runtime.settings_visible;
             unsafe {
-                let _ = ShowWindow(set_hwnd, if settings_shown { SW_SHOW } else { SW_HIDE });
                 if settings_shown {
+                    let _ = SetWindowPos(
+                        set_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    let _ = BringWindowToTop(set_hwnd);
                     let _ = SetForegroundWindow(set_hwnd);
+                } else {
+                    let _ = ShowWindow(set_hwnd, SW_HIDE);
                 }
             }
         }

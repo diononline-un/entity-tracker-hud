@@ -189,9 +189,17 @@ fi
 
 # 4. Atomically install single binary into ~/.local/bin (preserves all user configs & upload hooks)
 mkdir -p "$BIN_DIR"
-if pgrep -x entity-tracker-hud >/dev/null 2>&1; then
-    log "Stopping running entity-tracker-hud instance before replacing binary..."
-    pkill -x entity-tracker-hud || true
+LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/entity-tracker-hud.lock"
+if [[ -f "$LOCK_FILE" ]]; then
+    OLD_PID="$(tr -dc '0-9' < "$LOCK_FILE" || true)"
+    if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+        log "Stopping running entity-tracker-hud instance (PID $OLD_PID) before replacing binary..."
+        kill -TERM "$OLD_PID" 2>/dev/null || true
+        sleep 0.4
+    fi
+fi
+if pgrep -x 'entity-tracker-' >/dev/null 2>&1; then
+    pkill -x 'entity-tracker-' || true
     sleep 0.3
 fi
 install -m 755 "$BUILT_BIN" "$BIN_PATH.new"

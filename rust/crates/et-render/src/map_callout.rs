@@ -120,7 +120,12 @@ fn draw_idle_pill(c: &mut Canvas<'_>, rect: Rect, config: &Config, map_alpha: f3
     );
     c.fill_rect(rx, ry, 2.0, rh, (ET_LEARN.0, ET_LEARN.1, ET_LEARN.2, 0.95));
     draw_hud_sigil(c, rx + 11.5, ry + rh / 2.0, 14.5, false);
-    let lbl = format!("CALLOUTS · Waiting · {}", config.map_picker_key);
+    let pk = et_core::config::format_hotkey_label(&config.map_picker_key);
+    let lbl = if config.map_picker_key.is_empty() {
+        "CALLOUTS · Waiting".to_string()
+    } else {
+        format!("CALLOUTS · Waiting · {pk}")
+    };
     c.draw_text(
         &lbl,
         rx + 22.0,

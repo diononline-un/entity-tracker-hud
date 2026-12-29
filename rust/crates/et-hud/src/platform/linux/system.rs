@@ -73,15 +73,58 @@ impl PlatformSystem for LinuxSystem {
         if !which("secret-tool") {
             return (String::new(), false);
         }
-        let out = Command::new("secret-tool")
-            .args(["lookup", "service", "entity-tracker-hud", "account", "api-token"])
-            .output();
-        match out {
-            Ok(res) if res.status.success() => {
-                (String::from_utf8_lossy(&res.stdout).trim().to_string(), true)
+        let lookup = |args: &[&str]| -> Option<String> {
+            let out = Command::new("secret-tool").args(args).output().ok()?;
+            if !out.status.success() {
+                return None;
             }
-            _ => (String::new(), true),
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let clean = raw
+                .strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+                .unwrap_or(&raw)
+                .trim()
+                .to_string();
+            (!clean.is_empty()).then_some(clean)
+        };
+
+        // 1. Canonical Rust v2 libsecret entry
+        if let Some(tok) = lookup(&[
+            "lookup",
+            "service",
+            "entity-tracker-hud",
+            "account",
+            "api-token",
+        ]) {
+            return (tok, true);
         }
+
+        // 2. Seamless migration from Python v0.6–v0.10 libsecret entries
+        let legacy_queries: &[&[&str]] = &[
+            &[
+                "lookup",
+                "xdg:schema",
+                "io.github.entitytracker.EntityTrackerHud",
+                "service",
+                "entity-tracker",
+            ],
+            &[
+                "lookup",
+                "xdg:schema",
+                "io.github.diononline.DbdInputOverlay",
+                "service",
+                "entity-tracker",
+            ],
+            &["lookup", "service", "entity-tracker"],
+        ];
+        for q in legacy_queries {
+            if let Some(tok) = lookup(q) {
+                // Mirror into Rust v2 entry non-destructively so future lookups are instant
+                let _ = self.save_token(&tok);
+                return (tok, true);
+            }
+        }
+        (String::new(), true)
     }
 
     fn save_token(&self, token: &str) -> (bool, String) {
@@ -131,9 +174,32 @@ impl PlatformSystem for LinuxSystem {
         if !which("secret-tool") {
             return (false, "secret-tool unavailable".to_string());
         }
-        let _ = Command::new("secret-tool")
-            .args(["clear", "service", "entity-tracker-hud", "account", "api-token"])
-            .status();
+        let queries: &[&[&str]] = &[
+            &[
+                "clear",
+                "service",
+                "entity-tracker-hud",
+                "account",
+                "api-token",
+            ],
+            &[
+                "clear",
+                "xdg:schema",
+                "io.github.entitytracker.EntityTrackerHud",
+                "service",
+                "entity-tracker",
+            ],
+            &[
+                "clear",
+                "xdg:schema",
+                "io.github.diononline.DbdInputOverlay",
+                "service",
+                "entity-tracker",
+            ],
+        ];
+        for q in queries {
+            let _ = Command::new("secret-tool").args(*q).status();
+        }
         (true, "Removed API token from system keyring".to_string())
     }
 
@@ -287,6 +353,88 @@ impl PlatformSystem for LinuxSystem {
             }
         }
         String::new()
+    }
+
+    fn dbd_monitor_name(&self) -> Option<String> {
+        // 1. niri: locate Dead by Daylight window -> workspace_id -> output name
+        if env::var_os("NIRI_SOCKET").is_some() && which("niri") {
+            let win_out = Command::new("niri").args(["msg", "-j", "windows"]).output().ok()?;
+            if win_out.status.success() {
+                if let Ok(windows) = serde_json::from_slice::<Vec<serde_json::Value>>(&win_out.stdout) {
+                    let dbd_ws_id = windows.iter().find_map(|w| {
+                        let a = w["app_id"].as_str().unwrap_or("");
+                        let t = w["title"].as_str().unwrap_or("");
+                        if matches_dbd(a) || matches_dbd(t) {
+                            w["workspace_id"].as_u64()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ws_id) = dbd_ws_id {
+                        if let Ok(ws_out) = Command::new("niri").args(["msg", "-j", "workspaces"]).output() {
+                            if ws_out.status.success() {
+                                if let Ok(workspaces) =
+                                    serde_json::from_slice::<Vec<serde_json::Value>>(&ws_out.stdout)
+                                {
+                                    for ws in workspaces {
+                                        if ws["id"].as_u64() == Some(ws_id) {
+                                            if let Some(out) = ws["output"].as_str() {
+                                                if !out.is_empty() {
+                                                    return Some(out.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hyprland: locate DBD client -> monitor id -> monitor name
+        if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl") {
+            let cli_out = Command::new("hyprctl").args(["clients", "-j"]).output().ok()?;
+            if cli_out.status.success() {
+                if let Ok(clients) = serde_json::from_slice::<Vec<serde_json::Value>>(&cli_out.stdout) {
+                    let mon_id = clients.iter().find_map(|c| {
+                        let cls = c["class"].as_str().unwrap_or("");
+                        let title = c["title"].as_str().unwrap_or("");
+                        if matches_dbd(cls) || matches_dbd(title) {
+                            c["monitor"].as_i64()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(mid) = mon_id {
+                        if let Ok(mon_out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
+                            if mon_out.status.success() {
+                                if let Ok(mons) =
+                                    serde_json::from_slice::<Vec<serde_json::Value>>(&mon_out.stdout)
+                                {
+                                    for m in mons {
+                                        if m["id"].as_i64() == Some(mid) {
+                                            if let Some(name) = m["name"].as_str() {
+                                                if !name.is_empty() {
+                                                    return Some(name.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    fn read_clipboard_text(&self) -> Option<String> {
+        read_linux_clipboard_text()
     }
 
     fn is_dbd_focused(&self) -> bool {
@@ -722,6 +870,87 @@ pub fn spawn_pipewire_audio_monitor(tx: Sender<PlatformEvent>, stop: Arc<AtomicB
             }
         })
         .ok();
+}
+
+pub fn read_linux_clipboard_text() -> Option<String> {
+    // 1. Wayland clipboard (`wl-paste`)
+    if env::var_os("WAYLAND_DISPLAY").is_some() && which("wl-paste") {
+        for args in [
+            &["--no-newline"][..],
+            &["--no-newline", "--type", "text/plain"][..],
+            &["--no-newline", "--primary"][..],
+        ] {
+            if let Ok(out) = Command::new("wl-paste").args(args).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    // 2. X11 / XWayland clipboard (`xclip` / `xsel`)
+    if env::var_os("DISPLAY").is_some() {
+        if which("xclip") {
+            if let Ok(out) = Command::new("xclip")
+                .args(["-o", "-selection", "clipboard"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        if which("xsel") {
+            if let Ok(out) = Command::new("xsel")
+                .args(["--clipboard", "--output"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Background monitor / Dead by Daylight window output watcher (polls every 1.5 s without stalling UI).
+pub fn spawn_monitor_watcher(
+    sys: Arc<dyn PlatformSystem>,
+    tx: Sender<PlatformEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = thread::Builder::new()
+        .name("et-monitor-watch".to_string())
+        .spawn(move || {
+            let mut last_state: Option<(Vec<MonitorInfo>, Option<String>, String)> = None;
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1500));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let monitors = sys.detect_monitors();
+                let dbd_monitor = sys.dbd_monitor_name();
+                let active_monitor = sys.active_monitor_name();
+                let cur = (monitors.clone(), dbd_monitor.clone(), active_monitor.clone());
+                if last_state.as_ref() != Some(&cur) {
+                    last_state = Some(cur);
+                    let _ = tx.send(PlatformEvent::MonitorUpdate {
+                        monitors,
+                        dbd_monitor,
+                        active_monitor,
+                    });
+                }
+            }
+        });
 }
 
 fn find_dbd_sink_input() -> Option<u32> {

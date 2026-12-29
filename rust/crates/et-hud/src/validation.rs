@@ -640,11 +640,15 @@ pub fn run_render_previews(out_dir: &Path) -> Result<BTreeMap<String, (u32, u32)
     );
     save("map_single_api_stats", &pm, &mut sizes)?;
 
-    ui.active_tab = SettingsTab::InputChase;
+    ui.active_tab = SettingsTab::Input;
     let mut cfg_mw = cfg.clone();
     cfg_mw.show_moonwalk = true;
     let pm = render_settings_pixmap(&mut ui, &mut text, &cfg_mw, Some(&catalog), Some(&map_st));
-    save("settings_input_chase", &pm, &mut sizes)?;
+    save("settings_input", &pm, &mut sizes)?;
+
+    ui.active_tab = SettingsTab::Controls;
+    let pm = render_settings_pixmap(&mut ui, &mut text, &cfg_mw, Some(&catalog), Some(&map_st));
+    save("settings_controls", &pm, &mut sizes)?;
 
     Ok(sizes)
 }

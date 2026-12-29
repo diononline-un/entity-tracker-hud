@@ -466,13 +466,18 @@ pub fn draw_space_header(
         (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
     );
     let (shown, sz, col) = if rubric {
-        (title.to_uppercase(), 10.5, ET_TEXT_DIM)
+        (title.to_uppercase(), 10.0, ET_TEXT_DIM)
     } else {
-        (title.to_string(), 12.5, ET_TEXT_BRIGHT)
+        (title.to_string(), 12.0, ET_TEXT_BRIGHT)
+    };
+    let title_max = if right_hint.is_some() {
+        (w - 190.0).max(80.0)
+    } else {
+        (w - 32.0).max(80.0)
     };
     c.draw_text(
         &shown,
-        x + 16.0,
+        x + 14.0,
         y + h * 0.5,
         sz,
         (col.0, col.1, col.2, 1.0),
@@ -480,20 +485,20 @@ pub fn draw_space_header(
         true,
         TextAlign::Left,
         false,
-        Some(w - 150.0),
+        Some(title_max),
     );
     if let Some(hint) = right_hint {
         c.draw_text(
             hint,
-            x + w - 16.0,
+            x + w - 14.0,
             y + h * 0.5,
-            10.5,
+            10.0,
             (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
             font,
             false,
             TextAlign::Right,
             false,
-            Some(180.0),
+            Some(220.0),
         );
     }
 }

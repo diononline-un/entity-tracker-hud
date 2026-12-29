@@ -102,7 +102,7 @@ impl ChaseState {
         reset_key: &str,
         now: f64,
     ) -> Option<&'static str> {
-        if !is_valid_f_key(key) {
+        if key.is_empty() {
             return None;
         }
         if !pressed {
@@ -122,13 +122,13 @@ impl ChaseState {
             return None;
         }
 
-        if key == toggle_key {
+        if !toggle_key.is_empty() && key == toggle_key {
             return Some(self.toggle(now));
         }
-        if key == cancel_key {
+        if !cancel_key.is_empty() && key == cancel_key {
             return self.cancel();
         }
-        if key == reset_key {
+        if !reset_key.is_empty() && key == reset_key {
             return Some(self.reset());
         }
         None

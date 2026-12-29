@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::chase::{is_valid_f_key, F_KEYS};
+use crate::chase::F_KEYS;
 use crate::history::{DEFAULT_API_URL, HISTORY_ROLES, PALETTES, STATS_PERIODS};
 use crate::position::is_valid_anchor;
 use crate::recorder::{
@@ -16,6 +16,99 @@ use crate::recorder::{
 
 pub const MAP_DISPLAY_MODES: &[&str] = &["box", "clock", "minimal"];
 pub const INPUT_MODES: &[&str] = &["kbm", "xbox", "playstation"];
+
+/// Return true if `key` is a valid bindable global/callout hotkey (or `""` = unbound).
+pub fn is_valid_hotkey(key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() {
+        return true;
+    }
+    if F_KEYS.contains(&k) {
+        return true;
+    }
+    if k.len() == 1 {
+        let b = k.as_bytes()[0];
+        return b.is_ascii_uppercase()
+            || b.is_ascii_digit()
+            || matches!(
+                b,
+                b'-' | b'=' | b'[' | b']' | b';' | b'\'' | b',' | b'.' | b'/' | b'\\' | b'`'
+            );
+    }
+    matches!(
+        k,
+        "KP0"
+            | "KP1"
+            | "KP2"
+            | "KP3"
+            | "KP4"
+            | "KP5"
+            | "KP6"
+            | "KP7"
+            | "KP8"
+            | "KP9"
+            | "KPDOT"
+            | "KPENTER"
+            | "KPPLUS"
+            | "KPMINUS"
+            | "KPMULT"
+            | "KPDIV"
+            | "INSERT"
+            | "DELETE"
+            | "HOME"
+            | "END"
+            | "PGUP"
+            | "PGDN"
+            | "UP"
+            | "DOWN"
+            | "LEFT"
+            | "RIGHT"
+            | "PAUSE"
+            | "SCROLLLOCK"
+            | "PRINT"
+            | "TAB"
+            | "CAPS"
+            | "SPACE"
+            | "BACKSPACE"
+            | "ENTER"
+            | "M4"
+            | "M5"
+    )
+}
+
+/// Human-readable short keycap label for UI badges & overlays.
+pub fn format_hotkey_label(key: &str) -> String {
+    let k = key.trim();
+    if k.is_empty() {
+        return "Unbound".to_string();
+    }
+    match k {
+        "KPDOT" => "KP.".to_string(),
+        "KPENTER" => "KP↵".to_string(),
+        "KPPLUS" => "KP+".to_string(),
+        "KPMINUS" => "KP-".to_string(),
+        "KPMULT" => "KP*".to_string(),
+        "KPDIV" => "KP/".to_string(),
+        "INSERT" => "Ins".to_string(),
+        "DELETE" => "Del".to_string(),
+        "PGUP" => "PgUp".to_string(),
+        "PGDN" => "PgDn".to_string(),
+        "SCROLLLOCK" => "ScrLk".to_string(),
+        "BACKSPACE" => "Bksp".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_hotkey_value(raw: &str, default: &str) -> String {
+    let k = raw.trim().to_uppercase();
+    if k.is_empty() || k == "NONE" {
+        String::new()
+    } else if is_valid_hotkey(&k) {
+        k
+    } else {
+        default.to_string()
+    }
+}
 
 pub const REBINDABLE_SLOTS: &[&str] = &["Q", "E", "R", "F", "SHIFT", "CTRL", "ALT", "SPACE"];
 
@@ -182,7 +275,18 @@ pub struct Config {
     pub map_alpha: f64,
     pub map_display_mode: String,
     pub map_picker_key: String,
+    pub map_picker_alt_key: String,
     pub map_mode_cycle_key: String,
+    pub map_flip_key: String,
+    pub map_hide_key: String,
+    pub map_rescan_key: String,
+    pub map_idle_key: String,
+    pub map_prev_realm_key: String,
+    pub map_next_realm_key: String,
+    pub map_prev_map_key: String,
+    pub map_next_map_key: String,
+    pub map_prev_variant_key: String,
+    pub map_next_variant_key: String,
     pub map_auto_detect: bool,
     pub map_custom_variants: bool,
     pub map_show_api_stats: bool,
@@ -284,7 +388,18 @@ impl Default for Config {
             map_alpha: 0.52,
             map_display_mode: "box".to_string(),
             map_picker_key: "F5".to_string(),
+            map_picker_alt_key: "KPDOT".to_string(),
             map_mode_cycle_key: "F6".to_string(),
+            map_flip_key: "KP5".to_string(),
+            map_hide_key: "KP0".to_string(),
+            map_rescan_key: "KP8".to_string(),
+            map_idle_key: "KP2".to_string(),
+            map_prev_realm_key: "KP7".to_string(),
+            map_next_realm_key: "KP9".to_string(),
+            map_prev_map_key: "KP4".to_string(),
+            map_next_map_key: "KP6".to_string(),
+            map_prev_variant_key: "KP1".to_string(),
+            map_next_variant_key: "KP3".to_string(),
             map_auto_detect: true,
             map_custom_variants: true,
             map_show_api_stats: true,
@@ -340,6 +455,85 @@ impl Config {
         let next = MAP_DISPLAY_MODES[(idx + 1) % MAP_DISPLAY_MODES.len()];
         self.map_display_mode = next.to_string();
         next
+    }
+
+    pub fn reset_all_hotkeys(&mut self) {
+        let d = Self::default();
+        self.settings_hotkey = d.settings_hotkey;
+        self.chase_toggle_key = d.chase_toggle_key;
+        self.chase_cancel_key = d.chase_cancel_key;
+        self.chase_reset_key = d.chase_reset_key;
+        self.record_toggle_key = d.record_toggle_key;
+        self.highlight_bookmark_key = d.highlight_bookmark_key;
+        self.map_picker_key = d.map_picker_key;
+        self.map_picker_alt_key = d.map_picker_alt_key;
+        self.map_mode_cycle_key = d.map_mode_cycle_key;
+        self.map_flip_key = d.map_flip_key;
+        self.map_hide_key = d.map_hide_key;
+        self.map_rescan_key = d.map_rescan_key;
+        self.map_idle_key = d.map_idle_key;
+        self.map_prev_realm_key = d.map_prev_realm_key;
+        self.map_next_realm_key = d.map_next_realm_key;
+        self.map_prev_map_key = d.map_prev_map_key;
+        self.map_next_map_key = d.map_next_map_key;
+        self.map_prev_variant_key = d.map_prev_variant_key;
+        self.map_next_variant_key = d.map_next_variant_key;
+    }
+
+    pub fn hotkey_field(&self, field: &str) -> &str {
+        match field {
+            "settings_hotkey" => &self.settings_hotkey,
+            "chase_toggle_key" => &self.chase_toggle_key,
+            "chase_cancel_key" => &self.chase_cancel_key,
+            "chase_reset_key" => &self.chase_reset_key,
+            "record_toggle_key" => &self.record_toggle_key,
+            "highlight_bookmark_key" => &self.highlight_bookmark_key,
+            "map_picker_key" => &self.map_picker_key,
+            "map_picker_alt_key" => &self.map_picker_alt_key,
+            "map_mode_cycle_key" => &self.map_mode_cycle_key,
+            "map_flip_key" => &self.map_flip_key,
+            "map_hide_key" => &self.map_hide_key,
+            "map_rescan_key" => &self.map_rescan_key,
+            "map_idle_key" => &self.map_idle_key,
+            "map_prev_realm_key" => &self.map_prev_realm_key,
+            "map_next_realm_key" => &self.map_next_realm_key,
+            "map_prev_map_key" => &self.map_prev_map_key,
+            "map_next_map_key" => &self.map_next_map_key,
+            "map_prev_variant_key" => &self.map_prev_variant_key,
+            "map_next_variant_key" => &self.map_next_variant_key,
+            _ => "",
+        }
+    }
+
+    pub fn set_hotkey_field(&mut self, field: &str, key: &str) -> bool {
+        let norm = key.trim().to_uppercase();
+        if !norm.is_empty() && !is_valid_hotkey(&norm) {
+            return false;
+        }
+        let slot = match field {
+            "settings_hotkey" => &mut self.settings_hotkey,
+            "chase_toggle_key" => &mut self.chase_toggle_key,
+            "chase_cancel_key" => &mut self.chase_cancel_key,
+            "chase_reset_key" => &mut self.chase_reset_key,
+            "record_toggle_key" => &mut self.record_toggle_key,
+            "highlight_bookmark_key" => &mut self.highlight_bookmark_key,
+            "map_picker_key" => &mut self.map_picker_key,
+            "map_picker_alt_key" => &mut self.map_picker_alt_key,
+            "map_mode_cycle_key" => &mut self.map_mode_cycle_key,
+            "map_flip_key" => &mut self.map_flip_key,
+            "map_hide_key" => &mut self.map_hide_key,
+            "map_rescan_key" => &mut self.map_rescan_key,
+            "map_idle_key" => &mut self.map_idle_key,
+            "map_prev_realm_key" => &mut self.map_prev_realm_key,
+            "map_next_realm_key" => &mut self.map_next_realm_key,
+            "map_prev_map_key" => &mut self.map_prev_map_key,
+            "map_next_map_key" => &mut self.map_next_map_key,
+            "map_prev_variant_key" => &mut self.map_prev_variant_key,
+            "map_next_variant_key" => &mut self.map_next_variant_key,
+            _ => return false,
+        };
+        *slot = norm;
+        true
     }
 }
 
@@ -458,8 +652,7 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
         cfg.controller_device = s;
     }
     if let Some(s) = tbl.get("settings_hotkey").and_then(val_str) {
-        let k = s.trim().to_uppercase();
-        cfg.settings_hotkey = if is_valid_f_key(&k) { k } else { "F8".to_string() };
+        cfg.settings_hotkey = parse_hotkey_value(&s, "F8");
     }
     if let Some(b) = tbl.get("show_history").and_then(val_bool) {
         cfg.show_history = b;
@@ -585,16 +778,13 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
         cfg.chase_stats = b;
     }
     if let Some(s) = tbl.get("chase_toggle_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.chase_toggle_key = if F_KEYS.contains(&k.as_str()) { k } else { "F1".to_string() };
+        cfg.chase_toggle_key = parse_hotkey_value(&s, "F1");
     }
     if let Some(s) = tbl.get("chase_cancel_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.chase_cancel_key = if F_KEYS.contains(&k.as_str()) { k } else { "F2".to_string() };
+        cfg.chase_cancel_key = parse_hotkey_value(&s, "F2");
     }
     if let Some(s) = tbl.get("chase_reset_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.chase_reset_key = if F_KEYS.contains(&k.as_str()) { k } else { "F3".to_string() };
+        cfg.chase_reset_key = parse_hotkey_value(&s, "F3");
     }
     if let Some(b) = tbl.get("show_recording").and_then(val_bool) {
         cfg.show_recording = b;
@@ -616,8 +806,7 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
         cfg.record_pos_y = Some(y.clamp(0.0, 1.0));
     }
     if let Some(s) = tbl.get("record_toggle_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.record_toggle_key = if F_KEYS.contains(&k.as_str()) { k } else { "F4".to_string() };
+        cfg.record_toggle_key = parse_hotkey_value(&s, "F4");
     }
     if let Some(i) = tbl.get("record_warn_minutes").and_then(val_i32) {
         cfg.record_warn_minutes = i.clamp(1, 60);
@@ -680,12 +869,43 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
         };
     }
     if let Some(s) = tbl.get("map_picker_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.map_picker_key = if F_KEYS.contains(&k.as_str()) { k } else { "F5".to_string() };
+        cfg.map_picker_key = parse_hotkey_value(&s, "F5");
+    }
+    if let Some(s) = tbl.get("map_picker_alt_key").and_then(val_str) {
+        cfg.map_picker_alt_key = parse_hotkey_value(&s, "KPDOT");
     }
     if let Some(s) = tbl.get("map_mode_cycle_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.map_mode_cycle_key = if F_KEYS.contains(&k.as_str()) { k } else { "F6".to_string() };
+        cfg.map_mode_cycle_key = parse_hotkey_value(&s, "F6");
+    }
+    if let Some(s) = tbl.get("map_flip_key").and_then(val_str) {
+        cfg.map_flip_key = parse_hotkey_value(&s, "KP5");
+    }
+    if let Some(s) = tbl.get("map_hide_key").and_then(val_str) {
+        cfg.map_hide_key = parse_hotkey_value(&s, "KP0");
+    }
+    if let Some(s) = tbl.get("map_rescan_key").and_then(val_str) {
+        cfg.map_rescan_key = parse_hotkey_value(&s, "KP8");
+    }
+    if let Some(s) = tbl.get("map_idle_key").and_then(val_str) {
+        cfg.map_idle_key = parse_hotkey_value(&s, "KP2");
+    }
+    if let Some(s) = tbl.get("map_prev_realm_key").and_then(val_str) {
+        cfg.map_prev_realm_key = parse_hotkey_value(&s, "KP7");
+    }
+    if let Some(s) = tbl.get("map_next_realm_key").and_then(val_str) {
+        cfg.map_next_realm_key = parse_hotkey_value(&s, "KP9");
+    }
+    if let Some(s) = tbl.get("map_prev_map_key").and_then(val_str) {
+        cfg.map_prev_map_key = parse_hotkey_value(&s, "KP4");
+    }
+    if let Some(s) = tbl.get("map_next_map_key").and_then(val_str) {
+        cfg.map_next_map_key = parse_hotkey_value(&s, "KP6");
+    }
+    if let Some(s) = tbl.get("map_prev_variant_key").and_then(val_str) {
+        cfg.map_prev_variant_key = parse_hotkey_value(&s, "KP1");
+    }
+    if let Some(s) = tbl.get("map_next_variant_key").and_then(val_str) {
+        cfg.map_next_variant_key = parse_hotkey_value(&s, "KP3");
     }
     if let Some(b) = tbl.get("map_auto_detect").and_then(val_bool) {
         cfg.map_auto_detect = b;
@@ -735,12 +955,7 @@ pub fn load_config_from_str(raw: &str) -> Result<Config, String> {
         cfg.moonwalk_only_with_s = b;
     }
     if let Some(s) = tbl.get("highlight_bookmark_key").and_then(val_str) {
-        let k = s.to_uppercase();
-        cfg.highlight_bookmark_key = if F_KEYS.contains(&k.as_str()) {
-            k
-        } else {
-            "F7".to_string()
-        };
+        cfg.highlight_bookmark_key = parse_hotkey_value(&s, "F7");
     }
     if let Some(b) = tbl.get("record_auto_tag_clips").and_then(val_bool) {
         cfg.record_auto_tag_clips = b;
@@ -868,7 +1083,18 @@ pub fn format_config_toml(cfg: &Config) -> String {
         format!("map_alpha = {}", cfg.map_alpha),
         format!("map_display_mode = {}", q(&cfg.map_display_mode)),
         format!("map_picker_key = {}", q(&cfg.map_picker_key)),
+        format!("map_picker_alt_key = {}", q(&cfg.map_picker_alt_key)),
         format!("map_mode_cycle_key = {}", q(&cfg.map_mode_cycle_key)),
+        format!("map_flip_key = {}", q(&cfg.map_flip_key)),
+        format!("map_hide_key = {}", q(&cfg.map_hide_key)),
+        format!("map_rescan_key = {}", q(&cfg.map_rescan_key)),
+        format!("map_idle_key = {}", q(&cfg.map_idle_key)),
+        format!("map_prev_realm_key = {}", q(&cfg.map_prev_realm_key)),
+        format!("map_next_realm_key = {}", q(&cfg.map_next_realm_key)),
+        format!("map_prev_map_key = {}", q(&cfg.map_prev_map_key)),
+        format!("map_next_map_key = {}", q(&cfg.map_next_map_key)),
+        format!("map_prev_variant_key = {}", q(&cfg.map_prev_variant_key)),
+        format!("map_next_variant_key = {}", q(&cfg.map_next_variant_key)),
         format!("map_auto_detect = {}", cfg.map_auto_detect),
         format!("map_custom_variants = {}", cfg.map_custom_variants),
         format!("map_show_api_stats = {}", cfg.map_show_api_stats),

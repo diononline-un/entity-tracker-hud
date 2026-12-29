@@ -89,16 +89,24 @@ impl ksni::Tray for EntityHudTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
-        let _ = self.tx.send(PlatformEvent::ToggleSettings);
+        let _ = self.tx.send(PlatformEvent::TrayActivate);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         use ksni::menu::*;
         vec![
             StandardItem {
-                label: "Show / Hide Settings (F8)".to_string(),
+                label: "Open / Focus Settings".to_string(),
                 activate: Box::new(|this: &mut Self, _| {
-                    let _ = this.tx.send(PlatformEvent::ToggleSettings);
+                    let _ = this.tx.send(PlatformEvent::ShowSettings);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Toggle Settings Window".to_string(),
+                activate: Box::new(|this: &mut Self, _| {
+                    let _ = this.tx.send(PlatformEvent::TrayActivate);
                 }),
                 ..Default::default()
             }

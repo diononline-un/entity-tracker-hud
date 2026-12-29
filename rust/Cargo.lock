@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "et-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "base64",
  "chrono",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "et-hud"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "et-core",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "et-render"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cosmic-text",
  "et-core",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "et-settings"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "et-core",
  "et-render",

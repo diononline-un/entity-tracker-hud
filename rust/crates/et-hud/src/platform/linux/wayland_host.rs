@@ -1,12 +1,14 @@
-//! Native Wayland `zwlr_layer_shell_v1` overlay & `xdg_toplevel` Settings host via pure-Rust
+//! Native Wayland `zwlr_layer_shell_v1` overlay & Settings host via pure-Rust
 //! `smithay-client-toolkit` (`default-features = false`, ZERO `libwayland-client.so` or `libxkbcommon.so`!).
 //!
-//! Binds `zwlr_layer_shell_v1` (`Layer::Overlay`, `Anchor::TOP | Anchor::LEFT`, exclusive zone `-1`,
-//! empty `wl_region` input shape for 100% click-through) on niri, Hyprland, Sway, and KDE Plasma
-//! Wayland. Returns `Err(...)` cleanly when `WAYLAND_DISPLAY` is absent or layer-shell is
-//! unsupported so the caller automatically falls back to `x11_host`.
+//! Both the 7 click-through HUD overlays (empty `wl_region` input shape) AND the interactive
+//! `1140 × 760` Settings surface run on `Layer::Overlay` (`KeyboardInteractivity::OnDemand` for
+//! Settings), so pressing the Settings hotkey (`F8` / `F1`) pops Settings straight into the
+//! foreground even over fullscreen Dead by Daylight on niri, Hyprland, Sway, and KDE Wayland!
 
 use std::collections::HashMap;
+use std::os::fd::AsFd;
+use std::os::unix::io::AsRawFd;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
@@ -24,32 +26,43 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
 };
-use smithay_client_toolkit::shell::xdg::window::{
-    Window, WindowConfigure, WindowDecorations, WindowHandler,
-};
-use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers,
+    delegate_seat, delegate_shm, registry_handlers,
 };
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
+use crate::platform::linux::system::read_linux_clipboard_text;
 use crate::platform::{OverlayFrame, OverlayKind, PlatformEvent};
 use crate::runtime::HudRuntime;
 
 struct WlOverlaySlot {
     layer: LayerSurface,
+    output_name: String,
+    bound_explicit_output: bool,
     configured: bool,
     visible: bool,
     x: i32,
     y: i32,
     w: u32,
     h: u32,
+    last_bgra: Option<(u32, u32, Vec<u8>)>,
+    needs_blit: bool,
+}
+
+struct WlSettingsLayer {
+    layer: LayerSurface,
+    output_name: String,
+    mon_w: i32,
+    mon_h: i32,
+    x: i32,
+    y: i32,
+    configured: bool,
 }
 
 struct WaylandApp {
@@ -59,13 +72,18 @@ struct WaylandApp {
     compositor_state: CompositorState,
     shm: Shm,
     layer_shell: LayerShell,
-    xdg_shell: XdgShell,
     pool: SlotPool,
 
     overlays: HashMap<OverlayKind, WlOverlaySlot>,
-    settings_win: Option<Window>,
-    settings_configured: bool,
-    settings_serial: u32,
+    outputs_changed: bool,
+
+    settings_layer: Option<WlSettingsLayer>,
+    settings_focused: bool,
+    settings_dragging: bool,
+    settings_drag_anchor: (f32, f32),
+    last_pointer_local: (f32, f32),
+    saved_settings_pos: Option<(i32, i32)>,
+
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -112,6 +130,11 @@ fn decode_evdev_key_to_uikey(key: u32, shift: bool) -> Option<UiKey> {
             let ch = row[(key - 44) as usize];
             Some(UiKey::Char(if shift { ch.to_ascii_uppercase() } else { ch }))
         }
+        26 => Some(UiKey::Char(if shift { '{' } else { '[' })),
+        27 => Some(UiKey::Char(if shift { '}' } else { ']' })),
+        39 => Some(UiKey::Char(if shift { ':' } else { ';' })),
+        40 => Some(UiKey::Char(if shift { '"' } else { '\'' })),
+        41 => Some(UiKey::Char(if shift { '~' } else { '`' })),
         51 => Some(UiKey::Char(if shift { '<' } else { ',' })),
         52 => Some(UiKey::Char(if shift { '>' } else { '.' })),
         53 => Some(UiKey::Char(if shift { '?' } else { '/' })),
@@ -121,38 +144,108 @@ fn decode_evdev_key_to_uikey(key: u32, shift: bool) -> Option<UiKey> {
 }
 
 impl WaylandApp {
-    fn ensure_overlay(&mut self, qh: &QueueHandle<Self>, kind: OverlayKind) -> &mut WlOverlaySlot {
-        if !self.overlays.contains_key(&kind) {
-            let surface = self.compositor_state.create_surface(qh);
-            if let Ok(empty_region) = Region::new(&self.compositor_state) {
-                surface.set_input_region(Some(empty_region.wl_region()));
-            }
-            let layer = self.layer_shell.create_layer_surface(
-                qh,
-                surface,
-                Layer::Overlay,
-                Some(kind.namespace()),
-                None,
-            );
-            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-            layer.set_exclusive_zone(-1);
-            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.set_size(16, 16);
-            layer.commit();
-            self.overlays.insert(
-                kind,
-                WlOverlaySlot {
-                    layer,
-                    configured: false,
-                    visible: false,
-                    x: 0,
-                    y: 0,
-                    w: 16,
-                    h: 16,
-                },
-            );
+    fn find_wl_output(&self, output_name: &str) -> Option<wl_output::WlOutput> {
+        if output_name.is_empty() {
+            return None;
         }
-        self.overlays.get_mut(&kind).unwrap()
+        for out in self.output_state.outputs() {
+            if let Some(info) = self.output_state.info(&out) {
+                if info.name.as_deref() == Some(output_name) {
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+
+    /// Pick a wide-enough landscape output for Settings (preferring the active HUD output so
+    /// Settings pops straight above fullscreen Dead by Daylight and never clips on portrait screens).
+    fn pick_settings_output(
+        &self,
+        preferred_name: &str,
+        fallback_w: i32,
+        fallback_h: i32,
+    ) -> (Option<wl_output::WlOutput>, String, i32, i32) {
+        if let Some(out) = self.find_wl_output(preferred_name) {
+            if let Some(info) = self.output_state.info(&out) {
+                let (w, h) = info
+                    .logical_size
+                    .unwrap_or((fallback_w.max(1280), fallback_h.max(800)));
+                if w >= WINDOW_WIDTH as i32 && h >= WINDOW_HEIGHT as i32 {
+                    return (Some(out), preferred_name.to_string(), w, h);
+                }
+            }
+        }
+        // Fallback: widest output that fits WINDOW_WIDTH × WINDOW_HEIGHT
+        let mut best: Option<(wl_output::WlOutput, String, i32, i32)> = None;
+        for out in self.output_state.outputs() {
+            if let Some(info) = self.output_state.info(&out) {
+                let name = info.name.clone().unwrap_or_default();
+                let (w, h) = info.logical_size.unwrap_or((1920, 1080));
+                let better = match &best {
+                    None => true,
+                    Some((_, _, bw, bh)) => (w * h) > (bw * bh),
+                };
+                if better {
+                    best = Some((out, name, w, h));
+                }
+            }
+        }
+        if let Some((out, name, w, h)) = best {
+            (Some(out), name, w, h)
+        } else {
+            (None, preferred_name.to_string(), fallback_w, fallback_h)
+        }
+    }
+
+    fn create_overlay_slot(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        kind: OverlayKind,
+        output_name: &str,
+        local_x: i32,
+        local_y: i32,
+        w: u32,
+        h: u32,
+        preserved_bgra: Option<(u32, u32, Vec<u8>)>,
+    ) {
+        let target_output = self.find_wl_output(output_name);
+        let bound_explicit = target_output.is_some();
+        let surface = self.compositor_state.create_surface(qh);
+        if let Ok(empty_region) = Region::new(&self.compositor_state) {
+            surface.set_input_region(Some(empty_region.wl_region()));
+        }
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some(kind.namespace()),
+            target_output.as_ref(),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_margin(local_y.max(0), 0, 0, local_x.max(0));
+        layer.set_size(w.max(1), h.max(1));
+        layer.commit();
+
+        let has_prev = preserved_bgra.is_some();
+        self.overlays.insert(
+            kind,
+            WlOverlaySlot {
+                layer,
+                output_name: output_name.to_string(),
+                bound_explicit_output: bound_explicit,
+                configured: false,
+                visible: true,
+                x: local_x.max(0),
+                y: local_y.max(0),
+                w: w.max(1),
+                h: h.max(1),
+                last_bgra: preserved_bgra,
+                needs_blit: has_prev,
+            },
+        );
     }
 
     fn sync_overlay(&mut self, qh: &QueueHandle<Self>, frame: &OverlayFrame) {
@@ -163,65 +256,127 @@ impl WaylandApp {
             return;
         }
 
-        let _ = self.ensure_overlay(qh, frame.kind);
-        let slot = self.overlays.get_mut(&frame.kind).unwrap();
         let w = frame.width.max(1);
         let h = frame.height.max(1);
+        let lx = frame.local_x.max(0);
+        let ly = frame.local_y.max(0);
 
+        let needs_recreate = match self.overlays.get(&frame.kind) {
+            None => true,
+            Some(slot) => {
+                slot.output_name != frame.output_name
+                    || (!slot.bound_explicit_output
+                        && self.find_wl_output(&frame.output_name).is_some())
+            }
+        };
+
+        if needs_recreate {
+            let prev_bgra = self
+                .overlays
+                .remove(&frame.kind)
+                .and_then(|s| s.last_bgra);
+            let next_bgra = if frame.pixels_dirty && !frame.bgra.is_empty() {
+                Some((w, h, frame.bgra.clone()))
+            } else {
+                prev_bgra
+            };
+            self.create_overlay_slot(qh, frame.kind, &frame.output_name, lx, ly, w, h, next_bgra);
+            return;
+        }
+
+        let slot = self.overlays.get_mut(&frame.kind).unwrap();
         let geom_changed =
-            !slot.visible || slot.x != frame.x || slot.y != frame.y || slot.w != w || slot.h != h;
+            !slot.visible || slot.x != lx || slot.y != ly || slot.w != w || slot.h != h;
         if geom_changed {
-            slot.x = frame.x;
-            slot.y = frame.y;
+            slot.x = lx;
+            slot.y = ly;
             slot.w = w;
             slot.h = h;
             slot.visible = true;
-            slot.layer.set_margin(frame.y, 0, 0, frame.x);
+            slot.layer.set_margin(ly, 0, 0, lx);
             slot.layer.set_size(w, h);
         }
 
-        if frame.pixels_dirty && !frame.bgra.is_empty() && slot.configured {
-            let stride = (w as i32) * 4;
-            if let Ok((buffer, canvas)) =
-                self.pool
-                    .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
-            {
-                let copy_len = canvas.len().min(frame.bgra.len());
-                canvas[..copy_len].copy_from_slice(&frame.bgra[..copy_len]);
-                let wl_surf = slot.layer.wl_surface();
-                wl_surf.damage_buffer(0, 0, w as i32, h as i32);
-                let _ = buffer.attach_to(wl_surf);
-                slot.layer.commit();
+        if frame.pixels_dirty && !frame.bgra.is_empty() {
+            slot.last_bgra = Some((w, h, frame.bgra.clone()));
+            slot.needs_blit = true;
+        }
+
+        if slot.configured && slot.needs_blit {
+            if let Some((bw, bh, ref bgra)) = slot.last_bgra {
+                let stride = (bw as i32) * 4;
+                if let Ok((buffer, canvas)) =
+                    self.pool
+                        .create_buffer(bw as i32, bh as i32, stride, wl_shm::Format::Argb8888)
+                {
+                    let copy_len = canvas.len().min(bgra.len());
+                    canvas[..copy_len].copy_from_slice(&bgra[..copy_len]);
+                    let wl_surf = slot.layer.wl_surface();
+                    wl_surf.damage_buffer(0, 0, bw as i32, bh as i32);
+                    let _ = buffer.attach_to(wl_surf);
+                    slot.layer.commit();
+                    slot.needs_blit = false;
+                }
             }
         } else if geom_changed {
             slot.layer.commit();
         }
     }
 
-    fn ensure_settings_window(&mut self, qh: &QueueHandle<Self>) {
-        if self.settings_win.is_some() {
+    fn ensure_settings_layer(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        preferred_output: &str,
+        fallback_w: i32,
+        fallback_h: i32,
+    ) {
+        if self.settings_layer.is_some() {
             return;
         }
+        let (target_out, out_name, mon_w, mon_h) =
+            self.pick_settings_output(preferred_output, fallback_w, fallback_h);
+        let max_x = (mon_w - WINDOW_WIDTH as i32).max(0);
+        let max_y = (mon_h - WINDOW_HEIGHT as i32).max(0);
+        let (sx, sy) = match self.saved_settings_pos {
+            Some((px, py)) => (px.clamp(0, max_x), py.clamp(0, max_y)),
+            None => (max_x / 2, max_y / 2),
+        };
+
         let surface = self.compositor_state.create_surface(qh);
-        let win = self
-            .xdg_shell
-            .create_window(surface, WindowDecorations::None, qh);
-        win.set_title("Entity Tracker HUD");
-        win.set_app_id("entity-tracker-hud");
-        win.set_min_size(Some((WINDOW_WIDTH, WINDOW_HEIGHT)));
-        win.set_max_size(Some((WINDOW_WIDTH, WINDOW_HEIGHT)));
-        win.commit();
-        self.settings_win = Some(win);
-        self.settings_configured = false;
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("entity-tracker-hud-settings"),
+            target_out.as_ref(),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+        layer.set_size(WINDOW_WIDTH, WINDOW_HEIGHT);
+        layer.set_margin(sy, 0, 0, sx);
+        layer.commit();
+
+        self.settings_layer = Some(WlSettingsLayer {
+            layer,
+            output_name: out_name,
+            mon_w,
+            mon_h,
+            x: sx,
+            y: sy,
+            configured: false,
+        });
+        self.settings_focused = false;
+        self.settings_dragging = false;
     }
 
-    fn blit_settings(&mut self, w: u32, h: u32, bgra: &[u8]) {
-        if !self.settings_configured {
-            return;
-        }
-        let Some(win) = &self.settings_win else {
-            return;
+    fn blit_settings(&mut self, w: u32, h: u32, bgra: &[u8]) -> bool {
+        let Some(sl) = &self.settings_layer else {
+            return false;
         };
+        if !sl.configured {
+            return false;
+        }
         let stride = (w as i32) * 4;
         if let Ok((buffer, canvas)) =
             self.pool
@@ -229,11 +384,13 @@ impl WaylandApp {
         {
             let copy_len = canvas.len().min(bgra.len());
             canvas[..copy_len].copy_from_slice(&bgra[..copy_len]);
-            let surf = win.wl_surface();
+            let surf = sl.layer.wl_surface();
             surf.damage_buffer(0, 0, w as i32, h as i32);
             let _ = buffer.attach_to(surf);
-            win.commit();
+            sl.layer.commit();
+            return true;
         }
+        false
     }
 }
 
@@ -249,13 +406,26 @@ impl OutputHandler for WaylandApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.outputs_changed = true;
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.outputs_changed = true;
+    }
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.outputs_changed = true;
+    }
 }
 
 impl LayerShellHandler for WaylandApp {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if let Some(sl) = &self.settings_layer {
+            if sl.layer.wl_surface() == layer.wl_surface() {
+                self.settings_layer = None;
+                self.settings_closed_by_wm = true;
+                return;
+            }
+        }
         self.overlays
             .retain(|_, s| s.layer.wl_surface() != layer.wl_surface());
     }
@@ -268,28 +438,18 @@ impl LayerShellHandler for WaylandApp {
         _configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if let Some(sl) = &mut self.settings_layer {
+            if sl.layer.wl_surface() == layer.wl_surface() {
+                sl.configured = true;
+                return;
+            }
+        }
         for slot in self.overlays.values_mut() {
             if slot.layer.wl_surface() == layer.wl_surface() {
                 slot.configured = true;
+                slot.needs_blit = true;
             }
         }
-    }
-}
-
-impl WindowHandler for WaylandApp {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.settings_closed_by_wm = true;
-    }
-
-    fn configure(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &Window,
-        _configure: WindowConfigure,
-        _serial: u32,
-    ) {
-        self.settings_configured = true;
     }
 }
 
@@ -350,6 +510,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandApp {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                if state
+                    .settings_layer
+                    .as_ref()
+                    .map(|s| s.layer.wl_surface() == &surface)
+                    .unwrap_or(false)
+                {
+                    state.settings_focused = true;
+                }
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if state
+                    .settings_layer
+                    .as_ref()
+                    .map(|s| s.layer.wl_surface() == &surface)
+                    .unwrap_or(false)
+                {
+                    state.settings_focused = false;
+                }
+            }
             wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
                 state.mods = Modifiers {
                     shift: (mods_depressed & 1) != 0,
@@ -362,6 +542,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandApp {
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } => {
+                if (key == 47 && state.mods.ctrl) || (key == 110 && state.mods.shift) {
+                    if let Some(text) = read_linux_clipboard_text() {
+                        state.pending_ui_events.push(UiEvent::Paste(text));
+                    }
+                    return;
+                }
                 if let Some(k) = decode_evdev_key_to_uikey(key, state.mods.shift) {
                     state.pending_ui_events.push(UiEvent::KeyDown {
                         key: k,
@@ -382,29 +568,53 @@ impl PointerHandler for WaylandApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let Some(win) = &self.settings_win else {
+        let Some(target) = self
+            .settings_layer
+            .as_ref()
+            .map(|s| s.layer.wl_surface().clone())
+        else {
             return;
         };
-        let target = win.wl_surface().clone();
         for ev in events {
             if ev.surface != target {
                 continue;
             }
             let (x, y) = (ev.position.0 as f32, ev.position.1 as f32);
+            self.last_pointer_local = (x, y);
             match ev.kind {
                 PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
+                    if self.settings_dragging {
+                        if let Some(sl) = &mut self.settings_layer {
+                            let dx = (x - self.settings_drag_anchor.0).round() as i32;
+                            let dy = (y - self.settings_drag_anchor.1).round() as i32;
+                            if dx != 0 || dy != 0 {
+                                let max_x = (sl.mon_w - WINDOW_WIDTH as i32).max(0);
+                                let max_y = (sl.mon_h - WINDOW_HEIGHT as i32).max(0);
+                                sl.x = (sl.x + dx).clamp(0, max_x);
+                                sl.y = (sl.y + dy).clamp(0, max_y);
+                                self.saved_settings_pos = Some((sl.x, sl.y));
+                                sl.layer.set_margin(sl.y, 0, 0, sl.x);
+                                sl.layer.commit();
+                            }
+                        }
+                        continue;
+                    }
                     self.pending_ui_events
                         .push(UiEvent::PointerMove { x, y, mods: self.mods });
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.settings_dragging = false;
                     self.pending_ui_events.push(UiEvent::PointerLeave);
                 }
-                PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
-                    self.settings_serial = serial;
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.pending_ui_events
                         .push(UiEvent::PointerDown { x, y, mods: self.mods });
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.settings_dragging {
+                        self.settings_dragging = false;
+                        continue;
+                    }
                     self.pending_ui_events
                         .push(UiEvent::PointerUp { x, y, mods: self.mods });
                 }
@@ -445,9 +655,17 @@ delegate_shm!(WaylandApp);
 delegate_seat!(WaylandApp);
 delegate_pointer!(WaylandApp);
 delegate_layer!(WaylandApp);
-delegate_xdg_shell!(WaylandApp);
-delegate_xdg_window!(WaylandApp);
 delegate_registry!(WaylandApp);
+
+fn wayland_fd_readable(conn: &Connection) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: conn.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+}
 
 pub fn run_wayland_loop(
     runtime: &mut HudRuntime,
@@ -462,10 +680,8 @@ pub fn run_wayland_loop(
         .map_err(|e| format!("wl_compositor unavailable: {e}"))?;
     let layer_shell = LayerShell::bind(&globals, &qh)
         .map_err(|e| format!("zwlr_layer_shell_v1 unavailable: {e}"))?;
-    let xdg_shell =
-        XdgShell::bind(&globals, &qh).map_err(|e| format!("xdg_wm_base unavailable: {e}"))?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm unavailable: {e}"))?;
-    let pool = SlotPool::new((WINDOW_WIDTH * WINDOW_HEIGHT * 4 * 4) as usize, &shm)
+    let pool = SlotPool::new((WINDOW_WIDTH * WINDOW_HEIGHT * 4 * 2) as usize, &shm)
         .map_err(|e| format!("wl_shm pool failed: {e}"))?;
 
     let mut app = WaylandApp {
@@ -475,12 +691,15 @@ pub fn run_wayland_loop(
         compositor_state,
         shm,
         layer_shell,
-        xdg_shell,
         pool,
         overlays: HashMap::new(),
-        settings_win: None,
-        settings_configured: false,
-        settings_serial: 0,
+        outputs_changed: false,
+        settings_layer: None,
+        settings_focused: false,
+        settings_dragging: false,
+        settings_drag_anchor: (0.0, 0.0),
+        last_pointer_local: (0.0, 0.0),
+        saved_settings_pos: None,
         seat: None,
         pointer: None,
         keyboard: None,
@@ -490,32 +709,50 @@ pub fn run_wayland_loop(
         exit_requested: false,
     };
 
+    // Layer::Overlay Settings is ALWAYS on top of fullscreen apps & never buried behind windows
+    runtime.settings_always_on_top = true;
+
+    // Two roundtrips ensure wl_output names (DP-1, DP-2, HDMI-A-1) are populated before first layer surface
+    let _ = event_queue.roundtrip(&mut app);
     let _ = event_queue.roundtrip(&mut app);
 
     let mut last_settings_bgra: Option<(u32, u32, Vec<u8>)> = None;
+    let mut settings_needs_blit = false;
 
     while !runtime.quit_requested && !app.exit_requested {
+        runtime.settings_focused = app.settings_focused;
+
         while let Ok(ev) = rx.try_recv() {
             runtime.handle_event(ev);
         }
 
         let _ = event_queue.dispatch_pending(&mut app);
-        if let Some(guard) = conn.prepare_read() {
-            let _ = guard.read();
-            let _ = event_queue.dispatch_pending(&mut app);
+        if wayland_fd_readable(&conn) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+                let _ = event_queue.dispatch_pending(&mut app);
+            }
+        }
+
+        if app.outputs_changed {
+            app.outputs_changed = false;
+            runtime.mark_all_dirty();
         }
 
         if app.settings_closed_by_wm {
             app.settings_closed_by_wm = false;
             runtime.settings_visible = false;
+            app.settings_focused = false;
+            app.settings_dragging = false;
         }
         for ui_ev in app.pending_ui_events.drain(..) {
             runtime.handle_event(PlatformEvent::SettingsUi(ui_ev));
         }
         if runtime.start_window_drag_requested {
             runtime.start_window_drag_requested = false;
-            if let (Some(win), Some(seat)) = (&app.settings_win, &app.seat) {
-                win.move_(seat, app.settings_serial);
+            if app.settings_layer.is_some() {
+                app.settings_dragging = true;
+                app.settings_drag_anchor = app.last_pointer_local;
             }
         }
 
@@ -524,19 +761,57 @@ pub fn run_wayland_loop(
             app.sync_overlay(&qh, frame);
         }
 
+        let mon = runtime.active_monitor().clone();
+
+        // If user switched target display while Settings is open, move Settings onto that display too
+        let output_switched = app
+            .settings_layer
+            .as_ref()
+            .map(|sl| !mon.name.is_empty() && sl.output_name != mon.name && mon.width >= WINDOW_WIDTH as i32)
+            .unwrap_or(false);
+
+        if runtime.force_reopen_settings || output_switched {
+            runtime.force_reopen_settings = false;
+            if app.settings_layer.is_some() {
+                app.settings_layer = None;
+                app.settings_focused = false;
+                app.settings_dragging = false;
+                if output_switched {
+                    app.saved_settings_pos = None;
+                }
+                let _ = conn.flush();
+            }
+            runtime.mark_settings_dirty();
+        }
+
         if runtime.settings_visible {
-            app.ensure_settings_window(&qh);
+            let was_none = app.settings_layer.is_none();
+            app.ensure_settings_layer(&qh, &mon.name, mon.width, mon.height);
+            if was_none {
+                settings_needs_blit = true;
+            }
             if let Some((w, h, bgra)) = runtime.render_settings_if_dirty() {
-                app.blit_settings(w, h, &bgra);
                 last_settings_bgra = Some((w, h, bgra));
-            } else if app.settings_configured {
-                if let Some((w, h, bgra)) = last_settings_bgra.take() {
-                    app.blit_settings(w, h, &bgra);
+                settings_needs_blit = true;
+            }
+            if settings_needs_blit
+                && app
+                    .settings_layer
+                    .as_ref()
+                    .map(|s| s.configured)
+                    .unwrap_or(false)
+            {
+                if let Some((w, h, ref bgra)) = last_settings_bgra {
+                    if app.blit_settings(w, h, bgra) {
+                        settings_needs_blit = false;
+                    }
                 }
             }
-        } else if app.settings_win.is_some() {
-            app.settings_win = None;
-            app.settings_configured = false;
+        } else if app.settings_layer.is_some() {
+            app.settings_layer = None;
+            app.settings_focused = false;
+            app.settings_dragging = false;
+            settings_needs_blit = false;
         }
 
         let _ = conn.flush();

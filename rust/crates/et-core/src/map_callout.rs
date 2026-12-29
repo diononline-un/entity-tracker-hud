@@ -7,8 +7,6 @@ use std::io::Cursor;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::chase::is_valid_f_key;
-
 /// Canonical catalog shared byte-for-byte with Python `dbd_overlay/data/maps_callouts.json` & `entity-tracker`.
 pub const EMBEDDED_CATALOG_JSON: &str =
     include_str!("../../../../dbd_overlay/data/maps_callouts.json");
@@ -1628,7 +1626,7 @@ impl MapCalloutState {
         picker_key: &str,
         now: f64,
     ) -> Option<&'static str> {
-        if !is_valid_f_key(key) {
+        if key.is_empty() {
             return None;
         }
         if !pressed {
@@ -1646,7 +1644,7 @@ impl MapCalloutState {
         if was_down || !self.mod_sources.is_empty() {
             return None;
         }
-        if key == picker_key {
+        if !picker_key.is_empty() && key == picker_key {
             return Some(self.toggle_picker(now));
         }
         None
@@ -1809,6 +1807,85 @@ impl MapCalloutState {
             return true;
         }
         false
+    }
+
+    /// Execute a named callout control action (used by user-configurable Controls hotkeys).
+    pub fn trigger_action(&mut self, action: &str, now: f64) -> Option<&'static str> {
+        match action {
+            "picker" => Some(self.toggle_picker(now)),
+            "rescan" => Some("rescan"),
+            "idle" => {
+                self.reset_idle();
+                Some("idle")
+            }
+            "hide" => {
+                self.hidden_in_match = !self.hidden_in_match;
+                Some("hidden_toggled")
+            }
+            "flip" => {
+                if !self.active && !self.catalog.realms.is_empty() {
+                    self.select_map(self.realm_idx, self.map_idx, self.variant_idx, false);
+                }
+                self.flipped_180 = !self.flipped_180;
+                Some("flipped")
+            }
+            "prev_realm" | "next_realm" => {
+                if self.catalog.realms.is_empty() {
+                    return None;
+                }
+                let n = self.catalog.realms.len();
+                let next_r = if !self.active {
+                    if action == "next_realm" { 0 } else { n - 1 }
+                } else if action == "next_realm" {
+                    (self.realm_idx + 1) % n
+                } else {
+                    (self.realm_idx + n - 1) % n
+                };
+                self.select_map(next_r, 0, 0, false);
+                Some("realm_changed")
+            }
+            "prev_map" | "next_map" => {
+                if self.catalog.realms.is_empty() {
+                    return None;
+                }
+                let n = self.catalog.realms[self.realm_idx].maps.len();
+                let next_m = if !self.active {
+                    if action == "next_map" { 0 } else { n - 1 }
+                } else if action == "next_map" {
+                    (self.map_idx + 1) % n
+                } else {
+                    (self.map_idx + n - 1) % n
+                };
+                self.select_map(self.realm_idx, next_m, 0, false);
+                Some("map_changed")
+            }
+            "prev_variant" | "next_variant" => {
+                if self.catalog.realms.is_empty() {
+                    return None;
+                }
+                let map_def = &self.catalog.realms[self.realm_idx].maps[self.map_idx];
+                let allowed = self.allowed_variants(map_def);
+                let next_v = if !self.active {
+                    allowed[0]
+                } else {
+                    let cur_pos = allowed
+                        .iter()
+                        .position(|&v| v == self.variant_idx)
+                        .unwrap_or(0);
+                    if action == "next_variant" {
+                        allowed[(cur_pos + 1) % allowed.len()]
+                    } else {
+                        allowed[(cur_pos + allowed.len() - 1) % allowed.len()]
+                    }
+                };
+                self.variant_idx = next_v;
+                self.active = true;
+                self.realm_only = false;
+                self.hidden_in_match = false;
+                Some("variant_changed")
+            }
+            _ => None,
+        }
     }
 
     pub fn handle_numpad(&mut self, key: &str, now: f64) -> Option<&'static str> {

@@ -17,13 +17,14 @@ use x11rb::protocol::shape::SK;
 use x11rb::protocol::xfixes::{self, ConnectionExt as XFixesExt};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux, ConnectionExt,
-    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, KeyButMask, PropMode, VisualClass,
-    Window, WindowClass,
+    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, KeyButMask, PropMode, StackMode,
+    VisualClass, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+use crate::platform::linux::system::read_linux_clipboard_text;
 use crate::platform::{OverlayFrame, OverlayKind, PlatformEvent};
 use crate::runtime::HudRuntime;
 
@@ -357,7 +358,12 @@ pub fn run_x11_loop(
                 }
                 Event::KeyPress(e) if e.event == settings_win.win => {
                     let mods = mods_from_mask(e.state);
-                    if let Some(key) = decode_x11_keycode(e.detail, mods.shift) {
+                    // Ctrl+V (keycode 55) or Shift+Insert (keycode 118) -> clipboard paste
+                    if (e.detail == 55 && mods.ctrl) || (e.detail == 118 && mods.shift) {
+                        if let Some(text) = read_linux_clipboard_text() {
+                            runtime.handle_event(PlatformEvent::SettingsUi(UiEvent::Paste(text)));
+                        }
+                    } else if let Some(key) = decode_x11_keycode(e.detail, mods.shift) {
                         runtime.handle_event(PlatformEvent::SettingsUi(UiEvent::KeyDown {
                             key,
                             mods,
@@ -405,6 +411,16 @@ pub fn run_x11_loop(
         }
 
         // Sync Settings window visibility & blit pixels
+        if runtime.force_reopen_settings {
+            runtime.force_reopen_settings = false;
+            if settings_win.mapped {
+                let _ = conn.configure_window(
+                    settings_win.win,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                );
+                force_settings_blit = true;
+            }
+        }
         if runtime.settings_visible != settings_win.mapped {
             if runtime.settings_visible {
                 let _ = conn.map_window(settings_win.win);

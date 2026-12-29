@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::chase::is_valid_f_key;
-
 pub const DEFAULT_MIC_SOURCE: &str = "default_input";
 pub const DEFAULT_WARN_MINUTES: i32 = 10;
 pub const DEFAULT_IDLE_REMIND_SECONDS: i32 = 120;
@@ -458,7 +456,7 @@ impl RecordState {
         source: &str,
         toggle_key: &str,
     ) -> Option<&'static str> {
-        if !is_valid_f_key(key) {
+        if key.is_empty() {
             return None;
         }
         if !pressed {
@@ -478,7 +476,7 @@ impl RecordState {
             return None;
         }
 
-        if key == toggle_key {
+        if !toggle_key.is_empty() && key == toggle_key {
             return Some(if self.running() { "stop" } else { "start" });
         }
         None

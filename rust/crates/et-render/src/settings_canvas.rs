@@ -12,11 +12,12 @@ use tiny_skia::LineCap;
 
 use crate::canvas::{Canvas, TextAlign};
 
-pub const WINDOW_WIDTH: u32 = 656;
-pub const WINDOW_HEIGHT: u32 = 736;
+pub const WINDOW_WIDTH: u32 = 1140;
+pub const WINDOW_HEIGHT: u32 = 760;
 pub const CANVAS_WIDTH: u32 = 592;
 pub const SNAP_EDGE_MARGIN_PX: i32 = 16;
 pub const SNAP_RADIUS_CANVAS_PX: f64 = 11.0;
+pub const RESIZE_HANDLE_HIT_PX: f64 = 12.0;
 
 pub const OVERLAY_ITEMS: &[(&str, &str, Rgb)] = &[
     ("input", "Input", ET_TEXT_BRIGHT),
@@ -223,7 +224,107 @@ pub fn set_item_ratios(config: &mut Config, item_id: &str, rx: f64, ry: f64) {
 
 pub fn canvas_height_for_monitor(mon_w: i32, mon_h: i32, canvas_w: u32) -> u32 {
     let aspect = mon_h as f64 / (mon_w.max(1) as f64);
-    ((canvas_w as f64 * aspect).round_ties_even() as u32).clamp(204, 332)
+    let max_h = if canvas_w <= 600 { 332 } else { 420 };
+    ((canvas_w as f64 * aspect).round_ties_even() as u32).clamp(204, max_h)
+}
+
+/// Compute exact real pixel dimensions for all 7 HUD overlays directly from the layout builders
+/// so the Live-Verschieber canvas always shows true monitor-proportional sizes (even when disabled).
+pub fn estimate_overlay_dims(config: &Config) -> HashMap<&'static str, (i32, i32)> {
+    use et_core::history::demo_cells;
+    use et_core::layout::{
+        build_chase_layout, build_gamepad_layout, build_history_layout, build_layout,
+        build_map_layout, build_moonwalk_layout, build_record_layout, build_stats_layout_custom,
+    };
+
+    let mut dims = HashMap::with_capacity(7);
+
+    let in_eff = config.effective_scale(config.scale);
+    let (in_w, in_h) = match config.input_mode.as_str() {
+        "xbox" => {
+            let l = build_gamepad_layout("xbox", in_eff);
+            (l.window_width, l.window_height)
+        }
+        "playstation" => {
+            let l = build_gamepad_layout("playstation", in_eff);
+            (l.window_width, l.window_height)
+        }
+        _ => {
+            let l = build_layout(
+                in_eff,
+                config.show_numbers,
+                config.show_mouse,
+                config.show_m4,
+                config.show_m5,
+                config.show_extra_keys,
+            );
+            (l.window_width, l.window_height)
+        }
+    };
+    dims.insert("input", (in_w.round() as i32, in_h.round() as i32));
+
+    let hist_cells = demo_cells(config.history_limit as usize, &config.history_role);
+    let h_lay = build_history_layout(
+        &hist_cells,
+        config.effective_scale(config.history_scale),
+        config.history_header,
+    );
+    dims.insert(
+        "history",
+        (h_lay.window_width.round() as i32, h_lay.window_height.round() as i32),
+    );
+
+    let s_lay = build_stats_layout_custom(
+        config.stats_show_overall,
+        config.stats_show_survivor,
+        config.stats_show_killer,
+        config.stats_show_session,
+        config.stats_show_recent_survivor,
+        config.stats_show_recent_killer,
+        config.stats_show_matchups,
+        config.effective_scale(config.stats_scale),
+    );
+    dims.insert(
+        "stats",
+        (s_lay.window_width.round() as i32, s_lay.window_height.round() as i32),
+    );
+
+    let c_lay = build_chase_layout(
+        (config.chase_limit as usize).min(4),
+        config.effective_scale(config.chase_scale),
+        config.chase_stats,
+    );
+    dims.insert(
+        "chase",
+        (c_lay.window_width.round() as i32, c_lay.window_height.round() as i32),
+    );
+
+    let r_lay = build_record_layout(config.effective_scale(config.record_scale), false);
+    dims.insert(
+        "record",
+        (r_lay.window_width.round() as i32, r_lay.window_height.round() as i32),
+    );
+
+    let m_lay = build_map_layout(
+        "active",
+        1,
+        false,
+        config.effective_scale(config.map_scale),
+        5,
+        &config.map_display_mode,
+    );
+    dims.insert(
+        "map",
+        (m_lay.window_width.round() as i32, m_lay.window_height.round() as i32),
+    );
+
+    let mw_lay = build_moonwalk_layout(config.effective_scale(config.moonwalk_scale));
+    dims.insert(
+        "moonwalk",
+        (mw_lay.window_width.round() as i32, mw_lay.window_height.round() as i32),
+    );
+
+    dims
 }
 
 pub fn snap_points_canvas(cw: f64, ch: f64) -> Vec<(&'static str, f64, f64)> {
@@ -250,11 +351,71 @@ pub fn canvas_box_for_item(
     let (ox, oy) = item_origin(config, item_id, mon_w, mon_h, win_w, win_h);
     let sx = cw / (mon_w.max(1) as f64);
     let sy = ch / (mon_h.max(1) as f64);
-    let bw = (win_w as f64 * sx).max(38.0);
-    let bh = (win_h as f64 * sy).max(18.0);
+    // Preserve true monitor-proportional dimensions (only guard tiny visibility minimum).
+    let bw = (win_w as f64 * sx).max(16.0).min(cw);
+    let bh = (win_h as f64 * sy).max(12.0).min(ch);
     let bx = (ox as f64 * sx).clamp(0.0, (cw - bw).max(0.0));
     let by = (oy as f64 * sy).clamp(0.0, (ch - bh).max(0.0));
     (bx, by, bw, bh)
+}
+
+/// Hit-test the bottom-right direct-resize handle of an overlay box on the canvas.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_canvas_resize_handle(
+    config: &Config,
+    x: f64,
+    y: f64,
+    cw: f64,
+    ch: f64,
+    mon_w: i32,
+    mon_h: i32,
+    dims: &HashMap<&'static str, (i32, i32)>,
+    selected_item: &str,
+) -> Option<&'static str> {
+    let mut order: Vec<&'static str> = Vec::with_capacity(OVERLAY_ITEMS.len());
+    if let Some(&(id, _, _)) = OVERLAY_ITEMS.iter().find(|it| it.0 == selected_item) {
+        order.push(id);
+    }
+    for &(id, _, _) in OVERLAY_ITEMS.iter().rev() {
+        if id != selected_item {
+            order.push(id);
+        }
+    }
+    let hs = RESIZE_HANDLE_HIT_PX;
+    for item_id in order {
+        let (bx, by, bw, bh) = canvas_box_for_item(config, item_id, cw, ch, mon_w, mon_h, dims);
+        let hx0 = (bx + bw - hs).max(bx + bw * 0.55);
+        let hy0 = (by + bh - hs).max(by + bh * 0.45);
+        if x >= hx0 && x <= bx + bw + 3.0 && y >= hy0 && y <= by + bh + 3.0 {
+            return Some(item_id);
+        }
+    }
+    None
+}
+
+/// Convert a corner resize drag delta into a clamped `[0.6, 2.0]` scale multiplier.
+pub fn compute_canvas_resize_scale(
+    start_scale: f64,
+    start_box_w: f64,
+    start_box_h: f64,
+    dx: f64,
+    dy: f64,
+    fine_step: bool,
+) -> f64 {
+    let rw = ((start_box_w + dx) / start_box_w.max(12.0)).max(0.2);
+    let rh = ((start_box_h + dy) / start_box_h.max(10.0)).max(0.2);
+    // Use dominant axis ratio (or diagonal average when dragging diagonally) for intuitive resizing.
+    let ratio = if dx.abs() > dy.abs() * 1.6 {
+        rw
+    } else if dy.abs() > dx.abs() * 1.6 {
+        rh
+    } else {
+        (rw + rh) * 0.5
+    };
+    let raw = (start_scale * ratio).clamp(0.6, 2.0);
+    let step = if fine_step { 0.01 } else { 0.05 };
+    let snapped = ((raw / step).round() * step).clamp(0.6, 2.0);
+    (snapped * 100.0).round_ties_even() / 100.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +527,39 @@ pub fn draw_monitor_canvas(
     selected_item: &str,
     hover_item: Option<&str>,
     hover_snap: Option<&str>,
+) {
+    draw_monitor_canvas_ext(
+        c,
+        ox,
+        oy,
+        width,
+        height,
+        config,
+        mon_w,
+        mon_h,
+        dims,
+        selected_item,
+        hover_item,
+        hover_snap,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_monitor_canvas_ext(
+    c: &mut Canvas<'_>,
+    ox: f32,
+    oy: f32,
+    width: f32,
+    height: f32,
+    config: &Config,
+    mon_w: i32,
+    mon_h: i32,
+    dims: &HashMap<&'static str, (i32, i32)>,
+    selected_item: &str,
+    hover_item: Option<&str>,
+    hover_snap: Option<&str>,
+    hover_resize: Option<&str>,
 ) {
     c.with_clip(ox, oy, width, height, |cc| {
         cc.fill_rect(ox, oy, width, height, (ET_BG.0, ET_BG.1, ET_BG.2, 1.0));
@@ -481,18 +675,60 @@ pub fn draw_monitor_canvas(
                 format!("{shown_lbl} · off")
             };
             let fg_a = if enabled || selected { 0.98 } else { 0.50 };
+            let show_dims_sub = selected && rh >= 30.0 && rw >= 58.0;
+            let lbl_y = if show_dims_sub { ry + rh * 0.40 } else { ry + rh * 0.50 };
             cc.draw_text(
                 &tag,
                 rx + rw / 2.0,
-                ry + rh / 2.0,
-                8.5,
+                lbl_y,
+                if rh < 18.0 { 7.5 } else { 8.5 },
                 (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, fg_a),
                 &config.font,
                 selected,
                 TextAlign::Center,
                 false,
-                None,
+                Some((rw - 8.0).max(12.0)),
             );
+            if show_dims_sub {
+                let (pw, ph) = dims.get(item_id).copied().unwrap_or((0, 0));
+                let eff = config.effective_scale(get_item_scale(config, item_id));
+                cc.draw_text(
+                    &format!("{pw}×{ph} · {eff:.2}×"),
+                    rx + rw / 2.0,
+                    ry + rh * 0.70,
+                    7.2,
+                    (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 0.92),
+                    &config.font,
+                    false,
+                    TextAlign::Center,
+                    false,
+                    Some((rw - 10.0).max(12.0)),
+                );
+            }
+
+            // Direct drag-resize grip handle on bottom-right corner of selected or hovered box
+            if selected || hovered || hover_resize == Some(item_id) {
+                let grip = 6.0_f32.min(rw * 0.35).min(rh * 0.45);
+                let gx = rx + rw - grip;
+                let gy = ry + rh - grip;
+                let active_grip = hover_resize == Some(item_id);
+                let gcol = if active_grip {
+                    (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0)
+                } else if selected {
+                    (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 0.95)
+                } else {
+                    (rgb.0, rgb.1, rgb.2, 0.85)
+                };
+                cc.fill_rect(gx, gy, grip, grip, gcol);
+                cc.stroke_rect(
+                    gx + 0.5,
+                    gy + 0.5,
+                    (grip - 1.0).max(1.0),
+                    (grip - 1.0).max(1.0),
+                    (ET_BG.0, ET_BG.1, ET_BG.2, 0.95),
+                    1.0,
+                );
+            }
         }
     });
 }

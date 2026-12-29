@@ -19,8 +19,9 @@ use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
@@ -34,10 +35,16 @@ use windows::Win32::Security::Credentials::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, OpenClipboard,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock, HGLOBAL};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowTextW, IsWindowVisible,
+};
 
 use crate::platform::{MonitorInfo, PlatformEvent, PlatformSystem};
 
@@ -83,30 +90,24 @@ impl PlatformSystem for WindowsSystem {
                 return (t, true);
             }
         }
-        let target = wide_z(CRED_TARGET);
-        let mut pcred: *mut CREDENTIALW = std::ptr::null_mut();
-        let ok = unsafe {
-            CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0, &mut pcred).is_ok()
-        };
-        if !ok || pcred.is_null() {
-            return (String::new(), true);
-        }
-        let token = unsafe {
-            let cred = &*pcred;
-            if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
-                let bytes = std::slice::from_raw_parts(
-                    cred.CredentialBlob,
-                    cred.CredentialBlobSize as usize,
-                );
-                String::from_utf8_lossy(bytes).trim().to_string()
-            } else {
-                String::new()
+        // 1. Canonical Rust v2 Credential Manager entry, then automatic fallback to Python v0.6–v0.10 WinVault entries
+        let targets = [
+            CRED_TARGET,
+            "io.github.entitytracker.EntityTrackerHud",
+            "entity-tracker@io.github.entitytracker.EntityTrackerHud",
+            "io.github.diononline.DbdInputOverlay",
+            "entity-tracker@io.github.diononline.DbdInputOverlay",
+        ];
+        for (idx, tgt) in targets.iter().enumerate() {
+            if let Some(tok) = read_win32_cred_target(tgt) {
+                if idx > 0 {
+                    // Mirror migrated Python token into canonical Rust entry non-destructively
+                    let _ = self.save_token(&tok);
+                }
+                return (tok, true);
             }
-        };
-        unsafe {
-            CredFree(pcred as *const _);
         }
-        (token, true)
+        (String::new(), true)
     }
 
     fn save_token(&self, token: &str) -> (bool, String) {
@@ -132,8 +133,17 @@ impl PlatformSystem for WindowsSystem {
     }
 
     fn clear_token(&self) -> (bool, String) {
-        let target = wide_z(CRED_TARGET);
-        let _ = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0) };
+        let targets = [
+            CRED_TARGET,
+            "io.github.entitytracker.EntityTrackerHud",
+            "entity-tracker@io.github.entitytracker.EntityTrackerHud",
+            "io.github.diononline.DbdInputOverlay",
+            "entity-tracker@io.github.diononline.DbdInputOverlay",
+        ];
+        for tgt in targets {
+            let target = wide_z(tgt);
+            let _ = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0) };
+        }
         (
             true,
             "Removed API token from Windows Credential Manager".to_string(),
@@ -199,7 +209,46 @@ impl PlatformSystem for WindowsSystem {
     }
 
     fn active_monitor_name(&self) -> String {
-        String::new()
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return String::new();
+            }
+            monitor_name_for_hwnd(hwnd).unwrap_or_default()
+        }
+    }
+
+    fn dbd_monitor_name(&self) -> Option<String> {
+        let mut found: Option<String> = None;
+        unsafe extern "system" fn enum_win(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+                if title.contains("dead by daylight") || title.contains("deadbydaylight") {
+                    if let Some(mon) = monitor_name_for_hwnd(hwnd) {
+                        let out = &mut *(lparam.0 as *mut Option<String>);
+                        *out = Some(mon);
+                        return BOOL(0);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_win),
+                LPARAM(&mut found as *mut Option<String> as isize),
+            );
+        }
+        found
+    }
+
+    fn read_clipboard_text(&self) -> Option<String> {
+        read_win32_clipboard_text()
     }
 
     fn is_dbd_focused(&self) -> bool {
@@ -277,6 +326,136 @@ impl PlatformSystem for WindowsSystem {
             }
         }
     }
+}
+
+fn read_win32_cred_target(target_name: &str) -> Option<String> {
+    let target = wide_z(target_name);
+    let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
+    unsafe {
+        if CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0, &mut ptr).is_err()
+            || ptr.is_null()
+        {
+            return None;
+        }
+        let cred = &*ptr;
+        let raw = if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+            let slice =
+                std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+            // Python `keyring` WinVaultKeyring stores blobs as UTF-16LE, whereas Rust stores UTF-8.
+            let is_utf16le = slice.len() >= 2
+                && slice.len() % 2 == 0
+                && (slice.starts_with(&[0xFF, 0xFE]) || slice.iter().any(|&b| b == 0));
+            if is_utf16le {
+                let start = if slice.starts_with(&[0xFF, 0xFE]) { 2 } else { 0 };
+                let u16s: Vec<u16> = slice[start..]
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string()
+            } else {
+                String::from_utf8_lossy(slice)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string()
+            }
+        } else {
+            String::new()
+        };
+        CredFree(ptr as *const _);
+        let clean = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+            .unwrap_or(&raw)
+            .trim()
+            .to_string();
+        (!clean.is_empty()).then_some(clean)
+    }
+}
+
+fn monitor_name_for_hwnd(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo).as_bool() {
+            let end = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let raw = String::from_utf16_lossy(&info.szDevice[..end]);
+            let name = raw.trim_start_matches(r"\\.\").to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Read UTF-16 text from the Win32 clipboard (`CF_UNICODETEXT = 13`).
+pub fn read_win32_clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let res = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 65536 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hglobal);
+            (!text.is_empty()).then_some(text)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+/// Background monitor / Dead by Daylight window output watcher on Windows.
+pub fn spawn_monitor_watcher(
+    sys: Arc<dyn PlatformSystem>,
+    tx: Sender<PlatformEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = thread::Builder::new()
+        .name("et-win-monitor-watch".to_string())
+        .spawn(move || {
+            let mut last_state: Option<(Vec<MonitorInfo>, Option<String>, String)> = None;
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1500));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let monitors = sys.detect_monitors();
+                let dbd_monitor = sys.dbd_monitor_name();
+                let active_monitor = sys.active_monitor_name();
+                let cur = (monitors.clone(), dbd_monitor.clone(), active_monitor.clone());
+                if last_state.as_ref() != Some(&cur) {
+                    last_state = Some(cur);
+                    let _ = tx.send(PlatformEvent::MonitorUpdate {
+                        monitors,
+                        dbd_monitor,
+                        active_monitor,
+                    });
+                }
+            }
+        });
 }
 
 fn capture_region_png_gdi(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {

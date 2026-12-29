@@ -1,4 +1,4 @@
-//! Pure-Rust 0 px Seamless Tiling Obsidian Settings UI (`656 × 736`) built directly on `et-render`.
+//! Pure-Rust 0 px Seamless Tiling Obsidian Settings UI (`1140 × 760`) built directly on `et-render`.
 //!
 //! Renders pixel-identically on Linux (Wayland `xdg_toplevel` / X11) and Windows (`CreateWindowExW` +
 //! `StretchDIBits`) with zero GTK, tkinter, or GPU dependencies, and is 100% headlessly testable.
@@ -8,13 +8,13 @@ pub mod widgets;
 
 use std::collections::HashMap;
 
-use et_core::chase::F_KEYS;
 use et_core::colors::{
-    is_valid_hex, parse_hex_default, ET_BG, ET_BLOOD, ET_BORDER, ET_BORDER_STRONG, ET_PANEL,
-    ET_PANEL_2, ET_TEXT, ET_TEXT_BRIGHT, ET_TEXT_DIM,
+    is_valid_hex, parse_hex_default, ET_AMBER, ET_BG, ET_BLOOD, ET_BORDER, ET_BORDER_STRONG,
+    ET_GOOD, ET_PANEL, ET_PANEL_2, ET_PANEL_HI, ET_SURVIVOR, ET_TEXT, ET_TEXT_BRIGHT, ET_TEXT_DIM,
 };
 use et_core::config::{
-    normalize_key_bindings, Config, BINDABLE_KEYS, INPUT_MODES, MAP_DISPLAY_MODES, REBINDABLE_SLOTS,
+    format_hotkey_label, is_valid_hotkey, normalize_key_bindings, Config, BINDABLE_KEYS,
+    INPUT_MODES, MAP_DISPLAY_MODES, REBINDABLE_SLOTS,
 };
 use et_core::history::{HISTORY_ROLES, PALETTES, STATS_PERIODS};
 use et_core::map_callout::{MapCalloutState, MapCatalog};
@@ -23,12 +23,13 @@ use et_core::recorder::AUTO_START_MODES;
 use et_core::VERSION;
 use et_render::canvas::{Canvas, TextAlign, TextEngine};
 use et_render::settings_canvas::{
-    canvas_height_for_monitor, compute_canvas_drag_ratios, draw_monitor_canvas, get_item_scale,
-    hit_test_canvas_item, hit_test_canvas_snap, item_enabled, item_origin, set_item_ratios,
-    set_item_scale, CANVAS_WIDTH, OVERLAY_ITEMS, SNAP_EDGE_MARGIN_PX, SWATCHES, WINDOW_HEIGHT,
+    canvas_box_for_item, compute_canvas_drag_ratios, compute_canvas_resize_scale,
+    draw_monitor_canvas_ext, estimate_overlay_dims, get_item_scale, hit_test_canvas_item,
+    hit_test_canvas_resize_handle, hit_test_canvas_snap, item_enabled, item_origin,
+    set_item_ratios, set_item_scale, OVERLAY_ITEMS, SNAP_EDGE_MARGIN_PX, SWATCHES, WINDOW_HEIGHT,
     WINDOW_WIDTH,
 };
-use et_render::sigil::{draw_hud_sigil, draw_overlays_hub_mark};
+use et_render::sigil::draw_hud_sigil;
 use tiny_skia::Pixmap;
 
 use crate::events::{
@@ -39,6 +40,8 @@ use crate::widgets::{
     draw_space_header, draw_switch, draw_text_entry, ButtonStyle, Rect, ET_ACTIVE_BG, ET_DANGER_BG,
     ET_TOPBAR_BG,
 };
+
+pub const SIDEBAR_WIDTH: f32 = 176.0;
 
 pub const PALETTE_LABELS: &[&str] = &[
     "Entity Tracker (Green / Red)",
@@ -77,6 +80,39 @@ pub const STATS_PERIOD_LABELS: &[&str] = &[
     "This month",
 ];
 
+/// Every configurable global & callout hotkey exposed in the Controls tab.
+pub const ALL_HOTKEY_FIELDS: &[&str] = &[
+    "settings_hotkey",
+    "record_toggle_key",
+    "highlight_bookmark_key",
+    "chase_toggle_key",
+    "chase_cancel_key",
+    "chase_reset_key",
+    "map_picker_key",
+    "map_picker_alt_key",
+    "map_mode_cycle_key",
+    "map_hide_key",
+    "map_flip_key",
+    "map_rescan_key",
+    "map_idle_key",
+    "map_prev_realm_key",
+    "map_next_realm_key",
+    "map_prev_map_key",
+    "map_next_map_key",
+    "map_prev_variant_key",
+    "map_next_variant_key",
+];
+
+const OVERLAY_TOGGLES: &[(&str, &str)] = &[
+    ("input", "show_input"),
+    ("history", "show_history"),
+    ("stats", "show_stats"),
+    ("chase", "show_chase"),
+    ("record", "show_recording"),
+    ("map", "show_map"),
+    ("moonwalk", "show_moonwalk"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TextFieldId {
     AccentHex,
@@ -86,21 +122,13 @@ enum TextFieldId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DropdownId {
     Monitor,
-    SettingsHotkey,
     AutoStartMode,
-    RecordToggleKey,
-    HighlightBookmarkKey,
     InputMode,
     KeybindSlot(String),
-    ChaseToggleKey,
-    ChaseCancelKey,
-    ChaseResetKey,
     HistoryRole,
     HistoryPalette,
     StatsPeriod,
     MapDisplayMode,
-    MapPickerKey,
-    MapModeCycleKey,
     MapRealm,
     MapName,
     MapVariant,
@@ -109,7 +137,7 @@ enum DropdownId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderId {
     MasterScale,
-    ItemScale,
+    ItemScale(usize),
     RecordMinMinutes,
     RecordWarnMinutes,
     RecordIdleSeconds,
@@ -125,15 +153,20 @@ enum HitId {
     TopbarDrag,
     CloseBtn,
     Tab(SettingsTab),
+    OpenControlsTab,
+    JumpLayoutItem(&'static str),
     UpdateCheckBtn,
     UpdateApplyBtn,
     GrantInputAccessBtn,
     Canvas,
     SelectItem(&'static str),
+    CenterSelectedBtn,
+    ResetSelectedPosBtn,
     Switch(&'static str),
     Slider(SliderId),
     Dropdown(DropdownId),
     TextField(TextFieldId),
+    TokenPasteBtn,
     TokenPeekBtn,
     TokenSaveBtn,
     TokenClearBtn,
@@ -147,6 +180,9 @@ enum HitId {
     MapIdleBtn,
     MapRescanBtn,
     SyncCatalogBtn,
+    BindHotkey(&'static str),
+    ClearHotkey(&'static str),
+    ResetAllHotkeysBtn,
     ResetDefaultsBtn,
     QuitBtn,
     DoneBtn,
@@ -170,12 +206,22 @@ struct OpenPopup {
     row_h: f32,
 }
 
+#[derive(Debug, Clone)]
+struct ResizeDragState {
+    item_id: &'static str,
+    scale_all: bool,
+    start_mouse: (f32, f32),
+    start_box: (f64, f64),
+    start_scale: f64,
+}
+
 pub struct SettingsUi {
     pub width: u32,
     pub height: u32,
     pub active_tab: SettingsTab,
     pub selected_item: &'static str,
     pub monitor_size: (i32, i32),
+    pub active_monitor_name: String,
     pub monitor_names: Vec<String>,
     pub overlay_dims: HashMap<&'static str, (i32, i32)>,
     pub has_saved_token: bool,
@@ -187,19 +233,22 @@ pub struct SettingsUi {
     pub is_linux: bool,
 
     // Interactive widget state
-    scroll_y: [f32; 5],
-    max_scroll_y: f32,
+    scroll_y: [f32; 8],
+    pub max_scroll_y: f32,
     body_rect: Rect,
     canvas_rect: Rect,
     hover_pos: Option<(f32, f32)>,
     hover_canvas_item: Option<&'static str>,
     hover_canvas_snap: Option<&'static str>,
+    hover_canvas_resize: Option<&'static str>,
     drag_canvas_item: Option<&'static str>,
     drag_canvas_start_mouse: (f32, f32),
     drag_canvas_start_origin: (f64, f64),
+    resize_drag: Option<ResizeDragState>,
     dragging_slider: Option<(SliderId, Rect)>,
     open_popup: Option<OpenPopup>,
     focused_field: Option<TextFieldId>,
+    listening_hotkey: Option<&'static str>,
     hex_buffer: String,
     token_buffer: String,
     token_masked: bool,
@@ -209,13 +258,15 @@ pub struct SettingsUi {
 
 impl SettingsUi {
     pub fn new(config: &Config, monitor_names: Vec<String>, is_linux: bool) -> Self {
-        let mut overlay_dims = HashMap::new();
-        overlay_dims.insert("input", (240, 120));
-        overlay_dims.insert("history", (160, 56));
-        overlay_dims.insert("stats", (346, 108));
-        overlay_dims.insert("chase", (240, 62));
-        overlay_dims.insert("record", (180, 48));
-        overlay_dims.insert("map", (244, 276));
+        let overlay_dims = estimate_overlay_dims(config);
+        let active_monitor_name = if config.output.is_empty() {
+            monitor_names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Primary".to_string())
+        } else {
+            config.output.clone()
+        };
 
         Self {
             width: WINDOW_WIDTH,
@@ -223,6 +274,7 @@ impl SettingsUi {
             active_tab: SettingsTab::Layout,
             selected_item: "input",
             monitor_size: (2560, 1440),
+            active_monitor_name,
             monitor_names,
             overlay_dims,
             has_saved_token: false,
@@ -231,7 +283,7 @@ impl SettingsUi {
             map_status_note: String::new(),
             update_banner: UpdateBannerState {
                 busy: false,
-                button_label: format!("v{VERSION} · Check updates"),
+                button_label: format!("v{VERSION} · Updates"),
                 visible: false,
                 message: String::new(),
                 can_apply: false,
@@ -239,19 +291,27 @@ impl SettingsUi {
             },
             input_access: InputAccessState::default(),
             is_linux,
-            scroll_y: [0.0; 5],
+            scroll_y: [0.0; 8],
             max_scroll_y: 0.0,
-            body_rect: Rect::new(0.0, 148.0, WINDOW_WIDTH as f32, 536.0),
+            body_rect: Rect::new(
+                SIDEBAR_WIDTH,
+                44.0,
+                WINDOW_WIDTH as f32 - SIDEBAR_WIDTH,
+                WINDOW_HEIGHT as f32 - 88.0,
+            ),
             canvas_rect: Rect::default(),
             hover_pos: None,
             hover_canvas_item: None,
             hover_canvas_snap: None,
+            hover_canvas_resize: None,
             drag_canvas_item: None,
             drag_canvas_start_mouse: (0.0, 0.0),
             drag_canvas_start_origin: (0.0, 0.0),
+            resize_drag: None,
             dragging_slider: None,
             open_popup: None,
             focused_field: None,
+            listening_hotkey: None,
             hex_buffer: config.accent.clone(),
             token_buffer: String::new(),
             token_masked: true,
@@ -262,6 +322,36 @@ impl SettingsUi {
 
     pub fn is_text_entry_focused(&self) -> bool {
         self.focused_field.is_some()
+    }
+
+    pub fn is_capturing_hotkey(&self) -> bool {
+        self.listening_hotkey.is_some()
+    }
+
+    pub fn cancel_hotkey_capture(&mut self) {
+        self.listening_hotkey = None;
+    }
+
+    /// Capture a passive OS key token while the user is rebinding a control in the Controls tab.
+    pub fn capture_hotkey_token(
+        &mut self,
+        token: &str,
+        config: &mut Config,
+    ) -> Vec<SettingsAction> {
+        let mut actions = Vec::new();
+        let Some(field) = self.listening_hotkey else {
+            return actions;
+        };
+        let norm = token.trim().to_uppercase();
+        if norm == "ESC" || norm == "ESCAPE" {
+            self.listening_hotkey = None;
+            return actions;
+        }
+        if !norm.is_empty() && is_valid_hotkey(&norm) && config.set_hotkey_field(field, &norm) {
+            self.listening_hotkey = None;
+            actions.push(SettingsAction::ConfigChanged(field.to_string()));
+        }
+        actions
     }
 
     pub fn sync_from_config(&mut self, config: &Config) {
@@ -276,21 +366,33 @@ impl SettingsUi {
     }
 
     pub fn set_overlay_dims(&mut self, dims: HashMap<&'static str, (i32, i32)>) {
-        self.overlay_dims = dims;
+        for (k, v) in dims {
+            if v.0 > 0 && v.1 > 0 {
+                self.overlay_dims.insert(k, v);
+            }
+        }
+    }
+
+    pub fn set_active_monitor_info(&mut self, name: String, width: i32, height: i32) {
+        self.active_monitor_name = name;
+        self.monitor_size = (width.max(320), height.max(240));
     }
 
     fn tab_idx(tab: SettingsTab) -> usize {
         match tab {
             SettingsTab::Layout => 0,
-            SettingsTab::Recording => 1,
-            SettingsTab::InputChase => 2,
+            SettingsTab::Input => 1,
+            SettingsTab::Moonwalk => 2,
             SettingsTab::History => 3,
-            SettingsTab::Maps => 4,
+            SettingsTab::Chase => 4,
+            SettingsTab::Recording => 5,
+            SettingsTab::Maps => 6,
+            SettingsTab::Controls => 7,
         }
     }
 
     fn monitor_labels(&self, config: &Config) -> Vec<String> {
-        let mut labels = vec!["Active display".to_string()];
+        let mut labels = vec!["Auto (DBD / Active)".to_string()];
         for name in &self.monitor_names {
             if !labels.contains(name) {
                 labels.push(name.clone());
@@ -319,10 +421,6 @@ impl SettingsUi {
                 };
                 (labels, sel)
             }
-            DropdownId::SettingsHotkey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.settings_hotkey).unwrap_or(7),
-            ),
             DropdownId::AutoStartMode => (
                 AUTO_START_LABELS.iter().map(|s| s.to_string()).collect(),
                 AUTO_START_MODES
@@ -330,20 +428,12 @@ impl SettingsUi {
                     .position(|&m| m == config.record_auto_start)
                     .unwrap_or(0),
             ),
-            DropdownId::RecordToggleKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.record_toggle_key).unwrap_or(3),
-            ),
-            DropdownId::HighlightBookmarkKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS
-                    .iter()
-                    .position(|&k| k == config.highlight_bookmark_key)
-                    .unwrap_or(6),
-            ),
             DropdownId::InputMode => (
                 INPUT_MODE_LABELS.iter().map(|s| s.to_string()).collect(),
-                INPUT_MODES.iter().position(|&m| m == config.input_mode).unwrap_or(0),
+                INPUT_MODES
+                    .iter()
+                    .position(|&m| m == config.input_mode)
+                    .unwrap_or(0),
             ),
             DropdownId::KeybindSlot(slot) => {
                 let bound = config.bound_key(slot);
@@ -352,29 +442,26 @@ impl SettingsUi {
                     BINDABLE_KEYS.iter().position(|&k| k == bound).unwrap_or(0),
                 )
             }
-            DropdownId::ChaseToggleKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.chase_toggle_key).unwrap_or(5),
-            ),
-            DropdownId::ChaseCancelKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.chase_cancel_key).unwrap_or(6),
-            ),
-            DropdownId::ChaseResetKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.chase_reset_key).unwrap_or(9),
-            ),
             DropdownId::HistoryRole => (
                 HISTORY_ROLE_LABELS.iter().map(|s| s.to_string()).collect(),
-                HISTORY_ROLES.iter().position(|&r| r == config.history_role).unwrap_or(0),
+                HISTORY_ROLES
+                    .iter()
+                    .position(|&r| r == config.history_role)
+                    .unwrap_or(0),
             ),
             DropdownId::HistoryPalette => (
                 PALETTE_LABELS.iter().map(|s| s.to_string()).collect(),
-                PALETTES.iter().position(|&p| p == config.history_palette).unwrap_or(0),
+                PALETTES
+                    .iter()
+                    .position(|&p| p == config.history_palette)
+                    .unwrap_or(0),
             ),
             DropdownId::StatsPeriod => (
                 STATS_PERIOD_LABELS.iter().map(|s| s.to_string()).collect(),
-                STATS_PERIODS.iter().position(|&p| p == config.stats_period).unwrap_or(0),
+                STATS_PERIODS
+                    .iter()
+                    .position(|&p| p == config.stats_period)
+                    .unwrap_or(0),
             ),
             DropdownId::MapDisplayMode => (
                 MAP_DISPLAY_LABELS.iter().map(|s| s.to_string()).collect(),
@@ -382,14 +469,6 @@ impl SettingsUi {
                     .iter()
                     .position(|&m| m == config.map_display_mode)
                     .unwrap_or(0),
-            ),
-            DropdownId::MapPickerKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.map_picker_key).unwrap_or(4),
-            ),
-            DropdownId::MapModeCycleKey => (
-                F_KEYS.iter().map(|s| s.to_string()).collect(),
-                F_KEYS.iter().position(|&k| k == config.map_mode_cycle_key).unwrap_or(3),
             ),
             DropdownId::MapRealm => {
                 if let Some(cat) = catalog {
@@ -482,33 +561,18 @@ impl SettingsUi {
                     actions.push(SettingsAction::ConfigChanged("output".to_string()));
                 }
             }
-            DropdownId::SettingsHotkey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.settings_hotkey = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("settings_hotkey".to_string()));
-                }
-            }
             DropdownId::AutoStartMode => {
                 if let Some(&m) = AUTO_START_MODES.get(sel) {
                     config.record_auto_start = m.to_string();
-                    actions.push(SettingsAction::ConfigChanged("record_auto_start".to_string()));
-                }
-            }
-            DropdownId::RecordToggleKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.record_toggle_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("record_toggle_key".to_string()));
-                }
-            }
-            DropdownId::HighlightBookmarkKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.highlight_bookmark_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("highlight_bookmark_key".to_string()));
+                    actions.push(SettingsAction::ConfigChanged(
+                        "record_auto_start".to_string(),
+                    ));
                 }
             }
             DropdownId::InputMode => {
                 if let Some(&m) = INPUT_MODES.get(sel) {
                     config.input_mode = m.to_string();
+                    self.overlay_dims = estimate_overlay_dims(config);
                     actions.push(SettingsAction::ConfigChanged("input_mode".to_string()));
                 }
             }
@@ -522,24 +586,6 @@ impl SettingsUi {
                     }
                     config.key_bindings = normalize_key_bindings(&map);
                     actions.push(SettingsAction::ConfigChanged("key_bindings".to_string()));
-                }
-            }
-            DropdownId::ChaseToggleKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.chase_toggle_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("chase_toggle_key".to_string()));
-                }
-            }
-            DropdownId::ChaseCancelKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.chase_cancel_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("chase_cancel_key".to_string()));
-                }
-            }
-            DropdownId::ChaseResetKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.chase_reset_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("chase_reset_key".to_string()));
                 }
             }
             DropdownId::HistoryRole => {
@@ -563,19 +609,10 @@ impl SettingsUi {
             DropdownId::MapDisplayMode => {
                 if let Some(&m) = MAP_DISPLAY_MODES.get(sel) {
                     config.map_display_mode = m.to_string();
-                    actions.push(SettingsAction::ConfigChanged("map_display_mode".to_string()));
-                }
-            }
-            DropdownId::MapPickerKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.map_picker_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("map_picker_key".to_string()));
-                }
-            }
-            DropdownId::MapModeCycleKey => {
-                if let Some(&k) = F_KEYS.get(sel) {
-                    config.map_mode_cycle_key = k.to_string();
-                    actions.push(SettingsAction::ConfigChanged("map_mode_cycle_key".to_string()));
+                    self.overlay_dims = estimate_overlay_dims(config);
+                    actions.push(SettingsAction::ConfigChanged(
+                        "map_display_mode".to_string(),
+                    ));
                 }
             }
             DropdownId::MapRealm => {
@@ -622,7 +659,7 @@ impl SettingsUi {
     }
 
     fn update_slider_from_x(
-        &self,
+        &mut self,
         slider: SliderId,
         rect: Rect,
         px: f32,
@@ -639,16 +676,21 @@ impl SettingsUi {
                 let rounded = (stepped * 100.0).round() / 100.0;
                 if (config.master_scale - rounded).abs() > 1e-4 {
                     config.master_scale = rounded;
+                    self.overlay_dims = estimate_overlay_dims(config);
                     actions.push(SettingsAction::ConfigChanged("master_scale".to_string()));
                 }
             }
-            SliderId::ItemScale => {
-                let raw = 0.6 + frac * 1.4;
-                let stepped = ((raw / 0.05).round() * 0.05).clamp(0.6, 2.0);
-                let rounded = (stepped * 100.0).round() / 100.0;
-                if (get_item_scale(config, self.selected_item) - rounded).abs() > 1e-4 {
-                    let field = set_item_scale(config, self.selected_item, rounded);
-                    actions.push(SettingsAction::ConfigChanged(field.to_string()));
+            SliderId::ItemScale(idx) => {
+                if let Some(&(item_id, _, _)) = OVERLAY_ITEMS.get(idx) {
+                    self.selected_item = item_id;
+                    let raw = 0.6 + frac * 1.4;
+                    let stepped = ((raw / 0.05).round() * 0.05).clamp(0.6, 2.0);
+                    let rounded = (stepped * 100.0).round() / 100.0;
+                    if (get_item_scale(config, item_id) - rounded).abs() > 1e-4 {
+                        let field = set_item_scale(config, item_id, rounded);
+                        self.overlay_dims = estimate_overlay_dims(config);
+                        actions.push(SettingsAction::ConfigChanged(field.to_string()));
+                    }
                 }
             }
             SliderId::RecordMinMinutes => {
@@ -657,14 +699,18 @@ impl SettingsUi {
                 let sec = (stepped * 60.0).round() as i32;
                 if config.record_min_seconds != sec {
                     config.record_min_seconds = sec;
-                    actions.push(SettingsAction::ConfigChanged("record_min_seconds".to_string()));
+                    actions.push(SettingsAction::ConfigChanged(
+                        "record_min_seconds".to_string(),
+                    ));
                 }
             }
             SliderId::RecordWarnMinutes => {
                 let val = (1.0 + frac * 29.0).round().clamp(1.0, 30.0) as i32;
                 if config.record_warn_minutes != val {
                     config.record_warn_minutes = val;
-                    actions.push(SettingsAction::ConfigChanged("record_warn_minutes".to_string()));
+                    actions.push(SettingsAction::ConfigChanged(
+                        "record_warn_minutes".to_string(),
+                    ));
                 }
             }
             SliderId::RecordIdleSeconds => {
@@ -689,6 +735,7 @@ impl SettingsUi {
                 let val = (1.0 + frac * 14.0).round().clamp(1.0, 15.0) as i32;
                 if config.chase_limit != val {
                     config.chase_limit = val;
+                    self.overlay_dims = estimate_overlay_dims(config);
                     actions.push(SettingsAction::ConfigChanged("chase_limit".to_string()));
                 }
             }
@@ -699,13 +746,16 @@ impl SettingsUi {
                 let val = (((raw / 5.0).round() * 5.0).clamp(min_v, max_v)) as i32;
                 if config.moonwalk_target_ms != val {
                     config.moonwalk_target_ms = val;
-                    actions.push(SettingsAction::ConfigChanged("moonwalk_target_ms".to_string()));
+                    actions.push(SettingsAction::ConfigChanged(
+                        "moonwalk_target_ms".to_string(),
+                    ));
                 }
             }
             SliderId::HistoryLimit => {
                 let val = (5.0 + frac * 40.0).round().clamp(5.0, 45.0) as i32;
                 if config.history_limit != val {
                     config.history_limit = val;
+                    self.overlay_dims = estimate_overlay_dims(config);
                     actions.push(SettingsAction::ConfigChanged("history_limit".to_string()));
                 }
             }
@@ -852,6 +902,40 @@ impl SettingsUi {
         }
     }
 
+    fn clear_item_pos(config: &mut Config, item_id: &str) {
+        match item_id {
+            "input" => {
+                config.pos_x = None;
+                config.pos_y = None;
+            }
+            "history" => {
+                config.history_pos_x = None;
+                config.history_pos_y = None;
+            }
+            "stats" => {
+                config.stats_pos_x = None;
+                config.stats_pos_y = None;
+            }
+            "chase" => {
+                config.chase_pos_x = None;
+                config.chase_pos_y = None;
+            }
+            "record" => {
+                config.record_pos_x = None;
+                config.record_pos_y = None;
+            }
+            "map" => {
+                config.map_pos_x = None;
+                config.map_pos_y = None;
+            }
+            "moonwalk" => {
+                config.moonwalk_pos_x = None;
+                config.moonwalk_pos_y = None;
+            }
+            _ => {}
+        }
+    }
+
     fn hit_test(&self, x: f32, y: f32) -> Option<HitRegion> {
         for reg in self.hit_regions.iter().rev() {
             if reg.in_scroll_body && !self.body_rect.contains(x, y) {
@@ -862,6 +946,17 @@ impl SettingsUi {
             }
         }
         None
+    }
+
+    fn hotkey_conflict_counts(config: &Config) -> HashMap<String, usize> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for &field in ALL_HOTKEY_FIELDS {
+            let k = config.hotkey_field(field);
+            if !k.is_empty() {
+                *counts.entry(k.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     pub fn handle_event(
@@ -877,12 +972,39 @@ impl SettingsUi {
                 self.hover_pos = None;
                 self.hover_canvas_item = None;
                 self.hover_canvas_snap = None;
+                self.hover_canvas_resize = None;
             }
             UiEvent::PointerMove { x, y, mods } => {
                 self.hover_pos = Some((x, y));
 
                 if let Some((slider_id, rect)) = self.dragging_slider {
                     self.update_slider_from_x(slider_id, rect, x, config, &mut actions);
+                    return actions;
+                }
+
+                if let Some(rd) = self.resize_drag.clone() {
+                    let dx = (x - rd.start_mouse.0) as f64;
+                    let dy = (y - rd.start_mouse.1) as f64;
+                    let new_scale = compute_canvas_resize_scale(
+                        rd.start_scale,
+                        rd.start_box.0,
+                        rd.start_box.1,
+                        dx,
+                        dy,
+                        mods.shift,
+                    );
+                    if rd.scale_all {
+                        if (config.master_scale - new_scale).abs() > 1e-4 {
+                            config.master_scale = new_scale;
+                            self.overlay_dims = estimate_overlay_dims(config);
+                            actions
+                                .push(SettingsAction::ConfigChanged("master_scale".to_string()));
+                        }
+                    } else if (get_item_scale(config, rd.item_id) - new_scale).abs() > 1e-4 {
+                        let field = set_item_scale(config, rd.item_id, new_scale);
+                        self.overlay_dims = estimate_overlay_dims(config);
+                        actions.push(SettingsAction::ConfigChanged(field.to_string()));
+                    }
                     return actions;
                 }
 
@@ -924,7 +1046,7 @@ impl SettingsUi {
                     let cw = self.canvas_rect.w as f64;
                     let ch = self.canvas_rect.h as f64;
                     let (mon_w, mon_h) = self.monitor_size;
-                    let hit_item = hit_test_canvas_item(
+                    let hit_resize = hit_test_canvas_resize_handle(
                         config,
                         lx,
                         ly,
@@ -935,20 +1057,36 @@ impl SettingsUi {
                         &self.overlay_dims,
                         self.selected_item,
                     );
+                    let hit_item = hit_resize.or_else(|| {
+                        hit_test_canvas_item(
+                            config,
+                            lx,
+                            ly,
+                            cw,
+                            ch,
+                            mon_w,
+                            mon_h,
+                            &self.overlay_dims,
+                            self.selected_item,
+                        )
+                    });
                     let hit_snap = if hit_item.is_some() {
                         None
                     } else {
                         hit_test_canvas_snap(lx, ly, cw, ch)
                     };
+                    self.hover_canvas_resize = hit_resize;
                     self.hover_canvas_item = hit_item;
                     self.hover_canvas_snap = hit_snap;
                 } else {
+                    self.hover_canvas_resize = None;
                     self.hover_canvas_item = None;
                     self.hover_canvas_snap = None;
                 }
             }
             UiEvent::PointerUp { .. } => {
                 self.drag_canvas_item = None;
+                self.resize_drag = None;
                 self.dragging_slider = None;
             }
             UiEvent::Scroll { dy, .. } => {
@@ -963,10 +1101,13 @@ impl SettingsUi {
                     }
                     return actions;
                 }
-                let ti = Self::tab_idx(self.active_tab);
-                self.scroll_y[ti] = (self.scroll_y[ti] + dy * 42.0).clamp(0.0, self.max_scroll_y);
+                if self.max_scroll_y > 0.5 {
+                    let ti = Self::tab_idx(self.active_tab);
+                    self.scroll_y[ti] =
+                        (self.scroll_y[ti] + dy * 42.0).clamp(0.0, self.max_scroll_y);
+                }
             }
-            UiEvent::PointerDown { x, y, .. } => {
+            UiEvent::PointerDown { x, y, mods } => {
                 self.hover_pos = Some((x, y));
 
                 // 1. Active dropdown popup captures clicks first
@@ -989,14 +1130,15 @@ impl SettingsUi {
                         return actions;
                     } else {
                         self.open_popup = None;
-                        // Fall through so clicking another control responds immediately
                     }
                 }
 
-                // Clear text focus unless clicking inside a text entry
                 let hit = self.hit_test(x, y);
                 if !matches!(hit.as_ref().map(|h| &h.id), Some(HitId::TextField(_))) {
                     self.focused_field = None;
+                }
+                if !matches!(hit.as_ref().map(|h| &h.id), Some(HitId::BindHotkey(_))) {
+                    self.listening_hotkey = None;
                 }
 
                 let Some(reg) = hit else {
@@ -1009,6 +1151,13 @@ impl SettingsUi {
                     HitId::QuitBtn => actions.push(SettingsAction::QuitApp),
                     HitId::Tab(tab) => {
                         self.active_tab = tab;
+                    }
+                    HitId::OpenControlsTab => {
+                        self.active_tab = SettingsTab::Controls;
+                    }
+                    HitId::JumpLayoutItem(item_id) => {
+                        self.selected_item = item_id;
+                        self.active_tab = SettingsTab::Layout;
                     }
                     HitId::UpdateCheckBtn => {
                         if !self.update_banner.busy {
@@ -1031,7 +1180,40 @@ impl SettingsUi {
                         let cw = self.canvas_rect.w as f64;
                         let ch = self.canvas_rect.h as f64;
                         let (mon_w, mon_h) = self.monitor_size;
-                        if let Some(item_id) = hit_test_canvas_item(
+                        if let Some(item_id) = hit_test_canvas_resize_handle(
+                            config,
+                            lx,
+                            ly,
+                            cw,
+                            ch,
+                            mon_w,
+                            mon_h,
+                            &self.overlay_dims,
+                            self.selected_item,
+                        ) {
+                            self.selected_item = item_id;
+                            let (_, _, bw, bh) = canvas_box_for_item(
+                                config,
+                                item_id,
+                                cw,
+                                ch,
+                                mon_w,
+                                mon_h,
+                                &self.overlay_dims,
+                            );
+                            let scale_all = mods.ctrl;
+                            self.resize_drag = Some(ResizeDragState {
+                                item_id,
+                                scale_all,
+                                start_mouse: (x, y),
+                                start_box: (bw, bh),
+                                start_scale: if scale_all {
+                                    config.master_scale
+                                } else {
+                                    get_item_scale(config, item_id)
+                                },
+                            });
+                        } else if let Some(item_id) = hit_test_canvas_item(
                             config,
                             lx,
                             ly,
@@ -1082,8 +1264,19 @@ impl SettingsUi {
                     HitId::SelectItem(item_id) => {
                         self.selected_item = item_id;
                     }
+                    HitId::CenterSelectedBtn => {
+                        let item_id = self.selected_item;
+                        set_item_ratios(config, item_id, 0.5, 0.5);
+                        actions.push(SettingsAction::ConfigChanged(format!("pos_{item_id}")));
+                    }
+                    HitId::ResetSelectedPosBtn => {
+                        let item_id = self.selected_item;
+                        Self::clear_item_pos(config, item_id);
+                        actions.push(SettingsAction::ConfigChanged(format!("pos_{item_id}")));
+                    }
                     HitId::Switch(field) => {
                         if Self::toggle_switch_field(field, config) {
+                            self.overlay_dims = estimate_overlay_dims(config);
                             actions.push(SettingsAction::ConfigChanged(field.to_string()));
                         }
                     }
@@ -1100,9 +1293,9 @@ impl SettingsUi {
                         );
                         if !items.is_empty() {
                             let row_h = 26.0_f32;
-                            let visible_rows = items.len().min(8);
+                            let visible_rows = items.len().min(10);
                             let popup_h = visible_rows as f32 * row_h + 2.0;
-                            let popup_w = reg.rect.w.max(150.0).min(self.width as f32 - 20.0);
+                            let popup_w = reg.rect.w.max(160.0).min(self.width as f32 - 20.0);
                             let px = reg.rect.x.min(self.width as f32 - popup_w - 8.0).max(8.0);
                             let below_y = reg.rect.y + reg.rect.h + 1.0;
                             let py = if below_y + popup_h <= self.height as f32 - 6.0 {
@@ -1130,6 +1323,10 @@ impl SettingsUi {
                     HitId::TextField(tf) => {
                         self.focused_field = Some(tf);
                     }
+                    HitId::TokenPasteBtn => {
+                        self.focused_field = Some(TextFieldId::ApiToken);
+                        actions.push(SettingsAction::RequestPaste);
+                    }
                     HitId::TokenPeekBtn => {
                         self.token_masked = !self.token_masked;
                     }
@@ -1150,6 +1347,7 @@ impl SettingsUi {
                     }
                     HitId::MasterResetBtn => {
                         config.master_scale = 1.0;
+                        self.overlay_dims = estimate_overlay_dims(config);
                         actions.push(SettingsAction::ConfigChanged("master_scale".to_string()));
                     }
                     HitId::EqualizeScalesBtn => {
@@ -1160,6 +1358,7 @@ impl SettingsUi {
                         config.record_scale = 1.0;
                         config.map_scale = 1.0;
                         config.moonwalk_scale = 1.0;
+                        self.overlay_dims = estimate_overlay_dims(config);
                         actions.push(SettingsAction::ConfigChanged("all_scales".to_string()));
                     }
                     HitId::Swatch(idx) => {
@@ -1181,7 +1380,7 @@ impl SettingsUi {
                     }
                     HitId::MapFlipBtn => {
                         if let Some(st) = map_state.as_deref_mut() {
-                            st.handle_numpad("KP5", 0.0);
+                            st.trigger_action("flip", 0.0);
                         }
                         Self::enable_map_if_needed(config, &mut actions);
                         self.map_status_note.clear();
@@ -1200,17 +1399,48 @@ impl SettingsUi {
                         actions.push(SettingsAction::MapAction("rescan".to_string()));
                     }
                     HitId::SyncCatalogBtn => {
-                        self.map_status_note = "Syncing callout catalog from entity-tracker.com…".to_string();
+                        self.map_status_note =
+                            "Syncing callout catalog from entity-tracker.com…".to_string();
                         actions.push(SettingsAction::SyncMapCatalog);
                     }
+                    HitId::BindHotkey(field) => {
+                        if self.listening_hotkey == Some(field) {
+                            self.listening_hotkey = None;
+                        } else {
+                            self.listening_hotkey = Some(field);
+                        }
+                    }
+                    HitId::ClearHotkey(field) => {
+                        if self.listening_hotkey == Some(field) {
+                            self.listening_hotkey = None;
+                        }
+                        if config.set_hotkey_field(field, "") {
+                            actions.push(SettingsAction::ConfigChanged(field.to_string()));
+                        }
+                    }
+                    HitId::ResetAllHotkeysBtn => {
+                        self.listening_hotkey = None;
+                        config.reset_all_hotkeys();
+                        actions.push(SettingsAction::ConfigChanged("all_hotkeys".to_string()));
+                    }
                     HitId::ResetDefaultsBtn => {
+                        self.listening_hotkey = None;
                         *config = Config::default();
                         self.hex_buffer = config.accent.clone();
+                        self.overlay_dims = estimate_overlay_dims(config);
                         actions.push(SettingsAction::ConfigChanged("reset".to_string()));
                     }
                 }
             }
             UiEvent::KeyDown { key, mods } => {
+                if self.listening_hotkey.is_some() {
+                    if key == UiKey::Escape {
+                        self.listening_hotkey = None;
+                    } else if let Some(tok) = uikey_to_hotkey_token(key) {
+                        actions.extend(self.capture_hotkey_token(&tok, config));
+                    }
+                    return actions;
+                }
                 if key == UiKey::Escape {
                     if self.open_popup.is_some() {
                         self.open_popup = None;
@@ -1227,16 +1457,28 @@ impl SettingsUi {
             }
             UiEvent::Paste(text) => {
                 if let Some(tf) = self.focused_field.clone() {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let clean: String = text
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if clean.is_empty() {
+                        return actions;
+                    }
                     match tf {
                         TextFieldId::AccentHex => {
                             self.hex_buffer = clean.chars().take(7).collect();
                             self.apply_hex_if_valid(config, &mut actions);
                         }
                         TextFieldId::ApiToken => {
-                            self.token_buffer.push_str(&clean);
-                            if self.token_buffer.len() > 256 {
-                                self.token_buffer.truncate(256);
+                            // Replace if pasting a full token (`et_...`) over existing text, else append
+                            if clean.starts_with("et_") || self.token_buffer.is_empty() {
+                                self.token_buffer = clean.chars().take(256).collect();
+                            } else {
+                                self.token_buffer.push_str(&clean);
+                                if self.token_buffer.len() > 256 {
+                                    self.token_buffer.truncate(256);
+                                }
                             }
                         }
                     }
@@ -1254,11 +1496,20 @@ impl SettingsUi {
         config: &mut Config,
         actions: &mut Vec<SettingsAction>,
     ) {
-        if mods.ctrl && matches!(key, UiKey::Char('a') | UiKey::Char('A')) {
-            match tf {
-                TextFieldId::AccentHex => self.hex_buffer.clear(),
-                TextFieldId::ApiToken => self.token_buffer.clear(),
+        if mods.ctrl {
+            match key {
+                UiKey::Char('a') | UiKey::Char('A') | UiKey::Backspace => match tf {
+                    TextFieldId::AccentHex => self.hex_buffer.clear(),
+                    TextFieldId::ApiToken => self.token_buffer.clear(),
+                },
+                UiKey::Char('v') | UiKey::Char('V') => {
+                    actions.push(SettingsAction::RequestPaste);
+                }
+                _ => {}
             }
+            return;
+        }
+        if mods.alt {
             return;
         }
         match tf {
@@ -1266,6 +1517,9 @@ impl SettingsUi {
                 UiKey::Backspace => {
                     self.hex_buffer.pop();
                     self.apply_hex_if_valid(config, actions);
+                }
+                UiKey::Delete => {
+                    self.hex_buffer.clear();
                 }
                 UiKey::Char(ch) if !ch.is_control() => {
                     if self.hex_buffer.chars().count() < 7 {
@@ -1282,6 +1536,9 @@ impl SettingsUi {
             TextFieldId::ApiToken => match key {
                 UiKey::Backspace => {
                     self.token_buffer.pop();
+                }
+                UiKey::Delete => {
+                    self.token_buffer.clear();
                 }
                 UiKey::Char(ch) if !ch.is_control() => {
                     if self.token_buffer.len() < 256 {
@@ -1338,7 +1595,7 @@ impl SettingsUi {
         let h = self.height as f32;
         let font = config.font.clone();
 
-        // Refresh allowed map variant indices for dropdown selection
+        // Keep map variant indices fresh for dropdown selection
         if let Some(cat) = catalog {
             if !cat.realms.is_empty() {
                 let r_idx = map_state
@@ -1372,18 +1629,30 @@ impl SettingsUi {
 
         // ── 1. Topbar (44 px) ────────────────────────────────────────────────
         let topbar_h = 44.0_f32;
-        c.fill_rect(0.0, 0.0, w, topbar_h, (ET_TOPBAR_BG.0, ET_TOPBAR_BG.1, ET_TOPBAR_BG.2, 1.0));
-        c.fill_rect(0.0, topbar_h - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+        c.fill_rect(
+            0.0,
+            0.0,
+            w,
+            topbar_h,
+            (ET_TOPBAR_BG.0, ET_TOPBAR_BG.1, ET_TOPBAR_BG.2, 1.0),
+        );
+        c.fill_rect(
+            0.0,
+            topbar_h - 1.0,
+            w,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
         self.hit_regions.push(HitRegion {
             rect: Rect::new(0.0, 0.0, w, topbar_h),
             id: HitId::TopbarDrag,
             in_scroll_body: false,
         });
 
-        draw_hud_sigil(&mut c, 27.0, topbar_h * 0.5, 20.0, true);
+        draw_hud_sigil(&mut c, 24.0, topbar_h * 0.5, 20.0, true);
         let w_ent = c.draw_text(
             "ENTITY",
-            44.0,
+            42.0,
             topbar_h * 0.5,
             12.5,
             (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
@@ -1395,7 +1664,7 @@ impl SettingsUi {
         );
         let w_trk = c.draw_text(
             "TRACKER",
-            44.0 + w_ent + 5.0,
+            42.0 + w_ent + 5.0,
             topbar_h * 0.5,
             12.5,
             (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0),
@@ -1405,9 +1674,15 @@ impl SettingsUi {
             false,
             None,
         );
-        let badge_x = 44.0 + w_ent + 5.0 + w_trk + 8.0;
+        let badge_x = 42.0 + w_ent + 5.0 + w_trk + 8.0;
         let badge_r = Rect::new(badge_x, topbar_h * 0.5 - 9.0, 34.0, 18.0);
-        c.fill_rect(badge_r.x, badge_r.y, badge_r.w, badge_r.h, (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0));
+        c.fill_rect(
+            badge_r.x,
+            badge_r.y,
+            badge_r.w,
+            badge_r.h,
+            (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0),
+        );
         c.stroke_rect(
             badge_r.x + 0.5,
             badge_r.y + 0.5,
@@ -1429,7 +1704,7 @@ impl SettingsUi {
             None,
         );
 
-        let close_r = Rect::new(w - 42.0, 6.0, 32.0, 32.0);
+        let close_r = Rect::new(w - 40.0, 6.0, 32.0, 32.0);
         draw_button(
             &mut c,
             close_r,
@@ -1445,17 +1720,40 @@ impl SettingsUi {
             in_scroll_body: false,
         });
 
-        let mon_r = Rect::new(close_r.x - 144.0, 7.0, 136.0, 30.0);
+        let upd_btn_w = 178.0_f32;
+        let upd_r = Rect::new(close_r.x - 8.0 - upd_btn_w, 8.0, upd_btn_w, 28.0);
+        draw_button(
+            &mut c,
+            upd_r,
+            &self.update_banner.button_label,
+            &font,
+            ButtonStyle::Standard,
+            self.is_hovered(upd_r, false),
+            !self.update_banner.busy,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: upd_r,
+            id: HitId::UpdateCheckBtn,
+            in_scroll_body: false,
+        });
+
+        let mon_r = Rect::new(upd_r.x - 8.0 - 186.0, 8.0, 186.0, 28.0);
         let (mon_items, mon_sel) =
             self.current_dropdown_options(&DropdownId::Monitor, config, catalog, map_state);
-        let mon_label = mon_items.get(mon_sel).map(|s| s.as_str()).unwrap_or("Active display");
+        let mon_label = mon_items
+            .get(mon_sel)
+            .map(|s| s.as_str())
+            .unwrap_or("Auto (DBD / Active)");
         draw_dropdown_box(
             &mut c,
             mon_r,
             mon_label,
             &font,
             self.is_hovered(mon_r, false),
-            matches!(self.open_popup.as_ref().map(|p| &p.id), Some(DropdownId::Monitor)),
+            matches!(
+                self.open_popup.as_ref().map(|p| &p.id),
+                Some(DropdownId::Monitor)
+            ),
         );
         self.hit_regions.push(HitRegion {
             rect: mon_r,
@@ -1463,147 +1761,33 @@ impl SettingsUi {
             in_scroll_body: false,
         });
 
-        let pill_r = Rect::new(mon_r.x - 104.0, 9.0, 96.0, 26.0);
+        let pill_r = Rect::new(mon_r.x - 8.0 - 96.0, 9.0, 96.0, 26.0);
         draw_live_pill(&mut c, pill_r, self.has_saved_token, &font);
 
-        // ── 2. Docked 5-tab HubDockNav (36 px) ───────────────────────────────
-        let tab_y = topbar_h;
-        let tab_h = 36.0_f32;
-        let tab_count = SettingsTab::ALL.len() as f32;
-        let tab_w = w / tab_count;
-        c.fill_rect(0.0, tab_y, w, tab_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        for (idx, &(tab, title)) in SettingsTab::ALL.iter().enumerate() {
-            let rx = (idx as f32 * tab_w).floor();
-            let rw = if idx + 1 == SettingsTab::ALL.len() {
-                w - rx
-            } else {
-                ((idx + 1) as f32 * tab_w).floor() - rx
-            };
-            let tr = Rect::new(rx, tab_y, rw, tab_h);
-            let active = tab == self.active_tab;
-            let hov = self.is_hovered(tr, false);
-            let bg = if active {
-                ET_ACTIVE_BG
-            } else if hov {
-                ET_PANEL_2
-            } else {
-                ET_PANEL
-            };
-            c.fill_rect(tr.x, tr.y, tr.w, tr.h, (bg.0, bg.1, bg.2, 1.0));
-            if idx + 1 < SettingsTab::ALL.len() {
-                c.fill_rect(
-                    tr.x + tr.w - 1.0,
-                    tr.y,
-                    1.0,
-                    tr.h,
-                    (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
-                );
-            }
-            if active {
-                c.fill_rect(
-                    tr.x,
-                    tr.y + tr.h - 2.0,
-                    tr.w,
-                    2.0,
-                    (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0),
-                );
-            }
-            let fg = if active || hov { ET_TEXT_BRIGHT } else { ET_TEXT };
-            c.draw_text(
-                title,
-                tr.x + tr.w * 0.5,
-                tr.y + tr.h * 0.5,
-                12.0,
-                (fg.0, fg.1, fg.2, 1.0),
-                &font,
-                true,
-                TextAlign::Center,
-                false,
-                None,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: tr,
-                id: HitId::Tab(tab),
-                in_scroll_body: false,
-            });
-        }
-        c.fill_rect(0.0, tab_y + tab_h - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-
-        // ── 3. PageHead band ─────────────────────────────────────────────────
-        let mut head_y = tab_y + tab_h;
+        // ── 2. Optional Notification Banners ─────────────────────────────────
+        let mut top_y = topbar_h;
         let show_input_banner = self.is_linux && !self.input_access.has_access;
-        let head_h = 66.0
-            + if self.update_banner.visible { 40.0 } else { 0.0 }
-            + if show_input_banner { 44.0 } else { 0.0 };
-        c.fill_rect(0.0, head_y, w, head_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-
-        draw_overlays_hub_mark(&mut c, 16.0, head_y + 11.0, 22.0);
-        c.draw_text(
-            "Desktop Overlays",
-            46.0,
-            head_y + 22.0,
-            17.5,
-            (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
-            &font,
-            true,
-            TextAlign::Left,
-            false,
-            None,
-        );
-
-        let upd_btn_w = 198.0_f32;
-        let upd_btn_r = Rect::new(w - 16.0 - upd_btn_w, head_y + 8.0, upd_btn_w, 28.0);
-        draw_button(
-            &mut c,
-            upd_btn_r,
-            &self.update_banner.button_label,
-            &font,
-            ButtonStyle::Standard,
-            self.is_hovered(upd_btn_r, false),
-            !self.update_banner.busy,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: upd_btn_r,
-            id: HitId::UpdateCheckBtn,
-            in_scroll_body: false,
-        });
-
-        c.draw_text(
-            "Position every HUD element, auto-record full trials, view 1–12 clock callouts & sync form",
-            16.0,
-            head_y + 49.0,
-            11.0,
-            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
-            &font,
-            false,
-            TextAlign::Left,
-            false,
-            Some(w - 32.0),
-        );
-
-        let mut banner_y = head_y + 62.0;
         if self.update_banner.visible {
-            let br = Rect::new(16.0, banner_y, w - 32.0, 32.0);
-            c.fill_rect(br.x, br.y, br.w, br.h, (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0));
-            c.stroke_rect(
-                br.x + 0.5,
-                br.y + 0.5,
-                br.w - 1.0,
-                br.h - 1.0,
-                (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+            let bh = 36.0_f32;
+            c.fill_rect(0.0, top_y, w, bh, (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0));
+            c.fill_rect(
+                0.0,
+                top_y + bh - 1.0,
+                w,
                 1.0,
+                (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
             );
             let msg_max = if self.update_banner.can_apply {
-                br.w - 178.0
+                w - 200.0
             } else {
-                br.w - 18.0
+                w - 32.0
             };
             c.draw_text(
                 &self.update_banner.message,
-                br.x + 10.0,
-                br.y + br.h * 0.5,
+                16.0,
+                top_y + bh * 0.5,
                 11.0,
-                (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
+                (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
                 &font,
                 false,
                 TextAlign::Left,
@@ -1611,7 +1795,7 @@ impl SettingsUi {
                 Some(msg_max),
             );
             if self.update_banner.can_apply {
-                let ar = Rect::new(br.x + br.w - 160.0, br.y + 3.0, 156.0, 26.0);
+                let ar = Rect::new(w - 172.0, top_y + 5.0, 156.0, 26.0);
                 draw_button(
                     &mut c,
                     ar,
@@ -1627,38 +1811,42 @@ impl SettingsUi {
                     in_scroll_body: false,
                 });
             }
-            banner_y += 38.0;
+            top_y += bh;
         }
-
         if show_input_banner {
-            let br = Rect::new(16.0, banner_y, w - 32.0, 34.0);
-            c.fill_rect(br.x, br.y, br.w, br.h, (ET_DANGER_BG.0, ET_DANGER_BG.1, ET_DANGER_BG.2, 1.0));
-            c.stroke_rect(
-                br.x + 0.5,
-                br.y + 0.5,
-                br.w - 1.0,
-                br.h - 1.0,
-                (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0),
+            let bh = 38.0_f32;
+            c.fill_rect(
+                0.0,
+                top_y,
+                w,
+                bh,
+                (ET_DANGER_BG.0, ET_DANGER_BG.1, ET_DANGER_BG.2, 1.0),
+            );
+            c.fill_rect(
+                0.0,
+                top_y + bh - 1.0,
+                w,
                 1.0,
+                (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0),
             );
             c.draw_text(
                 &self.input_access.message,
-                br.x + 10.0,
-                br.y + br.h * 0.5,
-                10.5,
+                16.0,
+                top_y + bh * 0.5,
+                11.0,
                 (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
                 &font,
                 false,
                 TextAlign::Left,
                 false,
-                Some(br.w - 156.0),
+                Some(w - 176.0),
             );
             let btn_lbl = if self.input_access.busy {
                 "Authorizing…"
             } else {
                 "Grant input access"
             };
-            let gr = Rect::new(br.x + br.w - 138.0, br.y + 4.0, 134.0, 26.0);
+            let gr = Rect::new(w - 150.0, top_y + 6.0, 134.0, 26.0);
             draw_button(
                 &mut c,
                 gr,
@@ -1673,48 +1861,210 @@ impl SettingsUi {
                 id: HitId::GrantInputAccessBtn,
                 in_scroll_body: false,
             });
+            top_y += bh;
         }
-        head_y += head_h;
-        c.fill_rect(0.0, head_y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
-        // ── 4. Scrollable Space-Board Body ───────────────────────────────────
-        let footer_h = 50.0_f32;
-        let body_h = (h - head_y - footer_h).max(120.0);
-        self.body_rect = Rect::new(0.0, head_y, w, body_h);
+        // ── 3. Left Sidebar Navigation Rail ──────────────────────────────────
+        let footer_h = 44.0_f32;
+        let body_h = (h - top_y - footer_h).max(160.0);
+        let side_w = SIDEBAR_WIDTH;
+        c.fill_rect(
+            0.0,
+            top_y,
+            side_w,
+            body_h,
+            (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0),
+        );
+        c.fill_rect(
+            side_w - 1.0,
+            top_y,
+            1.0,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+
+        let conflicts = Self::hotkey_conflict_counts(config);
+        let has_conflicts = conflicts.values().any(|&n| n > 1);
+
+        let mut nav_y = top_y;
+        let nav_h = 42.0_f32;
+        for &(tab, title) in SettingsTab::ALL {
+            let tr = Rect::new(0.0, nav_y, side_w - 1.0, nav_h);
+            let active = tab == self.active_tab;
+            let hov = self.is_hovered(tr, false);
+            let bg = if active {
+                ET_ACTIVE_BG
+            } else if hov {
+                ET_PANEL_2
+            } else {
+                ET_PANEL
+            };
+            c.fill_rect(tr.x, tr.y, tr.w, tr.h, (bg.0, bg.1, bg.2, 1.0));
+            c.fill_rect(
+                tr.x,
+                tr.y + tr.h - 1.0,
+                tr.w,
+                1.0,
+                (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 0.75),
+            );
+            if active {
+                c.fill_rect(
+                    tr.x,
+                    tr.y,
+                    3.0,
+                    tr.h,
+                    (ET_BLOOD.0, ET_BLOOD.1, ET_BLOOD.2, 1.0),
+                );
+            }
+            let fg = if active || hov {
+                ET_TEXT_BRIGHT
+            } else {
+                ET_TEXT
+            };
+            c.draw_text(
+                title,
+                tr.x + 16.0,
+                tr.y + tr.h * 0.5,
+                12.0,
+                (fg.0, fg.1, fg.2, 1.0),
+                &font,
+                active,
+                TextAlign::Left,
+                false,
+                Some(tr.w - 44.0),
+            );
+            // Status dot for each overlay feature or conflict dot on Controls
+            let dot_col = match tab {
+                SettingsTab::Input => Some(if config.show_input { ET_GOOD } else { ET_BORDER_STRONG }),
+                SettingsTab::Moonwalk => Some(if config.show_moonwalk { ET_GOOD } else { ET_BORDER_STRONG }),
+                SettingsTab::History => Some(if config.show_history || config.show_stats { ET_GOOD } else { ET_BORDER_STRONG }),
+                SettingsTab::Chase => Some(if config.show_chase { ET_GOOD } else { ET_BORDER_STRONG }),
+                SettingsTab::Recording => Some(if config.show_recording { ET_GOOD } else { ET_BORDER_STRONG }),
+                SettingsTab::Maps => Some(if config.show_map { ET_GOOD } else { ET_BORDER_STRONG }),
+                SettingsTab::Controls if has_conflicts => Some(ET_AMBER),
+                _ => None,
+            };
+            if let Some(dc) = dot_col {
+                c.fill_rect(
+                    tr.x + tr.w - 16.0,
+                    tr.y + tr.h * 0.5 - 3.0,
+                    6.0,
+                    6.0,
+                    (dc.0, dc.1, dc.2, 0.95),
+                );
+            }
+            self.hit_regions.push(HitRegion {
+                rect: tr,
+                id: HitId::Tab(tab),
+                in_scroll_body: false,
+            });
+            nav_y += nav_h;
+        }
+
+        // Bottom sidebar summary card
+        let active_count = OVERLAY_ITEMS
+            .iter()
+            .filter(|(id, _, _)| item_enabled(config, id))
+            .count();
+        let sum_y = top_y + body_h - 68.0;
+        c.fill_rect(
+            0.0,
+            sum_y,
+            side_w - 1.0,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+        c.draw_text(
+            &format!("{active_count} / {} overlays ON", OVERLAY_ITEMS.len()),
+            14.0,
+            sum_y + 20.0,
+            10.5,
+            (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
+            &font,
+            true,
+            TextAlign::Left,
+            false,
+            Some(side_w - 28.0),
+        );
+        c.draw_text(
+            &format!(
+                "{} · {}×{}",
+                self.active_monitor_name, self.monitor_size.0, self.monitor_size.1
+            ),
+            14.0,
+            sum_y + 38.0,
+            10.0,
+            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+            &font,
+            false,
+            TextAlign::Left,
+            false,
+            Some(side_w - 28.0),
+        );
+        c.draw_text(
+            &format!(
+                "Toggle: {}",
+                format_hotkey_label(&config.settings_hotkey)
+            ),
+            14.0,
+            sum_y + 54.0,
+            10.0,
+            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+            &font,
+            false,
+            TextAlign::Left,
+            false,
+            Some(side_w - 28.0),
+        );
+
+        // ── 4. Right Content Body (Zero-Scroll 2-Column Seamless Tiling) ─────
+        let content_x = side_w;
+        let content_w = (w - side_w).max(320.0);
+        self.body_rect = Rect::new(content_x, top_y, content_w, body_h);
         let ti = Self::tab_idx(self.active_tab);
         let scroll = self.scroll_y[ti];
 
-        let mut content_end_y = head_y - scroll;
-        c.with_clip(0.0, head_y, w, body_h, |cc| {
+        let mut content_end_y = top_y - scroll;
+        c.with_clip(content_x, top_y, content_w, body_h, |cc| {
+            let sy = top_y - scroll;
             content_end_y = match self.active_tab {
-                SettingsTab::Layout => self.render_layout_tab(cc, head_y - scroll, w, config, &font),
-                SettingsTab::Recording => {
-                    self.render_recording_tab(cc, head_y - scroll, w, config, &font)
+                SettingsTab::Layout => {
+                    self.render_layout_tab(cc, content_x, sy, content_w, body_h, config, &font)
                 }
-                SettingsTab::InputChase => {
-                    self.render_input_chase_tab(cc, head_y - scroll, w, config, &font)
+                SettingsTab::Input => {
+                    self.render_input_tab(cc, content_x, sy, content_w, body_h, config, &font)
+                }
+                SettingsTab::Moonwalk => {
+                    self.render_moonwalk_tab(cc, content_x, sy, content_w, body_h, config, &font)
                 }
                 SettingsTab::History => {
-                    self.render_history_tab(cc, head_y - scroll, w, config, &font)
+                    self.render_history_tab(cc, content_x, sy, content_w, body_h, config, &font)
                 }
-                SettingsTab::Maps => {
-                    self.render_maps_tab(cc, head_y - scroll, w, config, catalog, map_state, &font)
+                SettingsTab::Chase => {
+                    self.render_chase_tab(cc, content_x, sy, content_w, body_h, config, &font)
+                }
+                SettingsTab::Recording => {
+                    self.render_recording_tab(cc, content_x, sy, content_w, body_h, config, &font)
+                }
+                SettingsTab::Maps => self.render_maps_tab(
+                    cc, content_x, sy, content_w, body_h, config, catalog, map_state, &font,
+                ),
+                SettingsTab::Controls => {
+                    self.render_controls_tab(cc, content_x, sy, content_w, body_h, config, &font)
                 }
             };
         });
 
-        let content_h = (content_end_y - (head_y - scroll)).max(0.0);
+        let content_h = (content_end_y - (top_y - scroll)).max(0.0);
         self.max_scroll_y = (content_h - body_h).max(0.0);
         if self.scroll_y[ti] > self.max_scroll_y {
             self.scroll_y[ti] = self.max_scroll_y;
         }
-
-        // Scrollbar thumb when body overflows
         if self.max_scroll_y > 1.0 {
             let track_h = body_h - 8.0;
             let thumb_h = (track_h * (body_h / content_h.max(1.0))).max(28.0);
             let frac = (self.scroll_y[ti] / self.max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = head_y + 4.0 + (track_h - thumb_h) * frac;
+            let thumb_y = top_y + 4.0 + (track_h - thumb_h) * frac;
             c.fill_rect(
                 w - 5.0,
                 thumb_y,
@@ -1724,31 +2074,34 @@ impl SettingsUi {
             );
         }
 
-        // ── 5. Footer (50 px) ────────────────────────────────────────────────
+        // ── 5. Footer (44 px) ────────────────────────────────────────────────
         let fy = h - footer_h;
         c.fill_rect(0.0, fy, w, footer_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
         c.fill_rect(0.0, fy, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
         let status_txt = format!(
-            "Changes apply live · press {} anywhere to show/hide Settings",
-            config.settings_hotkey
+            "Changes apply live · {} ({}×{}) · press {} anywhere to show/hide Settings",
+            self.active_monitor_name,
+            self.monitor_size.0,
+            self.monitor_size.1,
+            format_hotkey_label(&config.settings_hotkey)
         );
         c.draw_text(
             &status_txt,
             16.0,
             fy + footer_h * 0.5,
-            10.0,
+            10.5,
             (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
             &font,
             false,
             TextAlign::Left,
             false,
-            Some(w - 346.0),
+            Some(w - 360.0),
         );
 
-        let done_r = Rect::new(w - 16.0 - 66.0, fy + 10.0, 66.0, 30.0);
-        let quit_r = Rect::new(done_r.x - 8.0 - 98.0, fy + 10.0, 98.0, 30.0);
-        let reset_r = Rect::new(quit_r.x - 8.0 - 124.0, fy + 10.0, 124.0, 30.0);
+        let done_r = Rect::new(w - 16.0 - 72.0, fy + 8.0, 72.0, 28.0);
+        let quit_r = Rect::new(done_r.x - 8.0 - 102.0, fy + 8.0, 102.0, 28.0);
+        let reset_r = Rect::new(quit_r.x - 8.0 - 126.0, fy + 8.0, 126.0, 28.0);
 
         draw_button(
             &mut c,
@@ -1828,9 +2181,13 @@ impl SettingsUi {
         );
     }
 
-    fn draw_switch_row(
+    // ── Shared column-scoped widget helpers ──────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_switch_row_in(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         y: f32,
         w: f32,
         label: &str,
@@ -1838,23 +2195,23 @@ impl SettingsUi {
         value: bool,
         font: &str,
     ) -> f32 {
-        let row_h = 30.0_f32;
+        let row_h = 28.0_f32;
         c.draw_text(
             label,
-            16.0,
+            x + 14.0,
             y + row_h * 0.5,
-            12.0,
+            11.5,
             (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
             font,
             false,
             TextAlign::Left,
             false,
-            Some(w - 84.0),
+            Some((w - 76.0).max(80.0)),
         );
-        let sw_r = Rect::new(w - 16.0 - 40.0, y + 5.0, 40.0, 20.0);
+        let sw_r = Rect::new(x + w - 14.0 - 38.0, y + 4.0, 38.0, 20.0);
         draw_switch(c, sw_r, value, self.is_hovered(sw_r, true));
         self.hit_regions.push(HitRegion {
-            rect: Rect::new(16.0, y, w - 32.0, row_h),
+            rect: Rect::new(x + 14.0, y, (w - 28.0).max(60.0), row_h),
             id: HitId::Switch(field),
             in_scroll_body: true,
         });
@@ -1862,12 +2219,14 @@ impl SettingsUi {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_slider_row(
+    fn draw_slider_row_in(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         y: f32,
         w: f32,
         label: &str,
+        label_w: f32,
         slider_id: SliderId,
         val: f64,
         min: f64,
@@ -1876,24 +2235,23 @@ impl SettingsUi {
         right_btn: Option<(&str, HitId, f32)>,
         font: &str,
     ) -> f32 {
-        let row_h = 30.0_f32;
-        let label_w = if right_btn.is_some() { 136.0 } else { 250.0 };
+        let row_h = 28.0_f32;
         c.draw_text(
             label,
-            16.0,
+            x + 14.0,
             y + row_h * 0.5,
-            12.0,
+            11.5,
             (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
             font,
             false,
             TextAlign::Left,
             false,
-            Some(label_w - 6.0),
+            Some((label_w - 6.0).max(60.0)),
         );
-        let right_reserve = right_btn.as_ref().map(|b| b.2 + 10.0).unwrap_or(0.0);
-        let slider_x = 16.0 + label_w;
-        let slider_w = (w - 16.0 - right_reserve - slider_x).max(110.0);
-        let sr = Rect::new(slider_x, y + 3.0, slider_w, 24.0);
+        let right_reserve = right_btn.as_ref().map(|b| b.2 + 8.0).unwrap_or(0.0);
+        let slider_x = x + 14.0 + label_w;
+        let slider_w = (x + w - 14.0 - right_reserve - slider_x).max(96.0);
+        let sr = Rect::new(slider_x, y + 2.0, slider_w, 24.0);
         let dragging = matches!(self.dragging_slider, Some((id, _)) if id == slider_id);
         draw_slider(
             c,
@@ -1912,7 +2270,7 @@ impl SettingsUi {
             in_scroll_body: true,
         });
         if let Some((btn_lbl, btn_id, bw)) = right_btn {
-            let br = Rect::new(w - 16.0 - bw, y + 1.0, bw, 28.0);
+            let br = Rect::new(x + w - 14.0 - bw, y + 1.0, bw, 26.0);
             draw_button(
                 c,
                 br,
@@ -1932,36 +2290,35 @@ impl SettingsUi {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_dropdown_row(
+    fn draw_dropdown_row_in(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         y: f32,
         w: f32,
         label: &str,
         dd_id: DropdownId,
         dd_w: f32,
-        extra_btn: Option<(&str, HitId, f32)>,
         config: &Config,
         catalog: Option<&MapCatalog>,
         map_state: Option<&MapCalloutState>,
         font: &str,
     ) -> f32 {
-        let row_h = 30.0_f32;
-        let extra_reserve = extra_btn.as_ref().map(|b| b.2 + 8.0).unwrap_or(0.0);
-        let dd_x = w - 16.0 - extra_reserve - dd_w;
+        let row_h = 28.0_f32;
+        let dd_x = x + w - 14.0 - dd_w;
         c.draw_text(
             label,
-            16.0,
+            x + 14.0,
             y + row_h * 0.5,
-            12.0,
+            11.5,
             (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
             font,
             false,
             TextAlign::Left,
             false,
-            Some((dd_x - 24.0).max(80.0)),
+            Some((dd_x - x - 22.0).max(60.0)),
         );
-        let dr = Rect::new(dd_x, y, dd_w, 28.0);
+        let dr = Rect::new(dd_x, y, dd_w, 26.0);
         let (items, sel) = self.current_dropdown_options(&dd_id, config, catalog, map_state);
         let shown = items.get(sel).map(|s| s.as_str()).unwrap_or("—");
         let is_open = self.open_popup.as_ref().map(|p| &p.id) == Some(&dd_id);
@@ -1971,65 +2328,167 @@ impl SettingsUi {
             id: HitId::Dropdown(dd_id),
             in_scroll_body: true,
         });
-        if let Some((btn_lbl, btn_id, bw)) = extra_btn {
-            let br = Rect::new(w - 16.0 - bw, y, bw, 28.0);
-            draw_button(
-                c,
-                br,
-                btn_lbl,
-                font,
-                ButtonStyle::Standard,
-                self.is_hovered(br, true),
-                true,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: br,
-                id: btn_id,
-                in_scroll_body: true,
-            });
-        }
         y + row_h + 6.0
     }
 
+    fn draw_shortcut_chip(
+        c: &mut Canvas<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        key: &str,
+        font: &str,
+    ) -> f32 {
+        let row_h = 26.0_f32;
+        c.draw_text(
+            label,
+            x + 14.0,
+            y + row_h * 0.5,
+            11.0,
+            (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
+            font,
+            false,
+            TextAlign::Left,
+            false,
+            Some((w - 116.0).max(70.0)),
+        );
+        let key_txt = format_hotkey_label(key);
+        let kr = Rect::new(x + w - 14.0 - 82.0, y + 2.0, 82.0, 22.0);
+        c.fill_rect(
+            kr.x,
+            kr.y,
+            kr.w,
+            kr.h,
+            (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0),
+        );
+        c.stroke_rect(
+            kr.x + 0.5,
+            kr.y + 0.5,
+            kr.w - 1.0,
+            kr.h - 1.0,
+            (ET_BORDER_STRONG.0, ET_BORDER_STRONG.1, ET_BORDER_STRONG.2, 0.9),
+            1.0,
+        );
+        let fg = if key.is_empty() {
+            ET_TEXT_DIM
+        } else {
+            ET_TEXT_BRIGHT
+        };
+        c.draw_text(
+            &key_txt,
+            kr.x + kr.w * 0.5,
+            kr.y + kr.h * 0.5,
+            10.5,
+            (fg.0, fg.1, fg.2, 1.0),
+            font,
+            true,
+            TextAlign::Center,
+            false,
+            Some(kr.w - 8.0),
+        );
+        y + row_h + 4.0
+    }
+
+    fn draw_controls_jump_btn(
+        &mut self,
+        c: &mut Canvas<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        font: &str,
+    ) {
+        let bw = 152.0_f32;
+        let br = Rect::new(x + w - 12.0 - bw, y + 3.0, bw, 24.0);
+        draw_button(
+            c,
+            br,
+            "Customize Controls →",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(br, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: br,
+            id: HitId::OpenControlsTab,
+            in_scroll_body: true,
+        });
+    }
+
+    // ── Tab 1: Layout (Proportional Resizeable Canvas + ALL 7 Scales Stacked) ──
+
+    #[allow(clippy::too_many_arguments)]
     fn render_layout_tab(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         start_y: f32,
         w: f32,
+        body_h: f32,
         config: &Config,
         font: &str,
     ) -> f32 {
-        let mut y = start_y;
+        let left_w = 576.0_f32.min(w * 0.61).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
 
-        // Space 1: Live-Verschieber Monitor Canvas + Element Tiles
-        let space_start = y;
-        let canvas_w = CANVAS_WIDTH.min((w as u32).saturating_sub(32));
-        let canvas_h = canvas_height_for_monitor(self.monitor_size.0, self.monitor_size.1, canvas_w);
-        let grid_rows = (OVERLAY_ITEMS.len() + 2) / 3;
-        let grid_h = grid_rows as f32 * 34.0 + (grid_rows.saturating_sub(1)) as f32 * 4.0;
-        let space_h = 32.0 + 12.0 + canvas_h as f32 + 12.0 + grid_h + 12.0;
-        c.fill_rect(0.0, space_start, w, space_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        // Column panels + 1 px center seam
+        c.fill_rect(
+            x,
+            start_y,
+            left_w,
+            body_h,
+            (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0),
+        );
+        c.fill_rect(
+            right_x,
+            start_y,
+            right_w,
+            body_h,
+            (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0),
+        );
+        c.fill_rect(
+            right_x - 1.0,
+            start_y,
+            1.0,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+
+        // ── Left: Proportional Monitor Canvas + Direct Move & Resize ─────────
+        let mut ly = start_y;
         draw_space_header(
             c,
-            0.0,
-            y,
-            w,
-            32.0,
-            "Display layout · drag freely or click snap points",
-            Some("Hold Shift to bypass snap"),
+            x,
+            ly,
+            left_w - 1.0,
+            30.0,
+            "Display layout · drag to move · corner grip to resize",
+            Some("Shift free · Ctrl+grip all"),
             true,
             font,
         );
-        y += 44.0;
+        ly += 42.0;
 
-        let cx = ((w - canvas_w as f32) * 0.5).floor();
-        self.canvas_rect = Rect::new(cx, y, canvas_w as f32, canvas_h as f32);
-        draw_monitor_canvas(
+        // Fit canvas cleanly inside 548 × 336 while keeping EXACT monitor aspect ratio (even portrait!)
+        let max_cw = (left_w - 28.0).max(240.0);
+        let max_ch = 336.0_f32;
+        let mon_w = self.monitor_size.0.max(1) as f32;
+        let mon_h = self.monitor_size.1.max(1) as f32;
+        let scale_fit = (max_cw / mon_w).min(max_ch / mon_h);
+        let cw = (mon_w * scale_fit).round().max(140.0);
+        let ch = (mon_h * scale_fit).round().max(140.0);
+        let cx = x + ((left_w - cw) * 0.5).floor();
+        let cy = ly + ((max_ch - ch) * 0.5).floor().max(0.0);
+
+        self.canvas_rect = Rect::new(cx, cy, cw, ch);
+        draw_monitor_canvas_ext(
             c,
             cx,
-            y,
-            canvas_w as f32,
-            canvas_h as f32,
+            cy,
+            cw,
+            ch,
             config,
             self.monitor_size.0,
             self.monitor_size.1,
@@ -2037,331 +2496,379 @@ impl SettingsUi {
             self.selected_item,
             self.hover_canvas_item,
             self.hover_canvas_snap,
+            self.hover_canvas_resize,
         );
         self.hit_regions.push(HitRegion {
             rect: self.canvas_rect,
             id: HitId::Canvas,
             in_scroll_body: true,
         });
-        y += canvas_h as f32 + 12.0;
+        ly += max_ch + 14.0;
 
-        // 3-column Overlay selector tiles + live visibility switches
-        let grid_w = w - 32.0;
-        let gap = 4.0_f32;
-        let cell_w = ((grid_w - gap * 2.0) / 3.0).floor();
-        let cell_h = 34.0_f32;
-        let toggle_map: [(&str, &'static str); 7] = [
-            ("input", "show_input"),
-            ("history", "show_history"),
-            ("stats", "show_stats"),
-            ("chase", "show_chase"),
-            ("record", "show_recording"),
-            ("map", "show_map"),
-            ("moonwalk", "show_moonwalk"),
-        ];
-        for (idx, &(item_id, label_text, _rgb)) in OVERLAY_ITEMS.iter().enumerate() {
-            let col = (idx % 3) as f32;
-            let row = (idx / 3) as f32;
-            let tx = 16.0 + col * (cell_w + gap);
-            let ty = y + row * (cell_h + gap);
-            let tile_r = Rect::new(tx, ty, cell_w, cell_h);
-            c.fill_rect(tile_r.x, tile_r.y, tile_r.w, tile_r.h, (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0));
-            c.stroke_rect(
-                tile_r.x + 0.5,
-                tile_r.y + 0.5,
-                tile_r.w - 1.0,
-                tile_r.h - 1.0,
-                (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
-                1.0,
-            );
-
-            let sel_w = cell_w - 50.0;
-            let sel_r = Rect::new(tx + 1.0, ty + 1.0, sel_w, cell_h - 2.0);
-            draw_button(
-                c,
-                sel_r,
-                label_text,
-                font,
-                ButtonStyle::TileSelect {
-                    active: self.selected_item == item_id,
-                },
-                self.is_hovered(sel_r, true),
-                true,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: sel_r,
-                id: HitId::SelectItem(item_id),
-                in_scroll_body: true,
-            });
-
-            let field = toggle_map
-                .iter()
-                .find(|t| t.0 == item_id)
-                .map(|t| t.1)
-                .unwrap_or("show_input");
-            let sw_r = Rect::new(tx + cell_w - 42.0, ty + 7.0, 36.0, 20.0);
-            draw_switch(c, sw_r, item_enabled(config, item_id), self.is_hovered(sw_r, true));
-            self.hit_regions.push(HitRegion {
-                rect: Rect::new(tx + sel_w + 1.0, ty, cell_w - sel_w - 1.0, cell_h),
-                id: HitId::Switch(field),
-                in_scroll_body: true,
-            });
-        }
-        y = space_start + space_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-
-        // Space 2: Scale & Global Shortcut
-        let s2_start = y;
-        let s2_h = 32.0 + 12.0 + 36.0 * 3.0 + 12.0;
-        c.fill_rect(0.0, s2_start, w, s2_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Scale & quick shortcut", None, true, font);
-        y += 44.0;
-
-        y = self.draw_slider_row(
-            c,
-            y,
-            w,
-            "Master scale (all)",
-            SliderId::MasterScale,
-            config.master_scale,
-            0.6,
-            2.0,
-            &format!("{:.2}", config.master_scale),
-            Some(("1.0×", HitId::MasterResetBtn, 72.0)),
-            font,
+        // Selected overlay live readout + quick actions below canvas
+        c.fill_rect(
+            x,
+            ly,
+            left_w - 1.0,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
         );
+        ly += 12.0;
 
-        let sel_name = match self.selected_item {
-            "history" => "Form",
-            "stats" => "Stats",
-            "chase" => "Chase",
-            "record" => "REC",
-            "map" => "Map",
-            _ => "Input",
-        };
+        let sel_label = OVERLAY_ITEMS
+            .iter()
+            .find(|it| it.0 == self.selected_item)
+            .map(|it| it.1)
+            .unwrap_or("Input");
+        let (pw, ph) = self
+            .overlay_dims
+            .get(self.selected_item)
+            .copied()
+            .unwrap_or((0, 0));
         let item_sc = get_item_scale(config, self.selected_item);
-        y = self.draw_slider_row(
-            c,
-            y,
-            w,
-            &format!("Element: {sel_name}"),
-            SliderId::ItemScale,
-            item_sc,
-            0.6,
-            2.0,
-            &format!("{:.2}", item_sc),
-            Some(("Match all", HitId::EqualizeScalesBtn, 86.0)),
-            font,
-        );
-
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Show / hide Settings shortcut (global)",
-            DropdownId::SettingsHotkey,
-            92.0,
-            None,
-            config,
-            None,
-            None,
-            font,
-        );
-        let _ = y;
-        let end = s2_start + s2_h;
-        c.fill_rect(0.0, end - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-        end
-    }
-
-    fn render_recording_tab(
-        &mut self,
-        c: &mut Canvas<'_>,
-        start_y: f32,
-        w: f32,
-        config: &Config,
-        font: &str,
-    ) -> f32 {
-        let mut y = start_y;
-
-        // Space 1: Automatic trial capture
-        let s1_start = y;
-        let s1_h = 32.0 + 12.0 + 34.0 * 2.0 + 36.0 * 2.0 + 36.0 + 12.0;
-        c.fill_rect(0.0, s1_start, w, s1_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Automatic trial capture", None, false, font);
-        y += 44.0;
-
-        y = self.draw_switch_row(
-            c,
-            y,
-            w,
-            "Show recording badge & enable hotkey",
-            "show_recording",
-            config.show_recording,
-            font,
-        );
-        y = self.draw_switch_row(
-            c,
-            y,
-            w,
-            "Auto-record from Dead by Daylight audio",
-            "record_auto_audio",
-            config.record_auto_audio,
-            font,
-        );
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Start capture on",
-            DropdownId::AutoStartMode,
-            310.0,
-            None,
-            config,
-            None,
-            None,
-            font,
-        );
-        let min_m = (config.record_min_seconds as f64 / 60.0 * 10.0).round() / 10.0;
-        y = self.draw_slider_row(
-            c,
-            y,
-            w,
-            "Auto-delete clips shorter than (min, 0 = off)",
-            SliderId::RecordMinMinutes,
-            min_m,
-            0.0,
-            10.0,
-            &format!("{min_m:.1}"),
-            None,
-            font,
-        );
+        let eff_sc = config.effective_scale(item_sc);
         c.draw_text(
-            "Stops when you leave the post-trial tally screen — dodged lobbies & short clips delete automatically.",
-            16.0,
-            y + 12.0,
+            &format!(
+                "Selected: {sel_label}   ·   Actual size on {}: {pw} × {ph} px   ·   Scale: {item_sc:.2}× (eff {eff_sc:.2}×)",
+                self.active_monitor_name
+            ),
+            x + 14.0,
+            ly + 10.0,
+            11.0,
+            (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
+            font,
+            true,
+            TextAlign::Left,
+            false,
+            Some(left_w - 28.0),
+        );
+        ly += 26.0;
+
+        let center_r = Rect::new(x + 14.0, ly, 118.0, 28.0);
+        let reset_pos_r = Rect::new(center_r.x + center_r.w + 8.0, ly, 126.0, 28.0);
+        let ctrl_r = Rect::new(reset_pos_r.x + reset_pos_r.w + 8.0, ly, 162.0, 28.0);
+        draw_button(
+            c,
+            center_r,
+            "Center selected",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(center_r, true),
+            true,
+        );
+        draw_button(
+            c,
+            reset_pos_r,
+            "Reset to anchor",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(reset_pos_r, true),
+            true,
+        );
+        draw_button(
+            c,
+            ctrl_r,
+            "Customize Controls →",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(ctrl_r, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: center_r,
+            id: HitId::CenterSelectedBtn,
+            in_scroll_body: true,
+        });
+        self.hit_regions.push(HitRegion {
+            rect: reset_pos_r,
+            id: HitId::ResetSelectedPosBtn,
+            in_scroll_body: true,
+        });
+        self.hit_regions.push(HitRegion {
+            rect: ctrl_r,
+            id: HitId::OpenControlsTab,
+            in_scroll_body: true,
+        });
+        ly += 40.0;
+
+        // Quick opacity controls right on Layout (mirrors Input / Callouts opacity live)
+        let card_pct = (config.panel_alpha * 100.0).round();
+        ly = self.draw_slider_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Card opacity (%)",
+            138.0,
+            SliderId::PanelAlpha,
+            card_pct,
+            0.0,
+            100.0,
+            &format!("{}", card_pct as i32),
+            None,
+            font,
+        );
+        let map_pct = (config.map_alpha * 100.0).round();
+        ly = self.draw_slider_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Map opacity (%)",
+            138.0,
+            SliderId::MapAlpha,
+            map_pct,
+            0.0,
+            100.0,
+            &format!("{}", map_pct as i32),
+            None,
+            font,
+        );
+        ly += 4.0;
+
+        c.draw_text(
+            "Boxes match exact real pixel size on the selected display · corner handle resizes (Ctrl = all).",
+            x + 14.0,
+            ly + 8.0,
             10.5,
             (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
             font,
             false,
             TextAlign::Left,
             false,
-            Some(w - 32.0),
+            Some(left_w - 28.0),
         );
-        y = s1_start + s1_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+        ly += 22.0;
 
-        // Space 2: Manual override, bookmarks & duration cues
-        let s2_start = y;
-        let s2_h = 32.0 + 12.0 + 36.0 * 4.0 + 34.0 + 14.0;
-        c.fill_rect(0.0, s2_start, w, s2_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Manual override, bookmarks & duration cues", None, false, font);
-        y += 44.0;
-
-        y = self.draw_dropdown_row(
+        // ── Right: Master Scale + ALL 7 Element Scales Stacked ───────────────
+        let mut ry = start_y;
+        draw_space_header(
             c,
-            y,
-            w,
-            "Manual start / stop hotkey",
-            DropdownId::RecordToggleKey,
-            92.0,
-            None,
-            config,
-            None,
-            None,
-            font,
-        );
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Highlight bookmark hotkey (stamps clip time)",
-            DropdownId::HighlightBookmarkKey,
-            92.0,
-            None,
-            config,
-            None,
-            None,
-            font,
-        );
-        y = self.draw_switch_row(
-            c,
-            y,
-            w,
-            "Auto-tag clips with OCR map & API result (.meta.json)",
-            "record_auto_tag_clips",
-            config.record_auto_tag_clips,
-            font,
-        );
-        y = self.draw_slider_row(
-            c,
-            y,
-            w,
-            "Amber duration cue after (minutes)",
-            SliderId::RecordWarnMinutes,
-            config.record_warn_minutes as f64,
-            1.0,
+            right_x,
+            ry,
+            right_w,
             30.0,
-            &format!("{}", config.record_warn_minutes),
+            "All scales & overlays",
             None,
+            true,
             font,
         );
-        let _ = self.draw_slider_row(
+        let eq_r = Rect::new(right_x + right_w - 12.0 - 76.0, ry + 3.0, 76.0, 24.0);
+        draw_button(
             c,
-            y,
-            w,
-            "Pulse idle reminder after (seconds, manual mode)",
-            SliderId::RecordIdleSeconds,
-            config.record_idle_remind_sec as f64,
-            15.0,
-            600.0,
-            &format!("{}", config.record_idle_remind_sec),
-            None,
+            eq_r,
+            "Reset 1.0×",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(eq_r, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: eq_r,
+            id: HitId::EqualizeScalesBtn,
+            in_scroll_body: true,
+        });
+        ry += 38.0;
+
+        // Master scale row
+        ry = self.draw_slider_row_in(
+            c,
+            right_x,
+            ry,
+            right_w,
+            "Master (all)",
+            86.0,
+            SliderId::MasterScale,
+            config.master_scale,
+            0.6,
+            2.0,
+            &format!("{:.2}×", config.master_scale),
+            Some(("1.0×", HitId::MasterResetBtn, 46.0)),
             font,
         );
+        c.fill_rect(
+            right_x,
+            ry,
+            right_w,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+        ry += 6.0;
 
-        let end = s2_start + s2_h;
-        c.fill_rect(0.0, end - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-        end
+        let accent_rgb = parse_hex_default(&config.accent);
+        for (idx, &(item_id, label_text, base_rgb)) in OVERLAY_ITEMS.iter().enumerate() {
+            let row_h = 56.0_f32;
+            let row_r = Rect::new(right_x + 8.0, ry, right_w - 16.0, row_h);
+            let selected = self.selected_item == item_id;
+            let enabled = item_enabled(config, item_id);
+            let rgb = if item_id == "input" {
+                accent_rgb
+            } else {
+                base_rgb
+            };
+
+            let bg = if selected {
+                ET_ACTIVE_BG
+            } else if self.is_hovered(row_r, true) {
+                ET_PANEL_HI
+            } else {
+                ET_PANEL_2
+            };
+            c.fill_rect(row_r.x, row_r.y, row_r.w, row_r.h, (bg.0, bg.1, bg.2, 1.0));
+            c.stroke_rect(
+                row_r.x + 0.5,
+                row_r.y + 0.5,
+                row_r.w - 1.0,
+                row_r.h - 1.0,
+                (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+                1.0,
+            );
+            // Left color bar matching the canvas box
+            c.fill_rect(
+                row_r.x,
+                row_r.y,
+                3.0,
+                row_r.h,
+                (rgb.0, rgb.1, rgb.2, if enabled { 0.95 } else { 0.35 }),
+            );
+
+            // Top strip: Selectable item label + real pixel dims + ON/OFF switch
+            let (dw, dh) = self.overlay_dims.get(item_id).copied().unwrap_or((0, 0));
+            let title_r = Rect::new(row_r.x + 4.0, row_r.y, row_r.w - 54.0, 26.0);
+            let fg = if selected || enabled {
+                ET_TEXT_BRIGHT
+            } else {
+                ET_TEXT_DIM
+            };
+            c.draw_text(
+                label_text,
+                row_r.x + 12.0,
+                row_r.y + 14.0,
+                11.5,
+                (fg.0, fg.1, fg.2, 1.0),
+                font,
+                true,
+                TextAlign::Left,
+                false,
+                Some(90.0),
+            );
+            c.draw_text(
+                &format!("{dw}×{dh} px"),
+                row_r.x + 88.0,
+                row_r.y + 14.0,
+                10.0,
+                (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 0.95),
+                font,
+                false,
+                TextAlign::Left,
+                false,
+                Some(120.0),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: title_r,
+                id: HitId::SelectItem(item_id),
+                in_scroll_body: true,
+            });
+
+            let toggle_field = OVERLAY_TOGGLES
+                .iter()
+                .find(|t| t.0 == item_id)
+                .map(|t| t.1)
+                .unwrap_or("show_input");
+            let sw_r = Rect::new(row_r.x + row_r.w - 44.0, row_r.y + 5.0, 36.0, 18.0);
+            draw_switch(c, sw_r, enabled, self.is_hovered(sw_r, true));
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(row_r.x + row_r.w - 50.0, row_r.y, 50.0, 26.0),
+                id: HitId::Switch(toggle_field),
+                in_scroll_body: true,
+            });
+
+            // Bottom strip: dedicated scale slider for this element
+            let sc = get_item_scale(config, item_id);
+            let sr = Rect::new(row_r.x + 12.0, row_r.y + 29.0, row_r.w - 20.0, 22.0);
+            let dragging = matches!(self.dragging_slider, Some((SliderId::ItemScale(i), _)) if i == idx);
+            draw_slider(
+                c,
+                sr,
+                sc,
+                0.6,
+                2.0,
+                &format!("{sc:.2}×"),
+                font,
+                self.is_hovered(sr, true),
+                dragging,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: sr,
+                id: HitId::Slider(SliderId::ItemScale(idx)),
+                in_scroll_body: true,
+            });
+
+            ry += row_h + 6.0;
+        }
+
+        ly.max(ry)
     }
 
-    fn render_input_chase_tab(
+    // ── Tab 2: Input HUD & Custom Keycaps ────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_input_tab(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         start_y: f32,
         w: f32,
+        body_h: f32,
         config: &Config,
         font: &str,
     ) -> f32 {
-        let mut y = start_y;
+        let left_w = (w * 0.52).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
         let is_kbm = config.input_mode == "kbm";
 
-        // Space 1: Input HUD & surface
-        let s1_start = y;
-        let toggles_h = if is_kbm { 108.0 } else { 32.0 };
-        let s1_h = 32.0 + 12.0 + 34.0 + 36.0 + 36.0 + 36.0 + toggles_h + 12.0;
-        c.fill_rect(0.0, s1_start, w, s1_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Input HUD & surface", None, false, font);
-        y += 44.0;
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        c.fill_rect(
+            right_x - 1.0,
+            start_y,
+            1.0,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
 
-        y = self.draw_switch_row(c, y, w, "Show input overlay", "show_input", config.show_input, font);
-        y = self.draw_dropdown_row(
+        let mut ly = start_y;
+        draw_space_header(c, x, ly, left_w - 1.0, 30.0, "Input HUD & surface", None, false, font);
+        ly += 42.0;
+
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
+            "Show input overlay",
+            "show_input",
+            config.show_input,
+            font,
+        );
+        ly = self.draw_dropdown_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
             "Input layout",
             DropdownId::InputMode,
             210.0,
-            None,
             config,
             None,
             None,
             font,
         );
 
-        // Swatches + hex entry
-        let mut sx = 16.0_f32;
+        // Swatches + hex entry (supports Ctrl+V paste!)
+        let mut sx = x + 14.0;
         for (idx, &hex) in SWATCHES.iter().enumerate() {
-            let sr = Rect::new(sx, y + 2.0, 24.0, 24.0);
+            let sr = Rect::new(sx, ly + 2.0, 24.0, 24.0);
             let (r, g, b) = parse_hex_default(hex);
             c.fill_rect(sr.x, sr.y, sr.w, sr.h, (r, g, b, 1.0));
             let selected = config.accent.eq_ignore_ascii_case(hex);
@@ -2379,9 +2886,9 @@ impl SettingsUi {
                 id: HitId::Swatch(idx),
                 in_scroll_body: true,
             });
-            sx += 31.0;
+            sx += 29.0;
         }
-        let hex_r = Rect::new(w - 16.0 - 96.0, y, 96.0, 28.0);
+        let hex_r = Rect::new(x + left_w - 15.0 - 92.0, ly, 92.0, 28.0);
         draw_text_entry(
             c,
             hex_r,
@@ -2396,14 +2903,16 @@ impl SettingsUi {
             id: HitId::TextField(TextFieldId::AccentHex),
             in_scroll_body: true,
         });
-        y += 36.0;
+        ly += 38.0;
 
         let alpha_pct = (config.panel_alpha * 100.0).round();
-        y = self.draw_slider_row(
+        ly = self.draw_slider_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Card background opacity (%)",
+            190.0,
             SliderId::PanelAlpha,
             alpha_pct,
             0.0,
@@ -2412,6 +2921,7 @@ impl SettingsUi {
             None,
             font,
         );
+        ly += 6.0;
 
         if is_kbm {
             let items: [(&str, &'static str, bool); 6] = [
@@ -2422,83 +2932,70 @@ impl SettingsUi {
                 ("Thumb button M4", "show_m4", config.show_m4),
                 ("Thumb button M5", "show_m5", config.show_m5),
             ];
-            let col_w = (w - 32.0 - 24.0) * 0.5;
-            for (idx, (lbl, field, val)) in items.iter().enumerate() {
-                let col = (idx % 2) as f32;
-                let row = (idx / 2) as f32;
-                let rx = 16.0 + col * (col_w + 24.0);
-                let ry = y + row * 34.0;
-                c.draw_text(
-                    lbl,
-                    rx,
-                    ry + 15.0,
-                    11.5,
-                    (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
-                    font,
-                    false,
-                    TextAlign::Left,
-                    false,
-                    Some(col_w - 48.0),
-                );
-                let sw_r = Rect::new(rx + col_w - 40.0, ry + 5.0, 40.0, 20.0);
-                draw_switch(c, sw_r, *val, self.is_hovered(sw_r, true));
-                self.hit_regions.push(HitRegion {
-                    rect: Rect::new(rx, ry, col_w, 30.0),
-                    id: HitId::Switch(field),
-                    in_scroll_body: true,
-                });
+            for (lbl, field, val) in items {
+                ly = self.draw_switch_row_in(c, x, ly, left_w - 1.0, lbl, field, val, font);
             }
         } else {
             c.draw_text(
-                "Passive controller overlay — supports Xbox, PlayStation DualSense/DualShock & Steam Input gamepads.",
-                16.0,
-                y + 14.0,
-                10.5,
+                "Passive controller overlay — supports Xbox, PlayStation DualSense / DualShock",
+                x + 14.0,
+                ly + 12.0,
+                11.0,
                 (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
                 font,
                 false,
                 TextAlign::Left,
                 false,
-                Some(w - 32.0),
+                Some(left_w - 28.0),
             );
+            c.draw_text(
+                "and Steam Input gamepads via read-only OS input APIs.",
+                x + 14.0,
+                ly + 28.0,
+                11.0,
+                (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+                font,
+                false,
+                TextAlign::Left,
+                false,
+                Some(left_w - 28.0),
+            );
+            ly += 44.0;
         }
 
-        y = s1_start + s1_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-
-        // Space 2 (KBM only): Custom keybinds
+        // Right column: Custom keycap remaps
+        let mut ry = start_y;
+        draw_space_header(
+            c,
+            right_x,
+            ry,
+            right_w,
+            30.0,
+            "Custom keybinds · remap displayed keycaps",
+            None,
+            false,
+            font,
+        );
+        let rb_r = Rect::new(right_x + right_w - 12.0 - 94.0, ry + 3.0, 94.0, 24.0);
+        draw_button(
+            c,
+            rb_r,
+            "Reset binds",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(rb_r, true),
+            is_kbm,
+        );
         if is_kbm {
-            let s2_start = y;
-            let s2_h = 32.0 + 12.0 + 36.0 * 4.0 + 10.0;
-            c.fill_rect(0.0, s2_start, w, s2_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-            draw_space_header(
-                c,
-                0.0,
-                y,
-                w,
-                32.0,
-                "Custom keybinds · remap displayed keycaps",
-                None,
-                true,
-                font,
-            );
-            let rb_r = Rect::new(w - 16.0 - 94.0, y + 3.0, 94.0, 26.0);
-            draw_button(
-                c,
-                rb_r,
-                "Reset binds",
-                font,
-                ButtonStyle::Standard,
-                self.is_hovered(rb_r, true),
-                true,
-            );
             self.hit_regions.push(HitRegion {
                 rect: rb_r,
                 id: HitId::ResetKeybindsBtn,
                 in_scroll_body: true,
             });
-            y += 44.0;
+        }
+        ry += 42.0;
 
+        if is_kbm {
             let slot_labels: [(&str, &str); 8] = [
                 ("Q", "Q · Power / Drop"),
                 ("E", "E · Ability 1"),
@@ -2509,154 +3006,102 @@ impl SettingsUi {
                 ("ALT", "ALT · Secondary"),
                 ("SPACE", "SPACE · Action / Vault"),
             ];
-            let col_w = (w - 32.0 - 18.0) * 0.5;
-            for (idx, &slot) in REBINDABLE_SLOTS.iter().enumerate() {
-                let col = (idx % 2) as f32;
-                let row = (idx / 2) as f32;
-                let rx = 16.0 + col * (col_w + 18.0);
-                let ry = y + row * 34.0;
+            for &slot in REBINDABLE_SLOTS {
                 let lbl = slot_labels
                     .iter()
                     .find(|s| s.0 == slot)
                     .map(|s| s.1)
                     .unwrap_or(slot);
-                c.draw_text(
-                    lbl,
-                    rx,
-                    ry + 14.0,
-                    11.5,
-                    (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
-                    font,
-                    false,
-                    TextAlign::Left,
-                    false,
-                    Some(col_w - 88.0),
-                );
-                let dd_id = DropdownId::KeybindSlot(slot.to_string());
-                let dr = Rect::new(rx + col_w - 82.0, ry, 82.0, 28.0);
-                let is_open = self.open_popup.as_ref().map(|p| &p.id) == Some(&dd_id);
-                let bound = config.bound_key(slot);
-                draw_dropdown_box(
+                ry = self.draw_dropdown_row_in(
                     c,
-                    dr,
-                    &bound,
+                    right_x,
+                    ry,
+                    right_w,
+                    lbl,
+                    DropdownId::KeybindSlot(slot.to_string()),
+                    110.0,
+                    config,
+                    None,
+                    None,
                     font,
-                    self.is_hovered(dr, true),
-                    is_open,
                 );
-                self.hit_regions.push(HitRegion {
-                    rect: dr,
-                    id: HitId::Dropdown(dd_id),
-                    in_scroll_body: true,
-                });
             }
-            y = s2_start + s2_h;
-            c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+        } else {
+            c.draw_text(
+                "Switch Input layout to Keyboard & Mouse to remap displayed KBM keycaps.",
+                right_x + 14.0,
+                ry + 12.0,
+                11.0,
+                (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+                font,
+                false,
+                TextAlign::Left,
+                false,
+                Some(right_w - 28.0),
+            );
+            ry += 32.0;
         }
 
-        // Space 3: Chase stopwatch
-        let s3_start = y;
-        let s3_h = 32.0 + 12.0 + 36.0 * 4.0 + 34.0 + 12.0;
-        c.fill_rect(0.0, s3_start, w, s3_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Chase stopwatch", None, false, font);
-        y += 44.0;
+        ly.max(ry) + 12.0
+    }
 
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Start / stop hotkey",
-            DropdownId::ChaseToggleKey,
-            92.0,
-            None,
-            config,
-            None,
-            None,
-            font,
-        );
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Cancel current chase",
-            DropdownId::ChaseCancelKey,
-            92.0,
-            None,
-            config,
-            None,
-            None,
-            font,
-        );
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Reset session history",
-            DropdownId::ChaseResetKey,
-            92.0,
-            Some(("Clear now", HitId::ClearChasesBtn, 86.0)),
-            config,
-            None,
-            None,
-            font,
-        );
-        y = self.draw_slider_row(
-            c,
-            y,
-            w,
-            "Recent chase chips shown",
-            SliderId::ChaseLimit,
-            config.chase_limit as f64,
+    // ── Tab 3: Moonwalk Coach ────────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_moonwalk_tab(
+        &mut self,
+        c: &mut Canvas<'_>,
+        x: f32,
+        start_y: f32,
+        w: f32,
+        body_h: f32,
+        config: &Config,
+        font: &str,
+    ) -> f32 {
+        let left_w = (w * 0.54).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
+
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        c.fill_rect(
+            right_x - 1.0,
+            start_y,
             1.0,
-            15.0,
-            &format!("{}", config.chase_limit),
-            None,
-            font,
-        );
-        let _ = self.draw_switch_row(
-            c,
-            y,
-            w,
-            "Summary strip (# · avg · best)",
-            "chase_stats",
-            config.chase_stats,
-            font,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
         );
 
-        y = s3_start + s3_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-
-        // Space 4: Moonwalk Teacher / Rhythm Coach (100% passive timing indicator)
-        let s4_start = y;
-        let s4_h = 32.0 + 12.0 + 34.0 * 3.0 + 36.0 + 36.0 + 12.0;
-        c.fill_rect(0.0, s4_start, w, s4_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        let mut ly = start_y;
         draw_space_header(
             c,
-            0.0,
-            y,
-            w,
-            32.0,
+            x,
+            ly,
+            left_w - 1.0,
+            30.0,
             "Moonwalk Teacher · passive A↔D / stick rhythm coach",
             None,
             false,
             font,
         );
-        y += 44.0;
+        ly += 42.0;
 
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Show Moonwalk Coach overlay",
             "show_moonwalk",
             config.show_moonwalk,
             font,
         );
-        y = self.draw_slider_row(
+        ly = self.draw_slider_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Target hold per side (ms)",
+            190.0,
             SliderId::MoonwalkTargetMs,
             config.moonwalk_target_ms as f64,
             et_core::moonwalk::MIN_MOONWALK_TARGET_MS as f64,
@@ -2665,75 +3110,146 @@ impl SettingsUi {
             None,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Auto-hide overlay when idle (shows on S + strafe)",
             "moonwalk_auto_hide",
             config.moonwalk_auto_hide,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Require S key held (off = dry A↔D practice)",
             "moonwalk_only_with_s",
             config.moonwalk_only_with_s,
             font,
         );
+        ly += 8.0;
 
-        let reset_mw_r = Rect::new(16.0, y + 2.0, 148.0, 28.0);
+        let reset_r = Rect::new(x + 14.0, ly, 160.0, 28.0);
+        let pos_r = Rect::new(reset_r.x + reset_r.w + 8.0, ly, 174.0, 28.0);
         draw_button(
             c,
-            reset_mw_r,
+            reset_r,
             "Reset Moonwalk PB",
             font,
             ButtonStyle::Standard,
-            self.is_hovered(reset_mw_r, true),
+            self.is_hovered(reset_r, true),
+            true,
+        );
+        draw_button(
+            c,
+            pos_r,
+            "Position / Scale in Layout →",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(pos_r, true),
             true,
         );
         self.hit_regions.push(HitRegion {
-            rect: reset_mw_r,
+            rect: reset_r,
             id: HitId::ResetMoonwalkBtn,
             in_scroll_body: true,
         });
+        self.hit_regions.push(HitRegion {
+            rect: pos_r,
+            id: HitId::JumpLayoutItem("moonwalk"),
+            in_scroll_body: true,
+        });
+        ly += 40.0;
 
-        let end = s4_start + s4_h;
-        c.fill_rect(0.0, end - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-        end
+        // Right column: Rhythm guide
+        let mut ry = start_y;
+        draw_space_header(c, right_x, ry, right_w, 30.0, "Timing guide (100% passive)", None, false, font);
+        ry += 44.0;
+        let tips = [
+            ("Sweet spot", "Green band = crisp A↔D cadence matching your target ms.", ET_GOOD),
+            ("Slight drift", "Amber band = slightly early or late hold, still chaining.", ET_AMBER),
+            ("Overhold / overlap", "Red = held one side too long or pressed A+D together.", ET_BLOOD),
+            ("Controller support", "Automatically tracks left-stick alternation in Xbox / PS mode.", ET_SURVIVOR),
+        ];
+        for (head, desc, col) in tips {
+            c.fill_rect(right_x + 14.0, ry + 3.0, 3.0, 30.0, (col.0, col.1, col.2, 0.95));
+            c.draw_text(
+                head,
+                right_x + 24.0,
+                ry + 10.0,
+                11.5,
+                (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
+                font,
+                true,
+                TextAlign::Left,
+                false,
+                Some(right_w - 38.0),
+            );
+            c.draw_text(
+                desc,
+                right_x + 24.0,
+                ry + 26.0,
+                10.5,
+                (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+                font,
+                false,
+                TextAlign::Left,
+                false,
+                Some(right_w - 38.0),
+            );
+            ry += 46.0;
+        }
+
+        ly.max(ry) + 12.0
     }
 
+    // ── Tab 4: Stats & Recent Form (Account Token with Ctrl+V + Paste) ───────
+
+    #[allow(clippy::too_many_arguments)]
     fn render_history_tab(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         start_y: f32,
         w: f32,
+        body_h: f32,
         config: &Config,
         font: &str,
     ) -> f32 {
-        let mut y = start_y;
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
 
-        // Space 1: Entity Tracker account link
-        let s1_start = y;
-        let s1_h = 32.0 + 12.0 + 34.0 + 26.0 + 12.0;
-        c.fill_rect(0.0, s1_start, w, s1_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Entity Tracker account link", None, false, font);
-        y += 44.0;
+        // Top band: Account link (full width)
+        let mut y = start_y;
+        draw_space_header(
+            c,
+            x,
+            y,
+            w,
+            30.0,
+            "Entity Tracker account link · OS keyring (Ctrl+V or Paste supported)",
+            None,
+            false,
+            font,
+        );
+        y += 40.0;
 
         let remove_w = 78.0_f32;
         let save_w = 122.0_f32;
         let peek_w = 34.0_f32;
-        let remove_r = Rect::new(w - 16.0 - remove_w, y, remove_w, 28.0);
+        let paste_w = 64.0_f32;
+        let remove_r = Rect::new(x + w - 14.0 - remove_w, y, remove_w, 28.0);
         let save_r = Rect::new(remove_r.x - 6.0 - save_w, y, save_w, 28.0);
         let peek_r = Rect::new(save_r.x - 6.0 - peek_w, y, peek_w, 28.0);
-        let entry_r = Rect::new(16.0, y, (peek_r.x - 4.0 - 16.0).max(120.0), 28.0);
+        let paste_r = Rect::new(peek_r.x - 6.0 - paste_w, y, paste_w, 28.0);
+        let entry_r = Rect::new(x + 14.0, y, (paste_r.x - 6.0 - (x + 14.0)).max(160.0), 28.0);
 
         let placeholder = if self.has_saved_token {
-            "Token stored in system keyring (et_…)"
+            "Token stored in system keyring (et_…) — paste a new token to replace"
         } else {
-            "Personal token et_… (read:matches + read:stats)"
+            "Paste personal token et_… (Ctrl+V or click Paste)"
         };
         draw_text_entry(
             c,
@@ -2743,6 +3259,15 @@ impl SettingsUi {
             self.token_masked,
             self.focused_field == Some(TextFieldId::ApiToken),
             font,
+        );
+        draw_button(
+            c,
+            paste_r,
+            "Paste",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(paste_r, true),
+            true,
         );
         draw_button(
             c,
@@ -2758,7 +3283,7 @@ impl SettingsUi {
             save_r,
             "Save to keyring",
             font,
-            ButtonStyle::Standard,
+            ButtonStyle::Primary,
             self.is_hovered(save_r, true),
             self.keyring_available,
         );
@@ -2774,6 +3299,11 @@ impl SettingsUi {
         self.hit_regions.push(HitRegion {
             rect: entry_r,
             id: HitId::TextField(TextFieldId::ApiToken),
+            in_scroll_body: true,
+        });
+        self.hit_regions.push(HitRegion {
+            rect: paste_r,
+            id: HitId::TokenPasteBtn,
             in_scroll_body: true,
         });
         self.hit_regions.push(HitRegion {
@@ -2803,66 +3333,80 @@ impl SettingsUi {
         };
         c.draw_text(
             status_line,
-            16.0,
-            y + 44.0,
+            x + 14.0,
+            y + 42.0,
             10.5,
             (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
             font,
             false,
             TextAlign::Left,
             false,
-            Some(w - 32.0),
+            Some(w - 28.0),
         );
-        y = s1_start + s1_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+        y += 58.0;
+        c.fill_rect(x, y, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+        y += 1.0;
 
-        // Space 2: Recent form strip
-        let s2_start = y;
-        let s2_h = 32.0 + 12.0 + 34.0 * 2.0 + 36.0 * 3.0 + 12.0;
-        c.fill_rect(0.0, s2_start, w, s2_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Recent form strip", None, false, font);
-        y += 44.0;
-
-        y = self.draw_switch_row(
-            c,
+        // Bottom 2-column split: Left = Recent form strip, Right = Home stats & streaks board
+        let left_w = (w * 0.47).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
+        let rem_h = (body_h - (y - start_y)).max(120.0);
+        c.fill_rect(
+            right_x - 1.0,
             y,
-            w,
+            1.0,
+            rem_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+
+        let mut ly = y;
+        draw_space_header(c, x, ly, left_w - 1.0, 30.0, "Recent form strip", None, false, font);
+        ly += 42.0;
+
+        ly = self.draw_switch_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
             "Show Recent Form strip overlay",
             "show_history",
             config.show_history,
             font,
         );
-        y = self.draw_dropdown_row(
+        ly = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Match role filter",
             DropdownId::HistoryRole,
-            230.0,
-            None,
+            210.0,
             config,
             None,
             None,
             font,
         );
-        y = self.draw_dropdown_row(
+        ly = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Result colours",
             DropdownId::HistoryPalette,
-            230.0,
-            None,
+            210.0,
             config,
             None,
             None,
             font,
         );
-        y = self.draw_slider_row(
+        ly = self.draw_slider_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Trials shown",
+            120.0,
             SliderId::HistoryLimit,
             config.history_limit as f64,
             5.0,
@@ -2871,193 +3415,454 @@ impl SettingsUi {
             None,
             font,
         );
-        let _ = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Show header (Recent form · W–L)",
             "history_header",
             config.history_header,
             font,
         );
-        y = s2_start + s2_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
-        // Space 3: Home stats & streaks board (mix & match any element)
-        let s3_start = y;
-        let s3_h = 32.0 + 12.0 + 34.0 * 8.0 + 36.0 + 12.0;
-        c.fill_rect(0.0, s3_start, w, s3_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        let mut ry = y;
         draw_space_header(
             c,
-            0.0,
-            y,
-            w,
-            32.0,
+            right_x,
+            ry,
+            right_w,
+            30.0,
             "Home stats & streaks board · mix & match",
             None,
             false,
             font,
         );
-        y += 44.0;
+        ry += 42.0;
 
-        y = self.draw_switch_row(
+        ry = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            right_x,
+            ry,
+            right_w,
             "Show Home Stats Board overlay",
             "show_stats",
             config.show_stats,
             font,
         );
-        y = self.draw_dropdown_row(
+        ry = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
-            "Stats timeframe (read:stats for all-time)",
+            right_x,
+            ry,
+            right_w,
+            "Stats timeframe (read:stats)",
             DropdownId::StatsPeriod,
-            150.0,
-            None,
+            156.0,
             config,
             None,
             None,
             font,
         );
-        y = self.draw_switch_row(
+        let stat_switches: [(&str, &'static str, bool); 7] = [
+            ("Overall streak (Current · High / Low)", "stats_show_overall", config.stats_show_overall),
+            ("Survivor streak & escape %", "stats_show_survivor", config.stats_show_survivor),
+            ("Killer streak & win %", "stats_show_killer", config.stats_show_killer),
+            ("Today's session card (W–L · Best run)", "stats_show_session", config.stats_show_session),
+            ("Recent Survivor form strip", "stats_show_recent_survivor", config.stats_show_recent_survivor),
+            ("Recent Killer form strip", "stats_show_recent_killer", config.stats_show_recent_killer),
+            ("Top Killer matchups strip (API)", "stats_show_matchups", config.stats_show_matchups),
+        ];
+        for (lbl, field, val) in stat_switches {
+            ry = self.draw_switch_row_in(c, right_x, ry, right_w, lbl, field, val, font);
+        }
+
+        ly.max(ry) + 12.0
+    }
+
+    // ── Tab 5: Chase Stopwatch ───────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_chase_tab(
+        &mut self,
+        c: &mut Canvas<'_>,
+        x: f32,
+        start_y: f32,
+        w: f32,
+        body_h: f32,
+        config: &Config,
+        font: &str,
+    ) -> f32 {
+        let left_w = (w * 0.54).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
+
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        c.fill_rect(
+            right_x - 1.0,
+            start_y,
+            1.0,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+
+        let mut ly = start_y;
+        draw_space_header(c, x, ly, left_w - 1.0, 30.0, "Chase stopwatch", None, false, font);
+        ly += 42.0;
+
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
-            "Overall streak (Current · High / Low)",
-            "stats_show_overall",
-            config.stats_show_overall,
+            x,
+            ly,
+            left_w - 1.0,
+            "Show Chase stopwatch overlay",
+            "show_chase",
+            config.show_chase,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_slider_row_in(
             c,
-            y,
-            w,
-            "Survivor streak & escape % (High / Low)",
-            "stats_show_survivor",
-            config.stats_show_survivor,
+            x,
+            ly,
+            left_w - 1.0,
+            "Recent chase chips shown",
+            190.0,
+            SliderId::ChaseLimit,
+            config.chase_limit as f64,
+            1.0,
+            15.0,
+            &format!("{}", config.chase_limit),
+            None,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
-            "Killer streak & win % (High / Low)",
-            "stats_show_killer",
-            config.stats_show_killer,
+            x,
+            ly,
+            left_w - 1.0,
+            "Summary strip (# · avg · best)",
+            "chase_stats",
+            config.chase_stats,
             font,
         );
-        y = self.draw_switch_row(
+        ly += 8.0;
+
+        let clr_r = Rect::new(x + 14.0, ly, 152.0, 28.0);
+        let lay_r = Rect::new(clr_r.x + clr_r.w + 8.0, ly, 174.0, 28.0);
+        draw_button(
             c,
-            y,
-            w,
-            "Today's session card (W–L · Best run)",
-            "stats_show_session",
-            config.stats_show_session,
+            clr_r,
+            "Clear chase session",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(clr_r, true),
+            true,
+        );
+        draw_button(
+            c,
+            lay_r,
+            "Position / Scale in Layout →",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(lay_r, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: clr_r,
+            id: HitId::ClearChasesBtn,
+            in_scroll_body: true,
+        });
+        self.hit_regions.push(HitRegion {
+            rect: lay_r,
+            id: HitId::JumpLayoutItem("chase"),
+            in_scroll_body: true,
+        });
+        ly += 40.0;
+
+        let mut ry = start_y;
+        draw_space_header(c, right_x, ry, right_w, 30.0, "Active Chase shortcuts", None, false, font);
+        self.draw_controls_jump_btn(c, right_x, ry, right_w, font);
+        ry += 42.0;
+
+        ry = Self::draw_shortcut_chip(c, right_x, ry, right_w, "Start / stop chase", &config.chase_toggle_key, font);
+        ry = Self::draw_shortcut_chip(c, right_x, ry, right_w, "Cancel current chase", &config.chase_cancel_key, font);
+        ry = Self::draw_shortcut_chip(c, right_x, ry, right_w, "Reset session history", &config.chase_reset_key, font);
+
+        ly.max(ry) + 12.0
+    }
+
+    // ── Tab 6: Recording & Clips ─────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_recording_tab(
+        &mut self,
+        c: &mut Canvas<'_>,
+        x: f32,
+        start_y: f32,
+        w: f32,
+        body_h: f32,
+        config: &Config,
+        font: &str,
+    ) -> f32 {
+        let left_w = (w * 0.54).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
+
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        c.fill_rect(
+            right_x - 1.0,
+            start_y,
+            1.0,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+
+        let mut ly = start_y;
+        draw_space_header(c, x, ly, left_w - 1.0, 30.0, "Automatic trial capture", None, false, font);
+        ly += 42.0;
+
+        ly = self.draw_switch_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Show recording badge & enable hotkey",
+            "show_recording",
+            config.show_recording,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
-            "Recent Survivor form strip",
-            "stats_show_recent_survivor",
-            config.stats_show_recent_survivor,
+            x,
+            ly,
+            left_w - 1.0,
+            "Auto-record from Dead by Daylight audio",
+            "record_auto_audio",
+            config.record_auto_audio,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
-            "Recent Killer form strip",
-            "stats_show_recent_killer",
-            config.stats_show_recent_killer,
+            x,
+            ly,
+            left_w - 1.0,
+            "Start capture on",
+            DropdownId::AutoStartMode,
+            274.0,
+            config,
+            None,
+            None,
             font,
         );
-        let _ = self.draw_switch_row(
+        let min_m = (config.record_min_seconds as f64 / 60.0 * 10.0).round() / 10.0;
+        ly = self.draw_slider_row_in(
             c,
-            y,
-            w,
-            "Top Killer matchups strip (from API matches)",
-            "stats_show_matchups",
-            config.stats_show_matchups,
+            x,
+            ly,
+            left_w - 1.0,
+            "Auto-delete clips shorter than (min)",
+            220.0,
+            SliderId::RecordMinMinutes,
+            min_m,
+            0.0,
+            10.0,
+            &format!("{min_m:.1}"),
+            None,
+            font,
+        );
+        ly = self.draw_switch_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Auto-tag clips with OCR map & API result (.meta.json)",
+            "record_auto_tag_clips",
+            config.record_auto_tag_clips,
+            font,
+        );
+        c.draw_text(
+            "Stops when you leave the post-trial tally screen — dodged lobbies & short clips delete automatically.",
+            x + 14.0,
+            ly + 12.0,
+            10.5,
+            (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
+            font,
+            false,
+            TextAlign::Left,
+            false,
+            Some(left_w - 28.0),
+        );
+        ly += 30.0;
+
+        let mut ry = start_y;
+        draw_space_header(c, right_x, ry, right_w, 30.0, "Duration cues & shortcuts", None, false, font);
+        self.draw_controls_jump_btn(c, right_x, ry, right_w, font);
+        ry += 42.0;
+
+        ry = self.draw_slider_row_in(
+            c,
+            right_x,
+            ry,
+            right_w,
+            "Amber cue after (min)",
+            168.0,
+            SliderId::RecordWarnMinutes,
+            config.record_warn_minutes as f64,
+            1.0,
+            30.0,
+            &format!("{}", config.record_warn_minutes),
+            None,
+            font,
+        );
+        ry = self.draw_slider_row_in(
+            c,
+            right_x,
+            ry,
+            right_w,
+            "Idle remind after (sec)",
+            168.0,
+            SliderId::RecordIdleSeconds,
+            config.record_idle_remind_sec as f64,
+            15.0,
+            600.0,
+            &format!("{}", config.record_idle_remind_sec),
+            None,
+            font,
+        );
+        ry += 10.0;
+        c.fill_rect(
+            right_x,
+            ry,
+            right_w,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+        ry += 12.0;
+
+        ry = Self::draw_shortcut_chip(
+            c,
+            right_x,
+            ry,
+            right_w,
+            "Manual start / stop capture",
+            &config.record_toggle_key,
+            font,
+        );
+        ry = Self::draw_shortcut_chip(
+            c,
+            right_x,
+            ry,
+            right_w,
+            "Stamp highlight bookmark",
+            &config.highlight_bookmark_key,
             font,
         );
 
-        let end = s3_start + s3_h;
-        c.fill_rect(0.0, end - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-        end
+        ly.max(ry) + 12.0
     }
+
+    // ── Tab 7: Callout Maps ──────────────────────────────────────────────────
 
     #[allow(clippy::too_many_arguments)]
     fn render_maps_tab(
         &mut self,
         c: &mut Canvas<'_>,
+        x: f32,
         start_y: f32,
         w: f32,
+        body_h: f32,
         config: &Config,
         catalog: Option<&MapCatalog>,
         map_state: Option<&MapCalloutState>,
         font: &str,
     ) -> f32 {
-        let mut y = start_y;
+        let left_w = (w * 0.48).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
 
-        // Space 1: Comp clock callout overlay
-        let s1_start = y;
-        let s1_h = 32.0 + 12.0 + 34.0 * 4.0 + 36.0 * 4.0 + 12.0;
-        c.fill_rect(0.0, s1_start, w, s1_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Comp clock callout overlay", None, false, font);
-        y += 44.0;
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        c.fill_rect(
+            right_x - 1.0,
+            start_y,
+            1.0,
+            body_h,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
 
-        y = self.draw_switch_row(c, y, w, "Show map callout overlay", "show_map", config.show_map, font);
-        y = self.draw_switch_row(
+        let mut ly = start_y;
+        draw_space_header(
             c,
-            y,
-            w,
-            "Auto-detect map on trial spawn (audio + banner OCR)",
+            x,
+            ly,
+            left_w - 1.0,
+            30.0,
+            "Comp clock callout overlay",
+            None,
+            false,
+            font,
+        );
+        ly += 42.0;
+
+        ly = self.draw_switch_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Show map callout overlay",
+            "show_map",
+            config.show_map,
+            font,
+        );
+        ly = self.draw_switch_row_in(
+            c,
+            x,
+            ly,
+            left_w - 1.0,
+            "Auto-detect map on trial spawn (audio + OCR)",
             "map_auto_detect",
             config.map_auto_detect,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Include Custom / Comp map variants",
             "map_custom_variants",
             config.map_custom_variants,
             font,
         );
-        y = self.draw_switch_row(
+        ly = self.draw_switch_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Show personal API map winrate badge in header",
             "map_show_api_stats",
             config.map_show_api_stats,
             font,
         );
-        y = self.draw_dropdown_row(
+        ly = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Display style",
             DropdownId::MapDisplayMode,
-            230.0,
-            None,
+            210.0,
             config,
             catalog,
             map_state,
             font,
         );
         let map_pct = (config.map_alpha * 100.0).round();
-        y = self.draw_slider_row(
+        ly = self.draw_slider_row_in(
             c,
-            y,
-            w,
+            x,
+            ly,
+            left_w - 1.0,
             "Map backdrop opacity (%)",
+            174.0,
             SliderId::MapAlpha,
             map_pct,
             0.0,
@@ -3066,142 +3871,78 @@ impl SettingsUi {
             None,
             font,
         );
-        y = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Type-to-filter picker hotkey",
-            DropdownId::MapPickerKey,
-            92.0,
-            None,
-            config,
-            catalog,
-            map_state,
-            font,
-        );
-        let _ = self.draw_dropdown_row(
-            c,
-            y,
-            w,
-            "Cycle display mode hotkey",
-            DropdownId::MapModeCycleKey,
-            92.0,
-            None,
-            config,
-            catalog,
-            map_state,
-            font,
-        );
-        y = s1_start + s1_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
 
-        // Space 2: Live map preview & override
-        let s2_start = y;
-        let s2_h = 32.0 + 12.0 + 36.0 * 3.0 + 36.0 + 26.0 + 10.0;
-        c.fill_rect(0.0, s2_start, w, s2_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Live map preview & override", None, false, font);
-        y += 44.0;
+        // Right column top: Live map preview & override
+        let mut ry = start_y;
+        draw_space_header(c, right_x, ry, right_w, 30.0, "Live map preview & override", None, false, font);
+        ry += 40.0;
 
-        y = self.draw_dropdown_row(
+        let dd_w = (right_w - 108.0).max(200.0);
+        ry = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
+            right_x,
+            ry,
+            right_w,
             "Realm",
             DropdownId::MapRealm,
-            340.0,
-            None,
+            dd_w,
             config,
             catalog,
             map_state,
             font,
         );
-        y = self.draw_dropdown_row(
+        ry = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
+            right_x,
+            ry,
+            right_w,
             "Map",
             DropdownId::MapName,
-            340.0,
-            None,
+            dd_w,
             config,
             catalog,
             map_state,
             font,
         );
-        y = self.draw_dropdown_row(
+        ry = self.draw_dropdown_row_in(
             c,
-            y,
-            w,
+            right_x,
+            ry,
+            right_w,
             "Variant",
             DropdownId::MapVariant,
-            340.0,
-            None,
+            dd_w,
             config,
             catalog,
             map_state,
             font,
         );
 
-        let flip_r = Rect::new(16.0, y, 98.0, 28.0);
-        let idle_r = Rect::new(flip_r.x + flip_r.w + 8.0, y, 114.0, 28.0);
-        let scan_r = Rect::new(idle_r.x + idle_r.w + 8.0, y, 134.0, 28.0);
-        let sync_r = Rect::new(scan_r.x + scan_r.w + 8.0, y, 126.0, 28.0);
-        draw_button(
-            c,
-            flip_r,
-            "180° Flip",
-            font,
-            ButtonStyle::Standard,
-            self.is_hovered(flip_r, true),
-            true,
-        );
-        draw_button(
-            c,
-            idle_r,
-            "Waiting (idle)",
-            font,
-            ButtonStyle::Standard,
-            self.is_hovered(idle_r, true),
-            true,
-        );
-        draw_button(
-            c,
-            scan_r,
-            "Scan banner now",
-            font,
-            ButtonStyle::Standard,
-            self.is_hovered(scan_r, true),
-            true,
-        );
-        draw_button(
-            c,
-            sync_r,
-            "Sync catalog",
-            font,
-            ButtonStyle::Standard,
-            self.is_hovered(sync_r, true),
-            true,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: flip_r,
-            id: HitId::MapFlipBtn,
-            in_scroll_body: true,
-        });
-        self.hit_regions.push(HitRegion {
-            rect: idle_r,
-            id: HitId::MapIdleBtn,
-            in_scroll_body: true,
-        });
-        self.hit_regions.push(HitRegion {
-            rect: scan_r,
-            id: HitId::MapRescanBtn,
-            in_scroll_body: true,
-        });
-        self.hit_regions.push(HitRegion {
-            rect: sync_r,
-            id: HitId::SyncCatalogBtn,
-            in_scroll_body: true,
-        });
+        let bw = ((right_w - 28.0 - 18.0) / 4.0).floor();
+        let btns: [(&str, HitId); 4] = [
+            ("180° Flip", HitId::MapFlipBtn),
+            ("Waiting", HitId::MapIdleBtn),
+            ("Scan OCR", HitId::MapRescanBtn),
+            ("Sync catalog", HitId::SyncCatalogBtn),
+        ];
+        for (i, (lbl, id)) in btns.into_iter().enumerate() {
+            let br = Rect::new(right_x + 14.0 + i as f32 * (bw + 6.0), ry, bw, 28.0);
+            draw_button(
+                c,
+                br,
+                lbl,
+                font,
+                ButtonStyle::Standard,
+                self.is_hovered(br, true),
+                true,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: br,
+                id,
+                in_scroll_body: true,
+            });
+        }
+        ry += 38.0;
 
         let map_status = if !self.map_status_note.is_empty() {
             self.map_status_note.clone()
@@ -3226,11 +3967,14 @@ impl SettingsUi {
                     "Active".to_string()
                 }
             } else if st.active && st.hidden_in_match {
-                "Hidden in trial (KP0 to show)".to_string()
+                format!(
+                    "Hidden in trial ({} to show)",
+                    format_hotkey_label(&config.map_hide_key)
+                )
             } else {
                 format!(
                     "Waiting for trial · press {} or pick above",
-                    config.map_picker_key
+                    format_hotkey_label(&config.map_picker_key)
                 )
             }
         } else {
@@ -3238,46 +3982,74 @@ impl SettingsUi {
         };
         c.draw_text(
             &map_status,
-            16.0,
-            y + 42.0,
+            right_x + 14.0,
+            ry + 8.0,
             10.5,
             (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
             font,
             false,
             TextAlign::Left,
             false,
-            Some(w - 32.0),
+            Some(right_w - 28.0),
         );
+        ry += 26.0;
 
-        y = s2_start + s2_h;
-        c.fill_rect(0.0, y - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
+        // Right column bottom: Active Callout shortcuts summary (dynamically reflects user's Controls!)
+        c.fill_rect(
+            right_x,
+            ry,
+            right_w,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+        ry += 1.0;
+        draw_space_header(c, right_x, ry, right_w, 30.0, "Active Callout shortcuts", None, false, font);
+        self.draw_controls_jump_btn(c, right_x, ry, right_w, font);
+        ry += 38.0;
 
-        // Space 3: Numpad blind controls cheat sheet
-        let s3_start = y;
-        let s3_h = 32.0 + 12.0 + 24.0 * 4.0 + 14.0;
-        c.fill_rect(0.0, s3_start, w, s3_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
-        draw_space_header(c, 0.0, y, w, 32.0, "Numpad blind controls (in-game)", None, false, font);
-        y += 44.0;
-
-        let bindings: [(&str, &str); 8] = [
-            ("KP7 / KP9", "Prev / next Realm"),
-            ("KP4 / KP6", "Prev / next Map"),
-            ("KP1 / KP3", "Prev / next Variant"),
-            ("KP5", "180° clock & shack flip"),
-            ("KP8", "Scan spawn banner now"),
-            ("KP0", "Hide / show in trial"),
-            ("KP2", "Reset to waiting"),
-            ("F5 / KP.", "Type-to-filter (1–5 pick)"),
+        let summary: [(String, &str); 9] = [
+            (
+                format!(
+                    "{} / {}",
+                    format_hotkey_label(&config.map_picker_key),
+                    format_hotkey_label(&config.map_picker_alt_key)
+                ),
+                "Type-to-filter picker",
+            ),
+            (format_hotkey_label(&config.map_mode_cycle_key), "Cycle Box / Clock / Min"),
+            (format_hotkey_label(&config.map_flip_key), "180° clock & shack flip"),
+            (format_hotkey_label(&config.map_hide_key), "Hide / show in trial"),
+            (format_hotkey_label(&config.map_rescan_key), "Scan spawn banner (OCR)"),
+            (format_hotkey_label(&config.map_idle_key), "Reset to waiting"),
+            (
+                format!(
+                    "{} / {}",
+                    format_hotkey_label(&config.map_prev_realm_key),
+                    format_hotkey_label(&config.map_next_realm_key)
+                ),
+                "Prev / next Realm",
+            ),
+            (
+                format!(
+                    "{} / {}",
+                    format_hotkey_label(&config.map_prev_map_key),
+                    format_hotkey_label(&config.map_next_map_key)
+                ),
+                "Prev / next Map",
+            ),
+            (
+                format!(
+                    "{} / {}",
+                    format_hotkey_label(&config.map_prev_variant_key),
+                    format_hotkey_label(&config.map_next_variant_key)
+                ),
+                "Prev / next Variant",
+            ),
         ];
-        let col_w = (w - 32.0 - 18.0) * 0.5;
-        for (idx, (keys, desc)) in bindings.iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
-            let rx = 16.0 + col * (col_w + 18.0);
-            let ry = y + row * 24.0;
+        for (keys, desc) in summary {
             c.draw_text(
-                keys,
-                rx,
+                &keys,
+                right_x + 14.0,
                 ry + 10.0,
                 10.5,
                 (ET_TEXT_BRIGHT.0, ET_TEXT_BRIGHT.1, ET_TEXT_BRIGHT.2, 1.0),
@@ -3285,11 +4057,11 @@ impl SettingsUi {
                 true,
                 TextAlign::Left,
                 false,
-                Some(82.0),
+                Some(124.0),
             );
             c.draw_text(
                 desc,
-                rx + 84.0,
+                right_x + 144.0,
                 ry + 10.0,
                 10.5,
                 (ET_TEXT_DIM.0, ET_TEXT_DIM.1, ET_TEXT_DIM.2, 1.0),
@@ -3297,17 +4069,309 @@ impl SettingsUi {
                 false,
                 TextAlign::Left,
                 false,
-                Some(col_w - 86.0),
+                Some(right_w - 158.0),
+            );
+            ry += 22.0;
+        }
+
+        ly.max(ry) + 12.0
+    }
+
+    // ── Tab 8: Controls (All 19 Hotkeys — Click & Press Any Key) ─────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hotkey_bind_row(
+        &mut self,
+        c: &mut Canvas<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        field: &'static str,
+        config: &Config,
+        conflicts: &HashMap<String, usize>,
+        font: &str,
+    ) -> f32 {
+        let row_h = 30.0_f32;
+        let listening = self.listening_hotkey == Some(field);
+        let current = config.hotkey_field(field);
+        let has_conflict = !current.is_empty() && conflicts.get(current).copied().unwrap_or(0) > 1;
+
+        let clr_w = 26.0_f32;
+        let key_w = 104.0_f32;
+        let clr_r = Rect::new(x + w - 14.0 - clr_w, y + 2.0, clr_w, 26.0);
+        let key_r = Rect::new(clr_r.x - 4.0 - key_w, y + 2.0, key_w, 26.0);
+
+        let badge_reserve = if has_conflict { 68.0 } else { 0.0 };
+        c.draw_text(
+            label,
+            x + 14.0,
+            y + row_h * 0.5,
+            11.5,
+            (ET_TEXT.0, ET_TEXT.1, ET_TEXT.2, 1.0),
+            font,
+            false,
+            TextAlign::Left,
+            false,
+            Some((key_r.x - x - 20.0 - badge_reserve).max(80.0)),
+        );
+
+        if has_conflict {
+            let br = Rect::new(key_r.x - 66.0, y + 6.0, 60.0, 18.0);
+            c.fill_rect(
+                br.x,
+                br.y,
+                br.w,
+                br.h,
+                (ET_AMBER.0, ET_AMBER.1, ET_AMBER.2, 0.18),
+            );
+            c.stroke_rect(
+                br.x + 0.5,
+                br.y + 0.5,
+                br.w - 1.0,
+                br.h - 1.0,
+                (ET_AMBER.0, ET_AMBER.1, ET_AMBER.2, 0.85),
+                1.0,
+            );
+            c.draw_text(
+                "CONFLICT",
+                br.x + br.w * 0.5,
+                br.y + br.h * 0.5,
+                8.5,
+                (ET_AMBER.0, ET_AMBER.1, ET_AMBER.2, 1.0),
+                font,
+                true,
+                TextAlign::Center,
+                false,
+                None,
             );
         }
 
-        let end = s3_start + s3_h;
-        c.fill_rect(0.0, end - 1.0, w, 1.0, (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0));
-        end
+        let btn_lbl = if listening {
+            "Press key…".to_string()
+        } else {
+            format_hotkey_label(current)
+        };
+        let style = if listening {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Standard
+        };
+        draw_button(
+            c,
+            key_r,
+            &btn_lbl,
+            font,
+            style,
+            self.is_hovered(key_r, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: key_r,
+            id: HitId::BindHotkey(field),
+            in_scroll_body: true,
+        });
+
+        draw_button(
+            c,
+            clr_r,
+            "×",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(clr_r, true),
+            !current.is_empty(),
+        );
+        if !current.is_empty() {
+            self.hit_regions.push(HitRegion {
+                rect: clr_r,
+                id: HitId::ClearHotkey(field),
+                in_scroll_body: true,
+            });
+        }
+
+        y + row_h + 4.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_controls_tab(
+        &mut self,
+        c: &mut Canvas<'_>,
+        x: f32,
+        start_y: f32,
+        w: f32,
+        body_h: f32,
+        config: &Config,
+        font: &str,
+    ) -> f32 {
+        c.fill_rect(x, start_y, w, body_h, (ET_PANEL.0, ET_PANEL.1, ET_PANEL.2, 1.0));
+        let conflicts = Self::hotkey_conflict_counts(config);
+        let conflict_groups = conflicts.values().filter(|&&n| n > 1).count();
+
+        // Top info bar
+        let bar_h = 36.0_f32;
+        c.fill_rect(
+            x,
+            start_y,
+            w,
+            bar_h,
+            (ET_PANEL_2.0, ET_PANEL_2.1, ET_PANEL_2.2, 1.0),
+        );
+        c.fill_rect(
+            x,
+            start_y + bar_h - 1.0,
+            w,
+            1.0,
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+        let hint = if let Some(field) = self.listening_hotkey {
+            format!("Listening for [{field}] — press ANY key (F1–F12, Numpad, PgUp/PgDn, letters, M4/M5) · ESC cancels")
+        } else if conflict_groups > 0 {
+            format!("Click any keycap to rebind · {conflict_groups} hotkey conflict(s) detected (highlighted in amber)")
+        } else {
+            "Click any shortcut button, then press ANY key to rebind · Click × to unbind · ESC cancels"
+                .to_string()
+        };
+        let hint_col = if self.listening_hotkey.is_some() {
+            ET_BLOOD
+        } else if conflict_groups > 0 {
+            ET_AMBER
+        } else {
+            ET_TEXT_DIM
+        };
+        c.draw_text(
+            &hint,
+            x + 14.0,
+            start_y + bar_h * 0.5,
+            11.0,
+            (hint_col.0, hint_col.1, hint_col.2, 1.0),
+            font,
+            self.listening_hotkey.is_some() || conflict_groups > 0,
+            TextAlign::Left,
+            false,
+            Some(w - 166.0),
+        );
+
+        let reset_r = Rect::new(x + w - 14.0 - 132.0, start_y + 5.0, 132.0, 26.0);
+        draw_button(
+            c,
+            reset_r,
+            "Reset all controls",
+            font,
+            ButtonStyle::Standard,
+            self.is_hovered(reset_r, true),
+            true,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: reset_r,
+            id: HitId::ResetAllHotkeysBtn,
+            in_scroll_body: true,
+        });
+
+        let col_top = start_y + bar_h;
+        let left_w = (w * 0.5).floor();
+        let right_x = x + left_w;
+        let right_w = w - left_w;
+        c.fill_rect(
+            right_x - 1.0,
+            col_top,
+            1.0,
+            (body_h - bar_h).max(120.0),
+            (ET_BORDER.0, ET_BORDER.1, ET_BORDER.2, 1.0),
+        );
+
+        // Left Column: Global & Recording + Chase + Callout Modes (10 bindings)
+        let mut ly = col_top;
+        draw_space_header(c, x, ly, left_w - 1.0, 28.0, "Global & Recording", None, true, font);
+        ly += 36.0;
+        for (lbl, field) in [
+            ("Show / hide Settings window", "settings_hotkey"),
+            ("Manual start / stop recording", "record_toggle_key"),
+            ("Stamp highlight bookmark", "highlight_bookmark_key"),
+        ] {
+            ly = self.draw_hotkey_bind_row(c, x, ly, left_w - 1.0, lbl, field, config, &conflicts, font);
+        }
+
+        ly += 4.0;
+        draw_space_header(c, x, ly, left_w - 1.0, 28.0, "Chase Stopwatch", None, true, font);
+        ly += 36.0;
+        for (lbl, field) in [
+            ("Start / stop chase", "chase_toggle_key"),
+            ("Cancel current chase", "chase_cancel_key"),
+            ("Reset chase session", "chase_reset_key"),
+        ] {
+            ly = self.draw_hotkey_bind_row(c, x, ly, left_w - 1.0, lbl, field, config, &conflicts, font);
+        }
+
+        ly += 4.0;
+        draw_space_header(c, x, ly, left_w - 1.0, 28.0, "Callout Overlay Modes", None, true, font);
+        ly += 36.0;
+        for (lbl, field) in [
+            ("Open type-to-filter map picker", "map_picker_key"),
+            ("Alternate map picker key", "map_picker_alt_key"),
+            ("Cycle display mode (Box / Clock / Min)", "map_mode_cycle_key"),
+            ("Hide / show callout map in trial", "map_hide_key"),
+        ] {
+            ly = self.draw_hotkey_bind_row(c, x, ly, left_w - 1.0, lbl, field, config, &conflicts, font);
+        }
+
+        // Right Column: Callout Map Navigation & Actions (9 bindings)
+        let mut ry = col_top;
+        draw_space_header(
+            c,
+            right_x,
+            ry,
+            right_w,
+            28.0,
+            "Callout Map Navigation & Actions",
+            None,
+            true,
+            font,
+        );
+        ry += 36.0;
+        for (lbl, field) in [
+            ("180° clock & shack flip", "map_flip_key"),
+            ("Scan spawn banner now (OCR)", "map_rescan_key"),
+            ("Reset map to waiting (idle)", "map_idle_key"),
+            ("Previous Realm", "map_prev_realm_key"),
+            ("Next Realm", "map_next_realm_key"),
+            ("Previous Map", "map_prev_map_key"),
+            ("Next Map", "map_next_map_key"),
+            ("Previous Variant", "map_prev_variant_key"),
+            ("Next Variant", "map_next_variant_key"),
+        ] {
+            ry = self.draw_hotkey_bind_row(c, right_x, ry, right_w, lbl, field, config, &conflicts, font);
+        }
+
+        ly.max(ry) + 12.0
     }
 }
 
-/// Convenience helper: render Settings UI into a fresh `656 × 736` Pixmap.
+fn uikey_to_hotkey_token(key: UiKey) -> Option<String> {
+    match key {
+        UiKey::Enter => Some("ENTER".to_string()),
+        UiKey::Backspace => Some("BACKSPACE".to_string()),
+        UiKey::Delete => Some("DELETE".to_string()),
+        UiKey::Tab => Some("TAB".to_string()),
+        UiKey::Home => Some("HOME".to_string()),
+        UiKey::End => Some("END".to_string()),
+        UiKey::Left => Some("LEFT".to_string()),
+        UiKey::Right => Some("RIGHT".to_string()),
+        UiKey::Up => Some("UP".to_string()),
+        UiKey::Down => Some("DOWN".to_string()),
+        UiKey::Char(' ') => Some("SPACE".to_string()),
+        UiKey::Char(ch) => {
+            let s = ch.to_ascii_uppercase().to_string();
+            if is_valid_hotkey(&s) {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        UiKey::Escape => None,
+    }
+}
+
+/// Convenience helper: render Settings UI into a fresh `WINDOW_WIDTH × WINDOW_HEIGHT` Pixmap.
 pub fn render_settings_pixmap(
     ui: &mut SettingsUi,
     text: &mut TextEngine,
@@ -3325,23 +4389,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_five_tabs_and_handles_clicks_and_live_drag() {
+    fn renders_all_eight_tabs_without_scroll_and_supports_paste_resize_and_controls() {
         let mut cfg = Config::default();
         let cat = et_core::map_callout::load_embedded_catalog();
         let mut map_st = MapCalloutState::new(cat.clone(), false);
-        let mut ui = SettingsUi::new(&cfg, vec!["DP-1".into(), "HDMI-A-1".into()], true);
-        ui.input_access.has_access = false; // verify Linux permission banner renders
+        let mut ui = SettingsUi::new(&cfg, vec!["DP-1".into(), "DP-2".into(), "HDMI-A-1".into()], true);
         let mut text = TextEngine::new();
 
-        for &(tab, _) in SettingsTab::ALL {
+        // Every single tab must render at full size with ZERO vertical overflow (no scroll needed!)
+        for &(tab, label) in SettingsTab::ALL {
             ui.active_tab = tab;
             let pm = render_settings_pixmap(&mut ui, &mut text, &cfg, Some(&cat), Some(&map_st));
             assert_eq!(pm.width(), WINDOW_WIDTH);
             assert_eq!(pm.height(), WINDOW_HEIGHT);
+            assert_eq!(
+                ui.max_scroll_y, 0.0,
+                "Tab '{label}' overflowed vertically (max_scroll_y={})",
+                ui.max_scroll_y
+            );
             assert!(pm.pixels().iter().any(|p| p.alpha() == 255));
         }
 
-        // Back to Layout tab: click Grant input access banner button
+        // Verify Linux permission banner + Grant button works
+        ui.input_access.has_access = false;
         ui.active_tab = SettingsTab::Layout;
         let _ = render_settings_pixmap(&mut ui, &mut text, &cfg, Some(&cat), Some(&map_st));
         let grant_rect = ui
@@ -3361,8 +4431,10 @@ mod tests {
             Some(&mut map_st),
         );
         assert_eq!(actions, vec![SettingsAction::GrantInputAccess]);
+        ui.input_access.has_access = true;
 
-        // Toggle Stats overlay switch from Layout tile grid
+        // Layout tab: toggle Stats switch & drag-resize selected overlay via bottom-right grip handle
+        let _ = render_settings_pixmap(&mut ui, &mut text, &cfg, Some(&cat), Some(&map_st));
         let stats_sw = ui
             .hit_regions
             .iter()
@@ -3383,56 +4455,123 @@ mod tests {
         assert!(cfg.show_stats);
         assert_eq!(actions, vec![SettingsAction::ConfigChanged("show_stats".into())]);
 
-        // Click snap point (center) on Live-Verschieber canvas (uncovered by default overlays)
+        // Direct corner resize handle on selected Input overlay box
         let cr = ui.canvas_rect;
-        let snap_actions = ui.handle_event(
+        let (bx, by, bw, bh) = canvas_box_for_item(
+            &cfg,
+            "input",
+            cr.w as f64,
+            cr.h as f64,
+            ui.monitor_size.0,
+            ui.monitor_size.1,
+            &ui.overlay_dims,
+        );
+        let gx = cr.x + (bx + bw - 2.0) as f32;
+        let gy = cr.y + (by + bh - 2.0) as f32;
+        let _ = ui.handle_event(
             UiEvent::PointerDown {
-                x: cr.x + cr.w * 0.5,
-                y: cr.y + cr.h * 0.5,
+                x: gx,
+                y: gy,
                 mods: Modifiers::default(),
             },
             &mut cfg,
             Some(&cat),
             Some(&mut map_st),
         );
-        assert!(snap_actions
-            .iter()
-            .any(|a| matches!(a, SettingsAction::ConfigChanged(f) if f == "pos_input")));
-        assert!(cfg.pos_x.is_some() && cfg.pos_y.is_some());
-
-        // Now drag the centered input box with Shift held (bypass snap)
-        let _ = ui.handle_event(
-            UiEvent::PointerDown {
-                x: cr.x + cr.w * 0.5,
-                y: cr.y + cr.h * 0.5,
-                mods: Modifiers { shift: true, ..Default::default() },
-            },
-            &mut cfg,
-            Some(&cat),
-            Some(&mut map_st),
-        );
-        let drag_actions = ui.handle_event(
+        let resize_actions = ui.handle_event(
             UiEvent::PointerMove {
-                x: cr.x + cr.w * 0.5 + 45.0,
-                y: cr.y + cr.h * 0.5 - 30.0,
-                mods: Modifiers { shift: true, ..Default::default() },
+                x: gx + 30.0,
+                y: gy + 15.0,
+                mods: Modifiers::default(),
             },
             &mut cfg,
             Some(&cat),
             Some(&mut map_st),
         );
-        assert!(drag_actions
-            .iter()
-            .any(|a| matches!(a, SettingsAction::ConfigChanged(f) if f == "pos_input")));
+        assert!(
+            resize_actions.contains(&SettingsAction::ConfigChanged("scale".into())),
+            "Expected direct corner resize to update scale, got {resize_actions:?}"
+        );
+        assert!(cfg.scale > 1.0);
         let _ = ui.handle_event(
             UiEvent::PointerUp {
-                x: cr.x + cr.w * 0.5 + 45.0,
-                y: cr.y + cr.h * 0.5 - 30.0,
+                x: gx + 30.0,
+                y: gy + 15.0,
                 mods: Modifiers::default(),
             },
             &mut cfg,
             Some(&cat),
             Some(&mut map_st),
         );
+
+        // Stats & Form tab: focus API token field, verify Ctrl+V requests paste & UiEvent::Paste populates token
+        ui.active_tab = SettingsTab::History;
+        let _ = render_settings_pixmap(&mut ui, &mut text, &cfg, Some(&cat), Some(&map_st));
+        let tok_rect = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == HitId::TextField(TextFieldId::ApiToken))
+            .expect("api token field present")
+            .rect;
+        let _ = ui.handle_event(
+            UiEvent::PointerDown {
+                x: tok_rect.x + 12.0,
+                y: tok_rect.y + 10.0,
+                mods: Modifiers::default(),
+            },
+            &mut cfg,
+            Some(&cat),
+            Some(&mut map_st),
+        );
+        let ctrl_v_actions = ui.handle_event(
+            UiEvent::KeyDown {
+                key: UiKey::Char('v'),
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            &mut cfg,
+            Some(&cat),
+            Some(&mut map_st),
+        );
+        assert_eq!(ctrl_v_actions, vec![SettingsAction::RequestPaste]);
+        assert!(ui.token_buffer.is_empty(), "Ctrl+V must not insert literal 'v'");
+
+        let _ = ui.handle_event(
+            UiEvent::Paste("  et_live_test_token_12345 \n".to_string()),
+            &mut cfg,
+            Some(&cat),
+            Some(&mut map_st),
+        );
+        assert_eq!(ui.token_buffer, "et_live_test_token_12345");
+
+        // Controls tab: click Callout flip binding & rebind it to PGUP
+        ui.active_tab = SettingsTab::Controls;
+        let _ = render_settings_pixmap(&mut ui, &mut text, &cfg, Some(&cat), Some(&map_st));
+        let flip_rect = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == HitId::BindHotkey("map_flip_key"))
+            .expect("map_flip_key button present")
+            .rect;
+        let _ = ui.handle_event(
+            UiEvent::PointerDown {
+                x: flip_rect.x + 10.0,
+                y: flip_rect.y + 10.0,
+                mods: Modifiers::default(),
+            },
+            &mut cfg,
+            Some(&cat),
+            Some(&mut map_st),
+        );
+        assert!(ui.is_capturing_hotkey());
+        let bind_actions = ui.capture_hotkey_token("PGUP", &mut cfg);
+        assert_eq!(
+            bind_actions,
+            vec![SettingsAction::ConfigChanged("map_flip_key".into())]
+        );
+        assert_eq!(cfg.map_flip_key, "PGUP");
+        assert!(!ui.is_capturing_hotkey());
     }
 }

@@ -114,10 +114,18 @@ pub enum PlatformEvent {
     UpdateApplied { result: Result<et_core::updater::UpdateApplyOutcome, String> },
     /// Settings window UI event
     SettingsUi(UiEvent),
-    /// Single-instance wake signal: always show & raise Settings window
+    /// Single-instance wake signal or menu "Open Settings": always show & raise Settings window
     ShowSettings,
-    /// System tray or hotkey requested toggling Settings window
+    /// Smart tray icon click: open & focus Settings if hidden/unfocused, hide only if focused
+    TrayActivate,
+    /// Global hotkey requested toggling Settings window
     ToggleSettings,
+    /// Background monitor / Dead by Daylight window output refresh
+    MonitorUpdate {
+        monitors: Vec<MonitorInfo>,
+        dbd_monitor: Option<String>,
+        active_monitor: String,
+    },
     /// System tray menu requested toggling an overlay on/off
     TrayToggleOverlay(OverlayKind),
     /// System tray menu requested checking GitHub Releases for updates
@@ -130,8 +138,14 @@ pub enum PlatformEvent {
 pub struct OverlayFrame {
     pub kind: OverlayKind,
     pub visible: bool,
+    /// Global virtual-desktop coordinates (used by X11 & Win32 hosts).
     pub x: i32,
     pub y: i32,
+    /// Output-local coordinates within `output_name` (used by Wayland `zwlr_layer_shell_v1`).
+    pub local_x: i32,
+    pub local_y: i32,
+    /// Target display name (e.g. `"DP-1"`, `"DP-2"`, `"HDMI-A-1"`).
+    pub output_name: String,
     pub width: u32,
     pub height: u32,
     /// Premultiplied BGRA pixels (`width * height * 4`), empty when `visible == false` or unchanged.
@@ -148,6 +162,14 @@ pub trait PlatformSystem: Send + Sync {
     fn grant_input_access(&self) -> (bool, String);
     fn detect_monitors(&self) -> Vec<MonitorInfo>;
     fn active_monitor_name(&self) -> String;
+    /// Name of the monitor currently hosting the Dead by Daylight game window, if running.
+    fn dbd_monitor_name(&self) -> Option<String> {
+        None
+    }
+    /// Read plain UTF-8 text from the OS clipboard for Settings `Ctrl+V` / Paste button.
+    fn read_clipboard_text(&self) -> Option<String> {
+        None
+    }
     #[allow(dead_code)]
     fn is_dbd_focused(&self) -> bool;
     fn capture_banner_ocr(&self, monitor: &MonitorInfo) -> Option<String>;

@@ -145,7 +145,12 @@ pub fn run_linux(args: &CliArgs) -> Result<(), String> {
 
     if !args.demo {
         evdev_input::spawn_evdev_reader(tx.clone(), Arc::clone(&stop));
-        system::spawn_pipewire_audio_monitor(tx, Arc::clone(&stop));
+        system::spawn_pipewire_audio_monitor(tx.clone(), Arc::clone(&stop));
+        system::spawn_monitor_watcher(
+            Arc::clone(&sys) as Arc<dyn crate::platform::PlatformSystem>,
+            tx,
+            Arc::clone(&stop),
+        );
     }
 
     let result = if env::var_os("WAYLAND_DISPLAY").is_some() {

@@ -16,9 +16,13 @@ use windows::Win32::UI::Input::{
     RAWKEYBOARD, RAWMOUSE, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3,
-    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
+    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY,
+    VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -238,6 +242,47 @@ fn decode_raw_keyboard(kb: &RAWKEYBOARD, source: &str, out: &mut Vec<PlatformEve
     if let Some(name) = key_name {
         out.push(PlatformEvent::Key {
             name,
+            pressed,
+            source: source.to_string(),
+        });
+        return;
+    }
+
+    // 6. Extra bindable navigation / keypad-op / punctuation hotkeys
+    let extra_hk = match vkey {
+        v if v == VK_INSERT.0 => Some("INSERT"),
+        v if v == VK_DELETE.0 => Some("DELETE"),
+        v if v == VK_HOME.0 => Some("HOME"),
+        v if v == VK_END.0 => Some("END"),
+        v if v == VK_PRIOR.0 => Some("PGUP"),
+        v if v == VK_NEXT.0 => Some("PGDN"),
+        v if v == VK_UP.0 => Some("UP"),
+        v if v == VK_DOWN.0 => Some("DOWN"),
+        v if v == VK_LEFT.0 => Some("LEFT"),
+        v if v == VK_RIGHT.0 => Some("RIGHT"),
+        v if v == VK_ADD.0 => Some("KPPLUS"),
+        v if v == VK_SUBTRACT.0 => Some("KPMINUS"),
+        v if v == VK_MULTIPLY.0 => Some("KPMULT"),
+        v if v == VK_DIVIDE.0 => Some("KPDIV"),
+        v if v == VK_PAUSE.0 => Some("PAUSE"),
+        v if v == VK_SCROLL.0 => Some("SCROLLLOCK"),
+        v if v == VK_SNAPSHOT.0 => Some("PRINT"),
+        v if v == VK_OEM_MINUS.0 => Some("-"),
+        v if v == VK_OEM_PLUS.0 => Some("="),
+        v if v == VK_OEM_4.0 => Some("["),
+        v if v == VK_OEM_6.0 => Some("]"),
+        v if v == VK_OEM_1.0 => Some(";"),
+        v if v == VK_OEM_7.0 => Some("'"),
+        v if v == VK_OEM_COMMA.0 => Some(","),
+        v if v == VK_OEM_PERIOD.0 => Some("."),
+        v if v == VK_OEM_2.0 => Some("/"),
+        v if v == VK_OEM_5.0 => Some("\\"),
+        v if v == VK_OEM_3.0 => Some("`"),
+        _ => None,
+    };
+    if let Some(hk) = extra_hk {
+        out.push(PlatformEvent::Hotkey {
+            key: hk.to_string(),
             pressed,
             source: source.to_string(),
         });

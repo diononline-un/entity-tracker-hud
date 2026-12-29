@@ -36,8 +36,10 @@ pub enum UiEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
-    /// A config field (or `"reset"`, `"all_scales"`, `"pos_<item>"`) changed live.
+    /// A config field (or `"reset"`, `"all_scales"`, `"all_hotkeys"`, `"pos_<item>"`) changed live.
     ConfigChanged(String),
+    /// Ask the host OS to read the system clipboard and dispatch `UiEvent::Paste` into the focused field.
+    RequestPaste,
     /// Save personal API token to OS keyring.
     SaveToken(String),
     /// Remove personal API token from OS keyring.
@@ -67,19 +69,25 @@ pub enum SettingsAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Layout,
-    Recording,
-    InputChase,
+    Input,
+    Moonwalk,
     History,
+    Chase,
+    Recording,
     Maps,
+    Controls,
 }
 
 impl SettingsTab {
     pub const ALL: &'static [(SettingsTab, &'static str)] = &[
         (SettingsTab::Layout, "Layout"),
+        (SettingsTab::Input, "Input"),
+        (SettingsTab::Moonwalk, "Moonwalk"),
+        (SettingsTab::History, "Stats & Form"),
+        (SettingsTab::Chase, "Chase"),
         (SettingsTab::Recording, "Recording"),
-        (SettingsTab::InputChase, "Input & chase"),
-        (SettingsTab::History, "Recent form"),
         (SettingsTab::Maps, "Callouts"),
+        (SettingsTab::Controls, "Controls"),
     ];
 }
 

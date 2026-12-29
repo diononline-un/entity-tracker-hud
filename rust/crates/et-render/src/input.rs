@@ -38,34 +38,69 @@ impl InputAnimator {
         }
     }
 
-    pub fn tick(&mut self, dt: f32, snap: &Snapshot, config: &Config, layout: &InputLayout) {
+    /// Advance key/button highlight easing and return `true` if any visible animation state changed.
+    pub fn tick(&mut self, dt: f32, snap: &Snapshot, config: &Config, layout: &InputLayout) -> bool {
         let step = (dt * 30.0).min(1.0);
+        let mut changed = false;
+        let eps = 0.002_f32;
         match layout {
             InputLayout::Gamepad(_) => {
                 for &name in GAMEPAD_BUTTONS {
                     let target = if snap.gamepad_active(name) { 1.0 } else { 0.0 };
                     let entry = self.anim.entry(name.to_string()).or_insert(0.0);
-                    *entry += (target - *entry) * step;
+                    let prev = *entry;
+                    let next = prev + (target - prev) * step;
+                    *entry = if (next - target).abs() < eps { target } else { next };
+                    if (*entry - prev).abs() > 1e-5 {
+                        changed = true;
+                    }
                 }
                 let lt_t = (snap.lt as f32).max(if snap.gamepad_buttons.contains("LT") { 1.0 } else { 0.0 });
                 let rt_t = (snap.rt as f32).max(if snap.gamepad_buttons.contains("RT") { 1.0 } else { 0.0 });
-                self.lt_anim += (lt_t - self.lt_anim) * step;
-                self.rt_anim += (rt_t - self.rt_anim) * step;
+                let prev_lt = self.lt_anim;
+                let prev_rt = self.rt_anim;
+                let n_lt = prev_lt + (lt_t - prev_lt) * step;
+                let n_rt = prev_rt + (rt_t - prev_rt) * step;
+                self.lt_anim = if (n_lt - lt_t).abs() < eps { lt_t } else { n_lt };
+                self.rt_anim = if (n_rt - rt_t).abs() < eps { rt_t } else { n_rt };
+                if (self.lt_anim - prev_lt).abs() > 1e-5
+                    || (self.rt_anim - prev_rt).abs() > 1e-5
+                    || snap.left_stick.0.abs() > 1e-3
+                    || snap.left_stick.1.abs() > 1e-3
+                    || snap.right_stick.0.abs() > 1e-3
+                    || snap.right_stick.1.abs() > 1e-3
+                {
+                    changed = true;
+                }
             }
             InputLayout::Kbm(kbm) => {
                 for slot in kbm.keycaps.keys() {
                     let target_input = config.bound_key(slot);
                     let target = if snap.is_active(&target_input) { 1.0 } else { 0.0 };
                     let entry = self.anim.entry(slot.clone()).or_insert(0.0);
-                    *entry += (target - *entry) * step;
+                    let prev = *entry;
+                    let next = prev + (target - prev) * step;
+                    *entry = if (next - target).abs() < eps { target } else { next };
+                    if (*entry - prev).abs() > 1e-5 {
+                        changed = true;
+                    }
                 }
                 for btn in ["M1", "M2", "M3", "M4", "M5"] {
                     let target = if snap.is_active(btn) { 1.0 } else { 0.0 };
                     let entry = self.anim.entry(btn.to_string()).or_insert(0.0);
-                    *entry += (target - *entry) * step;
+                    let prev = *entry;
+                    let next = prev + (target - prev) * step;
+                    *entry = if (next - target).abs() < eps { target } else { next };
+                    if (*entry - prev).abs() > 1e-5 {
+                        changed = true;
+                    }
+                }
+                if snap.motion.0.abs() > 0.005 || snap.motion.1.abs() > 0.005 || snap.scroll != 0 {
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     pub fn val(&self, key: &str) -> f32 {
