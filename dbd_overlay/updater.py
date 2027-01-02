@@ -281,16 +281,17 @@ def _safe_extract_tar(archive: Path, dest: Path, *, max_bytes: int = MAX_ARCHIVE
     dest_resolved = dest.resolve()
     total_written = 0
     with tarfile.open(archive, "r:*") as tf:
-        members = tf.getmembers()
-        if len(members) > MAX_ARCHIVE_MEMBERS:
-            raise ValueError(f"Update archive exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})")
-        for member in members:
+        for count, member in enumerate(tf, 1):
+            if count > MAX_ARCHIVE_MEMBERS:
+                raise ValueError(f"Update archive exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})")
             if member.issym() or member.islnk():
                 raise ValueError(f"Unsafe symlink in update archive blocked: {member.name}")
             if not (member.isfile() or member.isdir()):
                 raise ValueError(f"Unsafe special file in update archive blocked: {member.name}")
             member_path = (dest / member.name).resolve()
-            if not str(member_path).startswith(str(dest_resolved) + os.sep) and member_path != dest_resolved:
+            if not str(member_path).startswith(str(dest_resolved) + os.sep) and (
+                not member.isdir() or member_path != dest_resolved
+            ):
                 raise ValueError(f"Unsafe tar path traversal blocked: {member.name}")
             if member.size < 0 or total_written + member.size > max_bytes:
                 raise ValueError(f"Update archive exceeds maximum uncompressed size ({max_bytes} bytes)")

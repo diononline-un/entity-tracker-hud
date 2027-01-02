@@ -83,9 +83,14 @@ pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
         let mut parts = t.splitn(2, char::is_whitespace);
         if let (Some(hash), Some(rest)) = (parts.next(), parts.next()) {
             if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let raw_name = rest.trim().trim_start_matches('*');
-                if let Some(fname) = Path::new(raw_name).file_name().and_then(|s| s.to_str()) {
-                    out.insert(fname.to_string(), hash.to_lowercase());
+                let raw_name = rest.trim();
+                let raw_name = raw_name.strip_prefix('*').unwrap_or(raw_name);
+                if !raw_name.is_empty()
+                    && !raw_name.contains('/')
+                    && !raw_name.contains('\\')
+                    && !raw_name.contains(':')
+                {
+                    out.insert(raw_name.to_string(), hash.to_lowercase());
                 }
             }
         }
@@ -174,7 +179,12 @@ pub fn safe_join_member(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
     let mut clean = PathBuf::from(dest);
     for comp in rel.components() {
         match comp {
-            Component::Normal(p) => clean.push(p),
+            Component::Normal(p) => {
+                if p.to_string_lossy().contains(':') {
+                    return Err(format!("Unsafe Windows ADS path blocked: {}", rel.display()));
+                }
+                clean.push(p);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("Unsafe archive path traversal blocked: {}", rel.display()));
@@ -227,7 +237,7 @@ pub fn safe_extract_zip_with_limit(
                 fs::create_dir_all(parent).map_err(|e| format!("Parent dir error: {e}"))?;
             }
             let mut out = File::create(&out_path).map_err(|e| format!("File create error: {e}"))?;
-            let mut limited = entry.take(remaining + 1);
+            let mut limited = entry.take(remaining.saturating_add(1));
             let copied =
                 io::copy(&mut limited, &mut out).map_err(|e| format!("Zip extract error: {e}"))?;
             total_written = total_written.saturating_add(copied);
@@ -290,7 +300,7 @@ pub fn safe_extract_tar_gz_with_limit(
                 fs::create_dir_all(parent).map_err(|e| format!("Parent dir error: {e}"))?;
             }
             let mut out = File::create(&out_path).map_err(|e| format!("File create error: {e}"))?;
-            let mut limited = entry.take(remaining + 1);
+            let mut limited = entry.take(remaining.saturating_add(1));
             let copied =
                 io::copy(&mut limited, &mut out).map_err(|e| format!("Tar extract error: {e}"))?;
             total_written = total_written.saturating_add(copied);
@@ -897,5 +907,19 @@ mod tests {
         assert!(tar_err.contains("maximum uncompressed size"), "{tar_err}");
 
         let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn updater_blocks_ads_and_strict_parses_sha256sums() {
+        let base = Path::new("/tmp/et-upd-ads");
+        assert!(safe_join_member(base, Path::new("foo:bar.exe")).is_err());
+        let sums = format!(
+            "{}  *entity-tracker-hud-linux.tar.gz\n{}  sub/evil.tar.gz\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        let parsed = parse_sha256sums(&sums);
+        assert!(parsed.contains_key("entity-tracker-hud-linux.tar.gz"));
+        assert!(!parsed.contains_key("evil.tar.gz"));
     }
 }

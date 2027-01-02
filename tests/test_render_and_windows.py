@@ -340,7 +340,7 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
                 frame = encode_ws_client_text("hello", mask_key=b"\x01\x02\x03\x04")
                 self.assertEqual(frame[0], 0x81)
 
-                rec = ObsRecorder(url=f"ws://127.0.0.1:{port}", password=password)
+                rec = ObsRecorder(url=f"ws://127.0.0.1:{port}", password=password, base_dir=short_clip_file.parent)
                 ok, err = rec.start(min_seconds=180)
                 self.assertTrue(ok, err)
                 self.assertTrue(rec.is_running())
@@ -700,6 +700,25 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
             ):
                 rec.stop(wait=True, discard=True)
             self.assertFalse(video.exists())
+
+            # Files outside base_dir or behind a symlinked parent dir must never be unlinked.
+            with tempfile.TemporaryDirectory() as other_tmp:
+                outside = Path(other_tmp) / "personal.mp4"
+                outside.write_bytes(b"keep")
+                self.assertFalse(is_allowed_video_path(outside, base_dir=base))
+                parent_link = base / "linked_dir"
+                parent_link.symlink_to(other_tmp)
+                self.assertFalse(is_allowed_video_path(parent_link / "personal.mp4", base_dir=base))
+                with mock.patch(
+                    "dbd_overlay.obs_recorder.obs_ws_request",
+                    return_value={"outputPath": str(outside)},
+                ):
+                    rec.stop(wait=True, discard=True)
+                self.assertTrue(outside.exists())
+
+    def test_obs_ws_request_rejects_non_loopback_hosts(self):
+        with self.assertRaises(ObsWsError):
+            obs_ws_request("GetVersion", url="ws://example.com:4455")
 
     def test_desktop_entry_stop_action_targets_exact_python_module(self):
         from dbd_overlay.platform_linux import install_desktop_entry

@@ -16,12 +16,34 @@ from .recorder import default_dbd_video_dir
 
 DEFAULT_OBS_WS_URL = "ws://127.0.0.1:4455"
 ALLOWED_VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".mov", ".flv", ".ts", ".webm"})
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def is_allowed_video_path(path: Path | str) -> bool:
-    """Return True when path has an allowlisted video extension and is not a symlink."""
+def is_allowed_video_path(path: Path | str, base_dir: Path | str | None = None) -> bool:
+    """Return True when path is a regular, non-symlink video file strictly inside base_dir (if given)."""
     candidate = Path(path)
-    return candidate.suffix.lower() in ALLOWED_VIDEO_EXTENSIONS and not candidate.is_symlink()
+    if candidate.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+        return False
+    if candidate.is_symlink() or not candidate.is_file():
+        return False
+    if base_dir is None:
+        return True
+    try:
+        base_resolved = Path(base_dir).resolve(strict=True)
+        # Reject any symlink component between base_dir and the leaf file.
+        abs_candidate = Path(os.path.abspath(candidate))
+        rel = abs_candidate.relative_to(base_resolved)
+        cur = base_resolved
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(base_resolved)
+        return resolved != base_resolved
+    except (OSError, ValueError):
+        return False
 
 
 def compute_obs_v5_auth(password: str, salt: str, challenge: str) -> str:
@@ -71,6 +93,10 @@ def recv_ws_frame(sock: socket.socket) -> tuple[int, bytes]:
         (length,) = struct.unpack("!H", _recv_exact(sock, 2))
     elif length == 127:
         (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
+    if opcode >= 0x8 and length > 125:
+        raise ObsWsError(f"OBS WebSocket control frame too large ({length} bytes)")
+    if length > MAX_WS_FRAME_BYTES:
+        raise ObsWsError(f"OBS WebSocket frame exceeds maximum size ({length} bytes)")
     mask = _recv_exact(sock, 4) if masked else b""
     payload = _recv_exact(sock, length) if length > 0 else b""
     if masked:
@@ -95,8 +121,13 @@ def obs_ws_request(
     parsed = urllib.parse.urlparse(clean_url)
     if parsed.scheme.lower() != "ws":
         raise ObsWsError("OBS WebSocket URL must use ws:// (TLS wss:// is not supported)")
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 4455
+    host = (parsed.hostname or "127.0.0.1").lower()
+    if host not in LOOPBACK_HOSTS:
+        raise ObsWsError(f"OBS WebSocket URL must point to loopback (got {host})")
+    try:
+        port = parsed.port or 4455
+    except ValueError as exc:
+        raise ObsWsError("Invalid OBS WebSocket port") from exc
     path = parsed.path or "/"
 
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -309,7 +340,7 @@ class ObsRecorder:
                 )
                 if should_discard:
                     out_path = str(resp.get("outputPath") or "").strip()
-                    if out_path and is_allowed_video_path(out_path):
+                    if out_path and is_allowed_video_path(out_path, base_dir=self.base_dir):
                         try:
                             Path(out_path).unlink(missing_ok=True)
                         except OSError:

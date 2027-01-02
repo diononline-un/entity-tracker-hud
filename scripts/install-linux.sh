@@ -116,7 +116,7 @@ if [[ -z "$BUILT_BIN" && "$FROM_SOURCE" -eq 0 ]]; then
             warn "Could not download SHA256SUMS.txt for ${ASSET_NAME} — aborting!"
             exit 1
         fi
-        EXPECTED="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*"f {print tolower($1); exit}' "$TMP_DIR/SHA256SUMS.txt")"
+        EXPECTED="$(awk -v f="$ASSET_NAME" '{sub(/\r$/, "")} $2 == f || $2 == "*"f {print tolower($1); exit}' "$TMP_DIR/SHA256SUMS.txt")"
         if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
             warn "SHA256SUMS.txt is missing a valid checksum for ${ASSET_NAME} — aborting!"
             exit 1

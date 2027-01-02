@@ -15,8 +15,13 @@ use crate::recorder::default_dbd_video_dir;
 
 pub const DEFAULT_OBS_WS_URL: &str = "ws://127.0.0.1:4455";
 pub const ALLOWED_VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "mov", "flv", "ts", "webm"];
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn is_allowed_video_path(path: &Path) -> bool {
+    is_allowed_video_path_in_dir(path, None)
+}
+
+pub fn is_allowed_video_path_in_dir(path: &Path, base_dir: Option<&Path>) -> bool {
     let has_allowed_ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -28,8 +33,32 @@ pub fn is_allowed_video_path(path: &Path) -> bool {
     if !has_allowed_ext {
         return false;
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => !meta.file_type().is_symlink() && meta.is_file(),
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Some(base) = base_dir else {
+        return true;
+    };
+    let Ok(base_canon) = std::fs::canonicalize(base) else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(&base_canon).or_else(|_| path.strip_prefix(base)) else {
+        return false;
+    };
+    let mut cur = base_canon.clone();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if !m.file_type().is_symlink() => {}
+            _ => return false,
+        }
+    }
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved.starts_with(&base_canon) && resolved != base_canon,
         Err(_) => false,
     }
 }
@@ -141,9 +170,19 @@ impl PrefixedStream {
             length = u16::from_be_bytes([ext[0], ext[1]]) as usize;
         } else if length == 127 {
             let ext = self.read_exact_bytes(8)?;
-            length = u64::from_be_bytes([
+            let raw_len = u64::from_be_bytes([
                 ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
-            ]) as usize;
+            ]);
+            if raw_len > MAX_WS_FRAME_BYTES as u64 {
+                return Err(format!("OBS WebSocket frame exceeds maximum size ({raw_len} bytes)"));
+            }
+            length = raw_len as usize;
+        }
+        if opcode >= 0x8 && length > 125 {
+            return Err(format!("OBS WebSocket control frame too large ({length} bytes)"));
+        }
+        if length > MAX_WS_FRAME_BYTES {
+            return Err(format!("OBS WebSocket frame exceeds maximum size ({length} bytes)"));
         }
         let mask = if masked {
             Some(self.read_exact_bytes(4)?)
@@ -203,19 +242,38 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
         Some(idx) => (&stripped[..idx], stripped[idx..].to_string()),
         None => (stripped, "/".to_string()),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(4455)),
-        None => (host_port.to_string(), 4455),
-    };
-    Ok((
-        if host.is_empty() {
-            "127.0.0.1".to_string()
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "Invalid IPv6 host in OBS WebSocket URL".to_string())?;
+        let p = if after.is_empty() {
+            4455
+        } else if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| "Invalid port in OBS WebSocket URL".to_string())?
         } else {
-            host
-        },
-        port,
-        path,
-    ))
+            return Err("Invalid OBS WebSocket URL authority".to_string());
+        };
+        (h.to_string(), p)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>()
+                    .map_err(|_| "Invalid port in OBS WebSocket URL".to_string())?,
+            ),
+            None => (host_port.to_string(), 4455),
+        }
+    };
+    let norm_host = if host.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        host.to_ascii_lowercase()
+    };
+    if !matches!(norm_host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err(format!("OBS WebSocket URL must point to loopback (got {norm_host})"));
+    }
+    Ok((norm_host, port, path))
 }
 
 pub fn obs_ws_request(
@@ -414,6 +472,7 @@ impl ObsRecorder {
 
         let url = self.url.clone();
         let password = self.password.clone();
+        let base_dir = self.base_dir.clone();
         let state = Arc::clone(&self.state);
         let do_stop = move || {
             if let Ok(resp) = obs_ws_request(
@@ -426,7 +485,9 @@ impl ObsRecorder {
                 if should_discard {
                     if let Some(out_path) = resp.get("outputPath").and_then(|v| v.as_str()) {
                         let p = out_path.trim();
-                        if !p.is_empty() && is_allowed_video_path(Path::new(p)) {
+                        if !p.is_empty()
+                            && is_allowed_video_path_in_dir(Path::new(p), Some(&base_dir))
+                        {
                             let _ = std::fs::remove_file(p);
                         }
                     }
@@ -477,6 +538,16 @@ mod tests {
             parse_ws_url("   ").unwrap(),
             ("127.0.0.1".to_string(), 4455, "/".to_string())
         );
+        assert_eq!(
+            parse_ws_url("ws://[::1]:4456/obs").unwrap(),
+            ("::1".to_string(), 4456, "/obs".to_string())
+        );
+        assert_eq!(
+            parse_ws_url("ws://[::1]/").unwrap(),
+            ("::1".to_string(), 4455, "/".to_string())
+        );
+        assert!(parse_ws_url("ws://example.com:4455").is_err());
+        assert!(parse_ws_url("ws://127.0.0.1:notaport").is_err());
     }
 
     #[test]
