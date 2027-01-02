@@ -31,8 +31,11 @@ from dbd_overlay.map_callout import (
 )
 from dbd_overlay.obs_recorder import (
     ObsRecorder,
+    ObsWsError,
     compute_obs_v5_auth,
     encode_ws_client_text,
+    is_allowed_video_path,
+    obs_ws_request,
     recv_ws_frame,
 )
 from dbd_overlay.platform_windows import (
@@ -640,6 +643,73 @@ class WindowsPlatformAndObsTests(unittest.TestCase):
         doctor = run_linux_doctor()
         self.assertGreaterEqual(len(doctor), 6)
         self.assertTrue(all(isinstance(lbl, str) and isinstance(ok, bool) for lbl, ok, _ in doctor))
+
+    def test_obs_ws_request_rejects_non_ws_schemes_without_connecting(self):
+        from unittest import mock
+
+        with mock.patch("dbd_overlay.obs_recorder.socket.create_connection") as mock_conn:
+            for bad_url in ("wss://127.0.0.1:4455", "WSS://127.0.0.1:4455", "http://127.0.0.1:4455"):
+                with self.assertRaises(ObsWsError):
+                    obs_ws_request("GetVersion", url=bad_url)
+            mock_conn.assert_not_called()
+
+        with mock.patch(
+            "dbd_overlay.obs_recorder.socket.create_connection",
+            side_effect=OSError("unreachable"),
+        ) as mock_conn:
+            with self.assertRaises(ObsWsError) as ctx:
+                obs_ws_request("GetVersion", url="   ")
+            self.assertIn("127.0.0.1:4455", str(ctx.exception))
+            mock_conn.assert_called_once_with(("127.0.0.1", 4455), timeout=2.5)
+
+    def test_obs_recorder_refuses_to_unlink_non_video_or_symlink(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            video = base / "clip.mkv"
+            notes = base / "notes.txt"
+            video.write_bytes(b"vid")
+            notes.write_bytes(b"keep")
+            link = base / "link.mp4"
+            link.symlink_to(video)
+
+            self.assertTrue(is_allowed_video_path(video))
+            self.assertFalse(is_allowed_video_path(notes))
+            self.assertFalse(is_allowed_video_path(link))
+
+            rec = ObsRecorder(url="ws://127.0.0.1:4455", base_dir=base)
+            with mock.patch(
+                "dbd_overlay.obs_recorder.obs_ws_request",
+                return_value={"outputPath": str(notes)},
+            ):
+                rec.stop(wait=True, discard=True)
+            self.assertTrue(notes.exists())
+
+            with mock.patch(
+                "dbd_overlay.obs_recorder.obs_ws_request",
+                return_value={"outputPath": str(link)},
+            ):
+                rec.stop(wait=True, discard=True)
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(video.exists())
+
+            with mock.patch(
+                "dbd_overlay.obs_recorder.obs_ws_request",
+                return_value={"outputPath": str(video)},
+            ):
+                rec.stop(wait=True, discard=True)
+            self.assertFalse(video.exists())
+
+    def test_desktop_entry_stop_action_targets_exact_python_module(self):
+        from dbd_overlay.platform_linux import install_desktop_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, desktop_path = install_desktop_entry(home=Path(tmp))
+            self.assertTrue(ok)
+            txt = desktop_path.read_text(encoding="utf-8")
+            self.assertIn('Exec=pkill -f "python[0-9.]* -m dbd_overlay"', txt)
+            self.assertNotIn("Exec=pkill -f dbd_overlay", txt)
 
 
 if __name__ == "__main__":

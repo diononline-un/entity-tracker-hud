@@ -2,10 +2,10 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
@@ -14,6 +14,25 @@ use sha2::{Digest, Sha256};
 use crate::recorder::default_dbd_video_dir;
 
 pub const DEFAULT_OBS_WS_URL: &str = "ws://127.0.0.1:4455";
+pub const ALLOWED_VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "mov", "flv", "ts", "webm"];
+
+pub fn is_allowed_video_path(path: &Path) -> bool {
+    let has_allowed_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ALLOWED_VIDEO_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        });
+    if !has_allowed_ext {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_file(),
+        Err(_) => false,
+    }
+}
 
 pub fn compute_obs_v5_auth(password: &str, salt: &str, challenge: &str) -> String {
     let secret_hash = Sha256::digest(format!("{password}{salt}").as_bytes());
@@ -22,17 +41,48 @@ pub fn compute_obs_v5_auth(password: &str, salt: &str, challenge: &str) -> Strin
     B64.encode(auth_hash)
 }
 
+#[cfg(windows)]
+#[link(name = "bcrypt", kind = "raw-dylib")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+#[cfg(unix)]
+fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("OS CSPRNG open failed: {e}"))?;
+    f.read_exact(buf)
+        .map_err(|e| format!("OS CSPRNG read failed: {e}"))
+}
+
+#[cfg(windows)]
+fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let len = u32::try_from(buf.len()).map_err(|_| "OS CSPRNG buffer too large".to_string())?;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(format!("OS CSPRNG failed: 0x{status:08x}"))
+    }
+}
+
 fn simple_mask_bytes() -> [u8; 4] {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0x12345678);
-    [
-        (n & 0xff) as u8,
-        ((n >> 8) & 0xff) as u8,
-        ((n >> 16) & 0xff) as u8,
-        ((n >> 24) & 0xff) as u8,
-    ]
+    let mut mask = [0u8; 4];
+    fill_csprng(&mut mask).expect("OS CSPRNG unavailable");
+    mask
 }
 
 pub fn encode_ws_client_text(text: &str, mask_key: Option<[u8; 4]>) -> Vec<u8> {
@@ -139,18 +189,16 @@ impl PrefixedStream {
 }
 
 fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
-    let clean = url.trim();
-    if matches!(clean.get(..6), Some(p) if p.eq_ignore_ascii_case("wss://")) {
-        return Err(
-            "OBS WebSocket wss:// is not supported (no TLS transport); use ws:// on loopback or a local TLS tunnel"
-                .to_string(),
-        );
-    }
-    let stripped = if matches!(clean.get(..5), Some(p) if p.eq_ignore_ascii_case("ws://")) {
-        &clean[5..]
+    let trimmed = url.trim();
+    let clean = if trimmed.is_empty() {
+        DEFAULT_OBS_WS_URL
     } else {
-        clean
+        trimmed
     };
+    if !clean.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("ws://")) {
+        return Err("OBS WebSocket URL must use ws:// (TLS wss:// is not supported)".to_string());
+    }
+    let stripped = &clean[5..];
     let (host_port, path) = match stripped.find('/') {
         Some(idx) => (&stripped[..idx], stripped[idx..].to_string()),
         None => (stripped, "/".to_string()),
@@ -177,21 +225,14 @@ pub fn obs_ws_request(
     password: &str,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let (host, port, path) = parse_ws_url(if url.is_empty() {
-        DEFAULT_OBS_WS_URL
-    } else {
-        url
-    })?;
+    let (host, port, path) = parse_ws_url(url)?;
     let mut stream = TcpStream::connect((host.as_str(), port))
         .map_err(|_| format!("OBS WebSocket unreachable ({host}:{port})"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
     let mut key_raw = [0u8; 16];
-    let m = simple_mask_bytes();
-    for i in 0..16 {
-        key_raw[i] = m[i & 3].wrapping_add(i as u8 * 17);
-    }
+    fill_csprng(&mut key_raw)?;
     let ws_key = B64.encode(key_raw);
     let handshake = format!(
         "GET {path} HTTP/1.1\r\n\
@@ -265,13 +306,9 @@ pub fn obs_ws_request(
         return Err("OBS authentication failed".to_string());
     }
 
-    let req_id = format!(
-        "et{:x}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(1)
-    );
+    let mut req_bytes = [0u8; 8];
+    fill_csprng(&mut req_bytes)?;
+    let req_id = format!("et{:016x}", u64::from_be_bytes(req_bytes));
     let mut req_d = json!({
         "requestType": request_type,
         "requestId": req_id,
@@ -334,7 +371,7 @@ impl ObsRecorder {
     }
 
     pub fn is_running(&self) -> bool {
-        self.state.lock().unwrap().0
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 
     pub fn start(&self) -> Result<(), String> {
@@ -358,7 +395,7 @@ impl ObsRecorder {
                 Duration::from_millis(2500),
             )?;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.0 = true;
         st.1 = Some(Instant::now());
         Ok(())
@@ -366,7 +403,7 @@ impl ObsRecorder {
 
     pub fn stop(&self, wait: bool, discard: bool, min_seconds: u64) -> bool {
         let started_at = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.1.take()
         };
         let should_discard = discard
@@ -389,13 +426,13 @@ impl ObsRecorder {
                 if should_discard {
                     if let Some(out_path) = resp.get("outputPath").and_then(|v| v.as_str()) {
                         let p = out_path.trim();
-                        if !p.is_empty() {
+                        if !p.is_empty() && is_allowed_video_path(Path::new(p)) {
                             let _ = std::fs::remove_file(p);
                         }
                     }
                 }
             }
-            state.lock().unwrap().0 = false;
+            state.lock().unwrap_or_else(|e| e.into_inner()).0 = false;
         };
 
         if wait {
@@ -423,12 +460,76 @@ mod tests {
     }
 
     #[test]
-    fn parse_ws_url_rejects_wss_without_tls() {
-        assert!(parse_ws_url("wss://example.com:4455").is_err());
-        assert!(parse_ws_url("WSS://127.0.0.1:4455/obs").is_err());
+    fn parse_ws_url_rejects_non_ws_schemes() {
+        for bad_url in [
+            "wss://example.com:4455",
+            "WSS://127.0.0.1:4455/obs",
+            "http://127.0.0.1:4455",
+        ] {
+            let err = parse_ws_url(bad_url).expect_err("non-ws:// scheme must fail");
+            assert!(err.contains("ws://"), "unexpected error: {err}");
+        }
         assert_eq!(
             parse_ws_url("ws://127.0.0.1:4455").unwrap(),
             ("127.0.0.1".to_string(), 4455, "/".to_string())
         );
+        assert_eq!(
+            parse_ws_url("   ").unwrap(),
+            ("127.0.0.1".to_string(), 4455, "/".to_string())
+        );
+    }
+
+    #[test]
+    fn csprng_and_ws_masks_are_nonzero_and_distinct() {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        fill_csprng(&mut a).expect("first CSPRNG draw");
+        fill_csprng(&mut b).expect("second CSPRNG draw");
+        assert_ne!(a, [0u8; 16]);
+        assert_ne!(b, [0u8; 16]);
+        assert_ne!(a, b);
+
+        let f1 = encode_ws_client_text("hi", None);
+        let f2 = encode_ws_client_text("hi", None);
+        assert_ne!(&f1[2..6], &f2[2..6]);
+    }
+
+    #[test]
+    fn obs_recorder_recovers_from_poisoned_state_mutex() {
+        let rec = ObsRecorder::new(None, None, Some(std::env::temp_dir()));
+        let state = Arc::clone(&rec.state);
+        let res = thread::spawn(move || {
+            let mut guard = state.lock().unwrap();
+            guard.0 = true;
+            panic!("simulated helper panic");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(rec.is_running());
+    }
+
+    #[test]
+    fn discard_allowlist_permits_only_regular_video_files() {
+        let dir = std::env::temp_dir().join(format!("et-obs-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let video = dir.join("clip.mkv");
+        let text = dir.join("notes.txt");
+        std::fs::write(&video, b"vid").unwrap();
+        std::fs::write(&text, b"keep").unwrap();
+
+        assert!(is_allowed_video_path(&video));
+        assert!(!is_allowed_video_path(&text));
+        assert!(!is_allowed_video_path(&dir.join("missing.mp4")));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.mp4");
+            std::os::unix::fs::symlink(&video, &link).unwrap();
+            assert!(!is_allowed_video_path(&link));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

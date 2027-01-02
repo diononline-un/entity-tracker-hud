@@ -110,11 +110,11 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn select_platform_asset<'a>(
-    assets: &'a [Value],
+pub fn select_platform_asset(
+    assets: &[Value],
     is_win: bool,
     prefer_msi: bool,
-) -> (Option<&'a Value>, String) {
+) -> (Option<&Value>, String) {
     let preferred: &[&str] = if is_win && prefer_msi {
         &[
             "EntityTrackerHUD-x64.msi",
@@ -184,35 +184,89 @@ pub fn safe_join_member(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 250 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
+
 pub fn safe_extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    safe_extract_zip_with_limit(archive, dest, MAX_ARCHIVE_UNCOMPRESSED_BYTES)
+}
+
+pub fn safe_extract_zip_with_limit(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), String> {
     let file = File::open(archive).map_err(|e| format!("Failed opening zip: {e}"))?;
     let mut zf = zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
+    if zf.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "Update archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+        ));
+    }
+    let mut total_written = 0u64;
     for i in 0..zf.len() {
-        let mut entry = zf.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        let entry = zf.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        if entry
+            .unix_mode()
+            .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            return Err("Unsafe symlink in update archive blocked".to_string());
+        }
         let rel = Path::new(entry.name());
         let out_path = safe_join_member(dest, rel)?;
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| format!("Dir create error: {e}"))?;
         } else {
+            let remaining = max_bytes.saturating_sub(total_written);
+            if entry.size() > remaining {
+                return Err(format!(
+                    "Update archive exceeds maximum uncompressed size ({max_bytes} bytes)"
+                ));
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("Parent dir error: {e}"))?;
             }
             let mut out = File::create(&out_path).map_err(|e| format!("File create error: {e}"))?;
-            io::copy(&mut entry, &mut out).map_err(|e| format!("Zip extract error: {e}"))?;
+            let mut limited = entry.take(remaining + 1);
+            let copied =
+                io::copy(&mut limited, &mut out).map_err(|e| format!("Zip extract error: {e}"))?;
+            total_written = total_written.saturating_add(copied);
+            if total_written > max_bytes {
+                let _ = fs::remove_file(&out_path);
+                return Err(format!(
+                    "Update archive exceeds maximum uncompressed size ({max_bytes} bytes)"
+                ));
+            }
         }
     }
     Ok(())
 }
 
 pub fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
+    safe_extract_tar_gz_with_limit(archive, dest, MAX_ARCHIVE_UNCOMPRESSED_BYTES)
+}
+
+pub fn safe_extract_tar_gz_with_limit(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), String> {
     let file = File::open(archive).map_err(|e| format!("Failed opening tar.gz: {e}"))?;
     let gz = flate2::read::GzDecoder::new(file);
     let mut tar_archive = tar::Archive::new(gz);
+    let mut entry_count = 0usize;
+    let mut total_written = 0u64;
     for entry_res in tar_archive
         .entries()
         .map_err(|e| format!("Invalid tar archive: {e}"))?
     {
-        let mut entry = entry_res.map_err(|e| format!("Tar entry error: {e}"))?;
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "Update archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+            ));
+        }
+        let entry = entry_res.map_err(|e| format!("Tar entry error: {e}"))?;
         let etype = entry.header().entry_type();
         if etype.is_symlink() || etype.is_hard_link() {
             return Err("Unsafe symlink in update archive blocked".to_string());
@@ -225,11 +279,27 @@ pub fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
         if etype.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| format!("Dir create error: {e}"))?;
         } else if etype.is_file() {
+            let entry_size = entry.header().size().unwrap_or(u64::MAX);
+            let remaining = max_bytes.saturating_sub(total_written);
+            if entry_size > remaining {
+                return Err(format!(
+                    "Update archive exceeds maximum uncompressed size ({max_bytes} bytes)"
+                ));
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("Parent dir error: {e}"))?;
             }
             let mut out = File::create(&out_path).map_err(|e| format!("File create error: {e}"))?;
-            io::copy(&mut entry, &mut out).map_err(|e| format!("Tar extract error: {e}"))?;
+            let mut limited = entry.take(remaining + 1);
+            let copied =
+                io::copy(&mut limited, &mut out).map_err(|e| format!("Tar extract error: {e}"))?;
+            total_written = total_written.saturating_add(copied);
+            if total_written > max_bytes {
+                let _ = fs::remove_file(&out_path);
+                return Err(format!(
+                    "Update archive exceeds maximum uncompressed size ({max_bytes} bytes)"
+                ));
+            }
         }
     }
     Ok(())
@@ -790,5 +860,42 @@ mod tests {
             b"old-win-exe"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extractors_reject_oversized_archives() {
+        let work_dir = create_secure_temp_dir("et-upd-test-bomb").unwrap();
+        let out_zip = work_dir.join("out_zip");
+        let out_tar = work_dir.join("out_tar");
+
+        let zip_path = work_dir.join("bomb.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("big.bin", opts).unwrap();
+            zw.write_all(&vec![0u8; 4096]).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_err = safe_extract_zip_with_limit(&zip_path, &out_zip, 1024).unwrap_err();
+        assert!(zip_err.contains("maximum uncompressed size"), "{zip_err}");
+
+        let tar_path = work_dir.join("bomb.tar.gz");
+        {
+            let f = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let payload = vec![0u8; 4096];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "big.bin", &payload[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let tar_err = safe_extract_tar_gz_with_limit(&tar_path, &out_tar, 1024).unwrap_err();
+        assert!(tar_err.contains("maximum uncompressed size"), "{tar_err}");
+
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

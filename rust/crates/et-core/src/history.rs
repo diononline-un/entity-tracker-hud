@@ -990,7 +990,7 @@ pub fn fetch_matches_with_insights(
         return Err(HistoryError::new("Invalid token format (expected et_…)."));
     }
     let base = validate_api_url(api_url)?;
-    let fetch_limit = (limit + 15).max(30).min(100);
+    let fetch_limit = (limit + 15).clamp(30, 100);
     let url = format!("{base}/api/v1/matches?limit={fetch_limit}");
 
     let agent = ureq::AgentBuilder::new()

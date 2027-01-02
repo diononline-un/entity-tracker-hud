@@ -1,4 +1,4 @@
-"""Generate an ICE-clean per-user WiX v4/v5 HarvestedFiles.wxs from a PyInstaller --onedir tree.
+"""Generate an ICE-clean per-user WiX v4/v5 HarvestedFiles.wxs from a staged EntityTrackerHUD directory (dist\\EntityTrackerHUD).
 
 Every harvested directory gets a deterministic UUID component with an HKCU RegistryValue
 KeyPath and RemoveFolder On="uninstall" so Windows Installer ICE38 / ICE64 / ICE91 checks
@@ -109,7 +109,9 @@ def generate_harvest_wxs(source_dir: Path, out_file: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Harvest PyInstaller directory into ICE-clean WiX XML")
+    parser = argparse.ArgumentParser(
+        description=r"Harvest staged EntityTrackerHUD directory (dist\EntityTrackerHUD) into ICE-clean WiX XML"
+    )
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()

@@ -36,6 +36,12 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset(
 
 _SEMVER_RE = re.compile(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 _SHA_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+_SAFE_VER_RE = re.compile(r"[^0-9A-Za-z._-]")
+
+MAX_UPDATE_BYTES = 150 * 1024 * 1024
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 4096
+MAX_API_BYTES = 4 * 1024 * 1024
 
 ProgressCallback = Callable[[str, float], None]
 
@@ -157,7 +163,24 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def _http_get_bytes(url: str, *, timeout: float = 8.0, accept: str = "application/octet-stream") -> bytes:
+def _is_safe_asset_name(name: str) -> bool:
+    clean = str(name or "")
+    return bool(
+        clean
+        and clean not in (".", "..")
+        and "/" not in clean
+        and "\\" not in clean
+        and Path(clean).name == clean
+    )
+
+
+def _http_get_bytes(
+    url: str,
+    *,
+    timeout: float = 8.0,
+    accept: str = "application/octet-stream",
+    max_bytes: int = MAX_API_BYTES,
+) -> bytes:
     safe_url = validate_release_url(url)
     req = urllib.request.Request(
         safe_url,
@@ -168,7 +191,10 @@ def _http_get_bytes(url: str, *, timeout: float = 8.0, accept: str = "applicatio
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         validate_release_url(resp.geturl())
-        return resp.read()
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"Response exceeded maximum size limit ({max_bytes} bytes)")
+        return data
 
 
 def check_for_update(
@@ -220,26 +246,70 @@ def check_for_update(
     )
 
 
-def _safe_extract_zip(archive: Path, dest: Path) -> None:
+def _safe_extract_zip(archive: Path, dest: Path, *, max_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES) -> None:
     dest_resolved = dest.resolve()
+    total_written = 0
     with zipfile.ZipFile(archive, "r") as zf:
-        for member in zf.infolist():
+        members = zf.infolist()
+        if len(members) > MAX_ARCHIVE_MEMBERS:
+            raise ValueError(f"Update archive exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})")
+        for member in members:
+            unix_mode = (member.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                raise ValueError(f"Unsafe symlink in update archive blocked: {member.filename}")
             member_path = (dest / member.filename).resolve()
             if not str(member_path).startswith(str(dest_resolved) + os.sep) and member_path != dest_resolved:
                 raise ValueError(f"Unsafe zip path traversal blocked: {member.filename}")
-        zf.extractall(dest)
+            if member.file_size < 0 or total_written + member.file_size > max_bytes:
+                raise ValueError(f"Update archive exceeds maximum uncompressed size ({max_bytes} bytes)")
+            if member.is_dir():
+                member_path.mkdir(parents=True, exist_ok=True)
+                continue
+            member_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member, "r") as src_fh, member_path.open("wb") as out_fh:
+                while True:
+                    chunk = src_fh.read(1 << 16)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > max_bytes:
+                        raise ValueError(f"Update archive exceeds maximum uncompressed size ({max_bytes} bytes)")
+                    out_fh.write(chunk)
 
 
-def _safe_extract_tar(archive: Path, dest: Path) -> None:
+def _safe_extract_tar(archive: Path, dest: Path, *, max_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES) -> None:
     dest_resolved = dest.resolve()
+    total_written = 0
     with tarfile.open(archive, "r:*") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        if len(members) > MAX_ARCHIVE_MEMBERS:
+            raise ValueError(f"Update archive exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})")
+        for member in members:
             if member.issym() or member.islnk():
                 raise ValueError(f"Unsafe symlink in update archive blocked: {member.name}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsafe special file in update archive blocked: {member.name}")
             member_path = (dest / member.name).resolve()
             if not str(member_path).startswith(str(dest_resolved) + os.sep) and member_path != dest_resolved:
                 raise ValueError(f"Unsafe tar path traversal blocked: {member.name}")
-        tf.extractall(dest)
+            if member.size < 0 or total_written + member.size > max_bytes:
+                raise ValueError(f"Update archive exceeds maximum uncompressed size ({max_bytes} bytes)")
+            if member.isdir():
+                member_path.mkdir(parents=True, exist_ok=True)
+                continue
+            src_fh = tf.extractfile(member)
+            if src_fh is None:
+                continue
+            member_path.parent.mkdir(parents=True, exist_ok=True)
+            with src_fh, member_path.open("wb") as out_fh:
+                while True:
+                    chunk = src_fh.read(1 << 16)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > max_bytes:
+                        raise ValueError(f"Update archive exceeds maximum uncompressed size ({max_bytes} bytes)")
+                    out_fh.write(chunk)
 
 
 def _locate_extracted_root(extract_dir: Path) -> Path:
@@ -316,6 +386,10 @@ def download_and_apply_update(
     """Download the GitHub Release asset, verify SHA-256, and install in-place (or launch MSI)."""
     if not info.asset_url or not info.asset_name:
         return False, "No matching platform download asset found in this GitHub Release."
+    if not _is_safe_asset_name(info.asset_name):
+        return False, f"Invalid update asset name: {info.asset_name}"
+    if not info.sha256_url or not info.sha256_url.strip():
+        return False, "Release is missing SHA256SUMS.txt; aborting update."
 
     def _prog(stage: str, pct: float) -> None:
         if on_progress is not None:
@@ -349,35 +423,46 @@ def download_and_apply_update(
                         chunk = resp.read(1 << 16)
                         if not chunk:
                             break
-                        out_fh.write(chunk)
                         downloaded += len(chunk)
+                        if downloaded > MAX_UPDATE_BYTES:
+                            return False, "Update download exceeded maximum size limit."
+                        out_fh.write(chunk)
                         _prog(
                             f"Downloading v{info.latest_version} ({downloaded // 1024} KB)…",
                             0.10 + 0.55 * min(1.0, downloaded / total),
                         )
 
-            if info.sha256_url:
-                _prog("Verifying SHA-256 checksum…", 0.72)
-                sums_raw = _http_get_bytes(info.sha256_url, timeout=10.0, accept="text/plain")
-                sums = parse_sha256sums(sums_raw.decode("utf-8", errors="replace"))
-                expected = sums.get(info.asset_name)
-                if expected:
-                    actual = sha256_file(archive_path)
-                    if actual != expected:
-                        return (
-                            False,
-                            f"SHA-256 mismatch for {info.asset_name} (expected {expected[:12]}…, got {actual[:12]}…).",
-                        )
+            _prog("Verifying SHA-256 checksum…", 0.72)
+            sums_raw = _http_get_bytes(info.sha256_url, timeout=10.0, accept="text/plain")
+            sums = parse_sha256sums(sums_raw.decode("utf-8", errors="replace"))
+            expected = sums.get(info.asset_name)
+            if not expected:
+                return (
+                    False,
+                    f"SHA256SUMS.txt does not contain a checksum for {info.asset_name}; aborting update.",
+                )
+            actual = sha256_file(archive_path)
+            if actual != expected:
+                return (
+                    False,
+                    f"SHA-256 mismatch for {info.asset_name} (expected {expected[:12]}…, got {actual[:12]}…).",
+                )
 
             if is_msi:
                 _prog(f"Launching MSI installer for v{info.latest_version}…", 0.90)
-                staged_msi = Path(tempfile.gettempdir()) / f"EntityTrackerHUD-{info.latest_version}.msi"
-                shutil.copy2(archive_path, staged_msi)
-                if sys.platform == "win32":
-                    subprocess.Popen(
-                        ["msiexec", "/i", str(staged_msi), "/qb"],
-                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
-                    )
+                safe_ver = _SAFE_VER_RE.sub("_", str(info.latest_version or "update"))
+                msi_dir = Path(tempfile.mkdtemp(prefix="et-hud-msi-"))
+                staged_msi = msi_dir / f"EntityTrackerHUD-{safe_ver}.msi"
+                try:
+                    shutil.copy2(archive_path, staged_msi)
+                    if sys.platform == "win32":
+                        subprocess.Popen(
+                            ["msiexec", "/i", str(staged_msi), "/qb"],
+                            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
+                        )
+                except Exception:
+                    shutil.rmtree(msi_dir, ignore_errors=True)
+                    raise
                 _prog(f"MSI installer launched for v{info.latest_version}", 1.0)
                 return True, f"MSI installer launched for v{info.latest_version} — completing upgrade…"
 

@@ -692,7 +692,7 @@ pub fn parse_map_catalog(payload: &Value) -> MapCatalog {
     }
 }
 
-pub const DEFAULT_CATALOG_URL: &str = "https://entity-tracker.com/dbd-info/maps_callouts.json";
+pub const DEFAULT_CATALOG_URL: &str = "https://app.entity-tracker.com/dbd-info/maps_callouts.json";
 
 pub fn load_embedded_catalog() -> MapCatalog {
     let val: Value =
@@ -732,7 +732,7 @@ pub fn sync_remote_catalog(
     let resp = agent
         .get(clean_url)
         .set("Accept", "application/json")
-        .set("User-Agent", "entity-tracker-hud/0.10")
+        .set("User-Agent", &format!("entity-tracker-hud/{}", crate::VERSION))
         .call()
         .map_err(|e| format!("Catalog fetch failed: {e}"))?;
     let body = resp
@@ -2179,5 +2179,10 @@ mod tests {
 
         let excl = compute_banner_exclude_rects(100, 500, 800, 400, &[(50, 550, 120, 80), (950, 550, 100, 80)]);
         assert_eq!(excl, vec![(0, 50, 70, 80)]);
+    }
+
+    #[test]
+    fn default_catalog_url_targets_app_subdomain_directly() {
+        assert!(DEFAULT_CATALOG_URL.starts_with("https://app.entity-tracker.com/"));
     }
 }

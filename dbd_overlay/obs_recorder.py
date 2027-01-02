@@ -15,6 +15,13 @@ from pathlib import Path
 from .recorder import default_dbd_video_dir
 
 DEFAULT_OBS_WS_URL = "ws://127.0.0.1:4455"
+ALLOWED_VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".mov", ".flv", ".ts", ".webm"})
+
+
+def is_allowed_video_path(path: Path | str) -> bool:
+    """Return True when path has an allowlisted video extension and is not a symlink."""
+    candidate = Path(path)
+    return candidate.suffix.lower() in ALLOWED_VIDEO_EXTENSIONS and not candidate.is_symlink()
 
 
 def compute_obs_v5_auth(password: str, salt: str, challenge: str) -> str:
@@ -84,7 +91,10 @@ def obs_ws_request(
     timeout: float = 2.5,
 ) -> dict:
     """Perform a single OBS-WebSocket v5 request over stdlib TCP socket."""
-    parsed = urllib.parse.urlparse(url or DEFAULT_OBS_WS_URL)
+    clean_url = (url or "").strip() or DEFAULT_OBS_WS_URL
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme.lower() != "ws":
+        raise ObsWsError("OBS WebSocket URL must use ws:// (TLS wss:// is not supported)")
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 4455
     path = parsed.path or "/"
@@ -299,7 +309,7 @@ class ObsRecorder:
                 )
                 if should_discard:
                     out_path = str(resp.get("outputPath") or "").strip()
-                    if out_path:
+                    if out_path and is_allowed_video_path(out_path):
                         try:
                             Path(out_path).unlink(missing_ok=True)
                         except OSError:
