@@ -369,6 +369,49 @@ fn current_exe_prefers_msi() -> bool {
 
 const MAX_UPDATE_BYTES: u64 = 150 * 1024 * 1024;
 
+fn random_hex_16() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|e| format!("Failed reading OS entropy: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let v = RandomState::new().build_hasher().finish().to_ne_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn create_dir_0700(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn create_secure_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let candidate = base.join(format!("{prefix}-{}", random_hex_16()?));
+        match create_dir_0700(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed creating update temp dir: {e}")),
+        }
+    }
+    Err("Failed creating unique update temp dir".to_string())
+}
+
 fn download_https_to_file(url: &str, dest: &Path) -> Result<(), String> {
     let safe_url = validate_release_url(url)?;
     let agent = ureq::AgentBuilder::new()
@@ -382,11 +425,12 @@ fn download_https_to_file(url: &str, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("Download failed: {e}"))?;
     validate_release_url(resp.get_url())?;
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating temp dir: {e}"))?;
-    }
     let mut reader = resp.into_reader().take(MAX_UPDATE_BYTES + 1);
-    let mut out = File::create(dest).map_err(|e| format!("Failed creating download file: {e}"))?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| format!("Failed creating download file: {e}"))?;
     let written = io::copy(&mut reader, &mut out).map_err(|e| format!("Download write error: {e}"))?;
     if written > MAX_UPDATE_BYTES {
         let _ = fs::remove_file(dest);
@@ -425,14 +469,29 @@ pub fn apply_downloaded_update_asset(
     current_exe: &Path,
     is_windows: bool,
 ) -> Result<UpdateApplyOutcome, String> {
-    if let Some(exp) = expected_sha256 {
-        let actual = sha256_file(asset_path)?;
-        if !actual.eq_ignore_ascii_case(exp.trim()) {
-            return Err(format!(
-                "SHA-256 verification failed for {asset_name} (expected {}, got {actual})",
-                exp.trim()
-            ));
-        }
+    if fs::symlink_metadata(asset_path)
+        .map_err(|e| format!("Failed inspecting update asset: {e}"))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("Refusing symlinked update asset".to_string());
+    }
+    let Some(raw_exp) = expected_sha256 else {
+        return Err(format!(
+            "Missing SHA-256 checksum for {asset_name}; aborting update"
+        ));
+    };
+    let exp = raw_exp.trim();
+    if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid SHA-256 checksum for {asset_name}; aborting update"
+        ));
+    }
+    let actual = sha256_file(asset_path)?;
+    if !actual.eq_ignore_ascii_case(exp) {
+        return Err(format!(
+            "SHA-256 verification failed for {asset_name} (expected {exp}, got {actual})"
+        ));
     }
 
     let low = asset_name.to_lowercase();
@@ -444,8 +503,14 @@ pub fn apply_downloaded_update_asset(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("extracted");
-    let _ = fs::remove_dir_all(&parent_tmp);
-    fs::create_dir_all(&parent_tmp).map_err(|e| format!("Failed creating extract dir: {e}"))?;
+    if let Ok(meta) = fs::symlink_metadata(&parent_tmp) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing symlinked extract directory".to_string());
+        }
+        fs::remove_dir_all(&parent_tmp)
+            .map_err(|e| format!("Failed cleaning extract dir: {e}"))?;
+    }
+    create_dir_0700(&parent_tmp).map_err(|e| format!("Failed creating extract dir: {e}"))?;
 
     let found_bin = if low.ends_with(".tar.gz") {
         safe_extract_tar_gz(asset_path, &parent_tmp)?;
@@ -509,42 +574,39 @@ pub fn download_and_apply_update(
     if info.asset_url.trim().is_empty() || info.asset_name.trim().is_empty() {
         return Err("No downloadable release asset found for this platform".to_string());
     }
-    let work_dir = std::env::temp_dir().join(format!(
-        "et-hud-update-{}-{}",
-        info.latest_version.replace(['/', '\\', ' '], "_"),
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&work_dir);
-    fs::create_dir_all(&work_dir).map_err(|e| format!("Failed creating update temp dir: {e}"))?;
+    if info.sha256_url.trim().is_empty() {
+        return Err("Release is missing SHA256SUMS.txt; aborting update".to_string());
+    }
+    let asset_file = Path::new(&info.asset_name);
+    if asset_file.components().count() != 1
+        || !matches!(asset_file.components().next(), Some(Component::Normal(_)))
+    {
+        return Err(format!("Invalid update asset name: {}", info.asset_name));
+    }
+    let work_dir = create_secure_temp_dir("et-hud-update")?;
 
     let asset_path = work_dir.join(&info.asset_name);
-    download_https_to_file(&info.asset_url, &asset_path)?;
-
-    let expected_sha = if !info.sha256_url.trim().is_empty() {
+    let res = (|| -> Result<UpdateApplyOutcome, String> {
+        download_https_to_file(&info.asset_url, &asset_path)?;
         let sums_path = work_dir.join("SHA256SUMS.txt");
         download_https_to_file(&info.sha256_url, &sums_path)?;
         let txt = fs::read_to_string(&sums_path)
             .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
         let map = parse_sha256sums(&txt);
-        let Some(hash) = map.get(&info.asset_name).cloned() else {
-            let _ = fs::remove_dir_all(&work_dir);
+        let Some(expected_sha) = map.get(&info.asset_name) else {
             return Err(format!(
                 "SHA256SUMS.txt does not contain checksum for {}",
                 info.asset_name
             ));
         };
-        Some(hash)
-    } else {
-        None
-    };
-
-    let res = apply_downloaded_update_asset(
-        &asset_path,
-        &info.asset_name,
-        expected_sha.as_deref(),
-        current_exe,
-        cfg!(windows),
-    );
+        apply_downloaded_update_asset(
+            &asset_path,
+            &info.asset_name,
+            Some(expected_sha.as_str()),
+            current_exe,
+            cfg!(windows),
+        )
+    })();
     if !matches!(res, Ok(UpdateApplyOutcome::LaunchedMsi(_))) {
         let _ = fs::remove_dir_all(&work_dir);
     }
@@ -625,6 +687,71 @@ mod tests {
         assert_eq!(ok, UpdateApplyOutcome::RestartExe(current_exe.clone()));
         assert_eq!(fs::read(&current_exe).unwrap(), b"new-binary-v2");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn updater_fails_closed_on_missing_or_invalid_sha256_and_uses_0700_dir() {
+        let work_dir = create_secure_temp_dir("et-upd-test-sec").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&work_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let fake_asset = work_dir.join("entity-tracker-hud-linux-x86_64.tar.gz");
+        let current_exe = work_dir.join("entity-tracker-hud");
+        fs::write(&fake_asset, b"not-a-tar").unwrap();
+        fs::write(&current_exe, b"orig").unwrap();
+
+        assert!(apply_downloaded_update_asset(
+            &fake_asset,
+            "entity-tracker-hud-linux-x86_64.tar.gz",
+            None,
+            &current_exe,
+            false
+        )
+        .is_err());
+        assert!(apply_downloaded_update_asset(
+            &fake_asset,
+            "entity-tracker-hud-linux-x86_64.tar.gz",
+            Some("not-a-sha"),
+            &current_exe,
+            false
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = work_dir.join("symlink-asset.tar.gz");
+            std::os::unix::fs::symlink(&fake_asset, &link_path).unwrap();
+            let sha = sha256_file(&fake_asset).unwrap();
+            assert!(apply_downloaded_update_asset(
+                &link_path,
+                "entity-tracker-hud-linux-x86_64.tar.gz",
+                Some(&sha),
+                &current_exe,
+                false
+            )
+            .is_err());
+        }
+
+        let info = UpdateInfo {
+            current_version: "1.0.0".to_string(),
+            latest_version: "1.1.0".to_string(),
+            update_available: true,
+            release_url: String::new(),
+            release_name: String::new(),
+            release_notes: String::new(),
+            asset_name: "entity-tracker-hud-linux-x86_64.tar.gz".to_string(),
+            asset_url: "https://github.com/diononline-un/entity-tracker-hud/releases/download/v1.1.0/a.tar.gz".to_string(),
+            asset_size: 10,
+            sha256_url: String::new(),
+            published_at: String::new(),
+            error: String::new(),
+        };
+        assert!(download_and_apply_update(&info, &current_exe).is_err());
+        assert_eq!(fs::read(&current_exe).unwrap(), b"orig");
+        let _ = fs::remove_dir_all(&work_dir);
     }
 
     #[test]

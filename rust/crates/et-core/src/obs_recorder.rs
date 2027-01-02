@@ -138,12 +138,19 @@ impl PrefixedStream {
     }
 }
 
-fn parse_ws_url(url: &str) -> (String, u16, String) {
+fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
     let clean = url.trim();
-    let stripped = clean
-        .strip_prefix("ws://")
-        .or_else(|| clean.strip_prefix("wss://"))
-        .unwrap_or(clean);
+    if matches!(clean.get(..6), Some(p) if p.eq_ignore_ascii_case("wss://")) {
+        return Err(
+            "OBS WebSocket wss:// is not supported (no TLS transport); use ws:// on loopback or a local TLS tunnel"
+                .to_string(),
+        );
+    }
+    let stripped = if matches!(clean.get(..5), Some(p) if p.eq_ignore_ascii_case("ws://")) {
+        &clean[5..]
+    } else {
+        clean
+    };
     let (host_port, path) = match stripped.find('/') {
         Some(idx) => (&stripped[..idx], stripped[idx..].to_string()),
         None => (stripped, "/".to_string()),
@@ -152,7 +159,7 @@ fn parse_ws_url(url: &str) -> (String, u16, String) {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(4455)),
         None => (host_port.to_string(), 4455),
     };
-    (
+    Ok((
         if host.is_empty() {
             "127.0.0.1".to_string()
         } else {
@@ -160,7 +167,7 @@ fn parse_ws_url(url: &str) -> (String, u16, String) {
         },
         port,
         path,
-    )
+    ))
 }
 
 pub fn obs_ws_request(
@@ -174,7 +181,7 @@ pub fn obs_ws_request(
         DEFAULT_OBS_WS_URL
     } else {
         url
-    });
+    })?;
     let mut stream = TcpStream::connect((host.as_str(), port))
         .map_err(|_| format!("OBS WebSocket unreachable ({host}:{port})"))?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -413,5 +420,15 @@ mod tests {
         assert!(auth.ends_with('='));
         let frame = encode_ws_client_text("hello", Some([1, 2, 3, 4]));
         assert_eq!(frame[0], 0x81);
+    }
+
+    #[test]
+    fn parse_ws_url_rejects_wss_without_tls() {
+        assert!(parse_ws_url("wss://example.com:4455").is_err());
+        assert!(parse_ws_url("WSS://127.0.0.1:4455/obs").is_err());
+        assert_eq!(
+            parse_ws_url("ws://127.0.0.1:4455").unwrap(),
+            ("127.0.0.1".to_string(), 4455, "/".to_string())
+        );
     }
 }

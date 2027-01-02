@@ -38,14 +38,17 @@ if ! "$RCLONE_BIN" listremotes 2>/dev/null | grep -Fxq "$REMOTE_NAME"; then
     exit 0
 fi
 
-shopt -s nullglob
-files=("$QUEUE_DIR"/*.mp4 "$QUEUE_DIR"/*.mkv "$QUEUE_DIR"/*.mov "$QUEUE_DIR"/*.webm)
-if (( ${#files[@]} == 0 )); then
+sorted=()
+while IFS= read -r -d '' entry; do
+    sorted+=("${entry#*$'\t'}")
+done < <(
+    find "$QUEUE_DIR" -maxdepth 1 -type f ! -name '.*' \
+        \( -name '*.mp4' -o -name '*.mkv' -o -name '*.mov' -o -name '*.webm' \) \
+        -printf '%T@\t%p\0' | sort -z -n -k1,1
+)
+if (( ${#sorted[@]} == 0 )); then
     exit 0
 fi
-
-IFS=$'\n' sorted=($(ls -1tr "${files[@]}"))
-unset IFS
 
 for file in "${sorted[@]}"; do
     [[ -f "$file" ]] || continue
