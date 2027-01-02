@@ -89,6 +89,7 @@ _is_elf_binary() {
 }
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/entity-tracker-hud-install.XXXXXX")"
+chmod 700 "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 BUILT_BIN=""
@@ -107,17 +108,27 @@ fi
 if [[ -z "$BUILT_BIN" && "$FROM_SOURCE" -eq 0 ]]; then
     log "Checking GitHub Releases for prebuilt native Rust binary..."
     if _fetch "${RELEASE_BASE}/${ASSET_NAME}" "$TMP_DIR/${ASSET_NAME}"; then
-        if _fetch "${RELEASE_BASE}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" && command -v sha256sum >/dev/null 2>&1; then
-            EXPECTED="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*"f {print tolower($1); exit}' "$TMP_DIR/SHA256SUMS.txt")"
-            ACTUAL="$(sha256sum "$TMP_DIR/${ASSET_NAME}" | awk '{print tolower($1)}')"
-            if [[ -n "$EXPECTED" && "$EXPECTED" != "$ACTUAL" ]]; then
-                warn "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED:0:12}..., got ${ACTUAL:0:12}...) — aborting!"
-                exit 1
-            fi
-            log "Verified SHA-256 checksum."
+        if ! command -v sha256sum >/dev/null 2>&1; then
+            warn "sha256sum is required to verify ${ASSET_NAME} — aborting!"
+            exit 1
         fi
+        if ! _fetch "${RELEASE_BASE}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt"; then
+            warn "Could not download SHA256SUMS.txt for ${ASSET_NAME} — aborting!"
+            exit 1
+        fi
+        EXPECTED="$(awk -v f="$ASSET_NAME" '{sub(/\r$/, "")} $2 == f || $2 == "*"f {print tolower($1); exit}' "$TMP_DIR/SHA256SUMS.txt")"
+        if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+            warn "SHA256SUMS.txt is missing a valid checksum for ${ASSET_NAME} — aborting!"
+            exit 1
+        fi
+        ACTUAL="$(sha256sum "$TMP_DIR/${ASSET_NAME}" | awk '{print tolower($1)}')"
+        if [[ "$EXPECTED" != "$ACTUAL" ]]; then
+            warn "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED:0:12}..., got ${ACTUAL:0:12}...) — aborting!"
+            exit 1
+        fi
+        log "Verified SHA-256 checksum."
         mkdir -p "$TMP_DIR/extracted"
-        if tar -xzf "$TMP_DIR/${ASSET_NAME}" -C "$TMP_DIR/extracted" 2>/dev/null; then
+        if tar --no-same-owner -xzf "$TMP_DIR/${ASSET_NAME}" -C "$TMP_DIR/extracted" 2>/dev/null; then
             CAND="$(find "$TMP_DIR/extracted" -maxdepth 3 -type f -name 'entity-tracker-hud' 2>/dev/null | head -n 1 || true)"
             if [[ -n "$CAND" ]] && _is_elf_binary "$CAND"; then
                 BUILT_BIN="$CAND"

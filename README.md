@@ -5,7 +5,7 @@
 [![Engine](https://img.shields.io/badge/engine-Native%20Rust%20(Zero%20Deps)-ff334b)](rust/README.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-232328)](LICENSE)
 
-Click-through, zero-dependency, single-binary **Native Rust** desktop HUD suite for **Dead by Daylight** on **Linux (Wayland & X11)** and **Windows 10/11**, built around the [Entity Tracker](https://entity-tracker.com) Seamless Tiling design system (`DESIGN.md` v1.21).
+Click-through, single-binary **Native Rust** desktop HUD suite (automatic Dead by Daylight match tracker companion, NightLight alternative, Windows & Linux HUD) for **Dead by Daylight** on **Linux (Wayland & X11)** and **Windows 10/11**, built around the [Entity Tracker](https://app.entity-tracker.com) Seamless Tiling design system (`DESIGN.md` v1.21).
 
 ![Entity Tracker Desktop HUD Suite](docs/callout-preview.png)
 
@@ -108,7 +108,7 @@ Dead by Daylight runs under **Easy Anti-Cheat (EAC)**. `entity-tracker-hud` is e
 - **Secret hygiene:** Personal Entity Tracker API tokens (`et_…`, read-only `read:matches` + optional `read:stats`) live exclusively in the OS keyring (`secret-tool`/`libsecret` or Windows Credential Manager) or `ENTITY_TRACKER_TOKEN` — never written to `config.toml`.
 - **Verified updates:** The in-app updater only downloads over HTTPS from GitHub's release hosts and verifies `SHA256SUMS.txt` before replacing any file.
 
-*(As with any third-party desktop utility, use at your own discretion; no software outside Behaviour Interactive can guarantee anti-cheat decisions.)*
+Entity Tracker HUD is an independent project and is not affiliated with or endorsed by Behaviour Interactive or Easy Anti-Cheat. It operates strictly on passive OS surfaces (no process access, memory reads, DLL injection, or log decryption).
 
 ---
 
@@ -135,4 +135,4 @@ Coding agents and contributors: read **[`AGENTS.md`](AGENTS.md)** before modifyi
 
 ## License
 
-Released under the [MIT License](LICENSE). Built for [entity-tracker.com](https://entity-tracker.com) — not affiliated with Behaviour Interactive.
+Released under the [MIT License](LICENSE). Companion for [Entity Tracker — Automatic Dead by Daylight Match Tracker](https://app.entity-tracker.com) ([Compare trackers](https://app.entity-tracker.com/compare)) — not affiliated with Behaviour Interactive.

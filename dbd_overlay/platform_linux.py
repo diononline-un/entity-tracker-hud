@@ -457,7 +457,7 @@ def install_desktop_entry(app_root: Path | None = None, *, home: Path | None = N
         "Actions=Stop;\n\n"
         "[Desktop Action Stop]\n"
         "Name=Quit Entity Tracker HUD\n"
-        "Exec=pkill -f dbd_overlay\n"
+        'Exec=pkill -f "python[0-9.]* -m dbd_overlay"\n'
     )
     desktop_path.write_text(desktop_content, encoding="utf-8")
     desktop_path.chmod(0o644)

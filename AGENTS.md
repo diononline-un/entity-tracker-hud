@@ -11,9 +11,11 @@ Keep every feature strictly on passive, documented user-mode OS surfaces:
 - **Credentials & network:** Store `et_…` personal tokens in the OS keyring (`libsecret` / `keyring`) or `ENTITY_TRACKER_TOKEN`, never in `config.toml`. Network access is limited to read-only `GET /api/v1/matches` against `entity-tracker.com` and loopback `ws://127.0.0.1:4455` for OBS-WebSocket v5.
 - Never attach to, inject into, read memory from, or decrypt logs of `DeadByDaylight`.
 
-## Architecture boundaries
+## Architecture boundaries (Python v0.10.0 reference & Native Rust v2)
 
 Keep domain logic, rendering, and OS adapters separated along three seams:
+
+### Python reference implementation (`dbd_overlay/`, v0.10.0)
 
 1. **OS-agnostic core** (`config.py`, `state.py`, `position.py`, `layout.py`, `chase.py`, `history.py`, `map_callout.py`, and `AutoRecordEngine` / `RecordState` in `recorder.py`):
    - Import only Python stdlib (plus `cairo` where pure geometry/surface tests require it). Keep `gi`, `evdev`, and `ctypes.windll` out of these modules so the entire test suite runs on both Linux and Windows CI.
@@ -24,6 +26,15 @@ Keep domain logic, rendering, and OS adapters separated along three seams:
 3. **Platform adapters**:
    - Linux: `app.py`, `settings.py`, `devices.py`, `events.py`, `platform_linux.py` (GTK4 + `gtk4-layer-shell` with X11/XWayland fallback, multi-compositor monitor/focus/crop adapters for `niri`, KDE `KWin`, `Hyprland`, `Sway`, and X11, plus `GsrRecorder`).
    - Windows: `win_app.py`, `platform_windows.py`, `obs_recorder.py` (Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` surfaces, Raw Input PS/2 scancodes for NumLock-independent Numpad, WASAPI audio peak monitor, `Windows.Media.Ocr`, `tkinter` settings, and OBS-WebSocket v5 recording).
+
+### Native Rust v2 Workspace (`rust/`, v2.2.1)
+
+The standalone native binary (`entity-tracker-hud`, installed on Linux via `scripts/install-linux.sh`) lives in `rust/` and mirrors the same three-seam split across four workspace crates:
+
+- `rust/crates/et-core`: OS-agnostic domain core in 1:1 parity with `dbd_overlay/` (`config`, `state`, `position`, `layout`, `chase`, `history`, `map_callout`, `moonwalk`, `recorder`, `bookmarks`, `obs_recorder`, `updater`), free of OS windowing, `evdev`, `GTK`, and `Win32` bindings.
+- `rust/crates/et-render`: Software CPU renderer (`tiny-skia` + `cosmic-text`) implementing the same `0 px` Seamless Tiling HUD surfaces (`Overlay`, `History`, `Chase`, `Record`, `MapCallout`, `Stats`, `Moonwalk`) cross-platform without Cairo/Pango runtime dependencies.
+- `rust/crates/et-settings`: Native tabbed settings window UI.
+- `rust/crates/et-hud`: Binary entrypoint (`entity-tracker-hud`) and platform OS adapters (`platform/linux/*`, `platform/windows/*`).
 
 ## Design system binding (Entity Tracker `DESIGN.md` v1.21 — Seamless Tiling Architecture)
 
@@ -49,6 +60,8 @@ This JSON file (`version: "1.0"`) is shared byte-for-byte with `entity-tracker` 
 
 A change is complete when all checks pass:
 
-1. **Unit & headless Cairo suite:** `python3 -m unittest discover -s tests -v` passes with zero failures (covers pure-Cairo Windows text fallback, catalog integrity, noisy OCR matching, Numpad/picker state machines, and loopback OBS-WebSocket v5).
-2. **Package build:** `pyproject.toml` version matches `dbd_overlay/__init__.py` (`__version__`).
-3. **Display smoke test (when `WAYLAND_DISPLAY` or `DISPLAY` is active):** `./run.sh --demo --map --chase --history --recording --no-settings --quit-after 0.45` exits `0`.
+1. **Python unit & headless Cairo suite:** `python3 -m unittest discover -s tests -v` passes with zero failures (covers pure-Cairo Windows text fallback, catalog integrity, noisy OCR matching, Numpad/picker state machines, and loopback OBS-WebSocket v5).
+2. **Rust workspace lints & tests (from `rust/`):** `cargo clippy --workspace --all-targets --offline` and `cargo test --workspace --offline` pass cleanly.
+3. **Rust-vs-Python parity (when release binary is built):** `python3 rust/tests/validate_parity_vs_python.py --rust-bin rust/target/release/entity-tracker-hud --out-dir /tmp/parity_out` passes.
+4. **Package version parity:** `pyproject.toml` (`version`), `dbd_overlay/__init__.py` (`__version__`), and `rust/Cargo.toml` (`[workspace.package].version`) match.
+5. **Display smoke test (when `WAYLAND_DISPLAY` or `DISPLAY` is active):** `./run.sh --demo --map --chase --history --recording --no-settings --quit-after 0.45` exits `0`.

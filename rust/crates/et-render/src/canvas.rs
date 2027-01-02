@@ -8,7 +8,7 @@ use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCach
 use et_core::colors::{Rgba, ET_PANEL, ET_TEXT_BRIGHT};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8,
-    Rect as SkRect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
+    Rect as SkRect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,10 +136,9 @@ impl TextEngine {
 
         let mut line_w = 0.0_f32;
         let mut baseline_y = sz * 0.82;
-        for run in buf.layout_runs() {
-            line_w = line_w.max(run.line_w);
+        if let Some(run) = buf.layout_runs().next() {
+            line_w = run.line_w;
             baseline_y = run.line_y;
-            break;
         }
 
         let draw_x = match align {
@@ -609,7 +608,7 @@ impl<'a> Canvas<'a> {
             if let Some(r) = SkRect::from_xywh(0.0, 0.0, rect_w, rect_h) {
                 let path = PathBuilder::from_rect(r);
                 let paint = Paint {
-                    shader: Shader::from(shader),
+                    shader,
                     anti_alias: true,
                     ..Default::default()
                 };

@@ -1302,14 +1302,16 @@ mod tests {
         assert!(!legacy_off.stats_show_recent_killer);
         assert!(!legacy_off.stats_show_recent_roles);
 
-        let mut custom = Config::default();
-        custom.stats_show_overall = false;
-        custom.stats_show_survivor = true;
-        custom.stats_show_killer = false;
-        custom.stats_show_recent_survivor = false;
-        custom.stats_show_recent_killer = true;
-        custom.stats_show_recent_roles = true;
-        custom.stats_show_matchups = true;
+        let custom = Config {
+            stats_show_overall: false,
+            stats_show_survivor: true,
+            stats_show_killer: false,
+            stats_show_recent_survivor: false,
+            stats_show_recent_killer: true,
+            stats_show_recent_roles: true,
+            stats_show_matchups: true,
+            ..Config::default()
+        };
         let roundtrip = load_config_from_str(&format_config_toml(&custom)).unwrap();
         assert_eq!(roundtrip, custom);
     }

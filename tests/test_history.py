@@ -156,10 +156,13 @@ class HistoryTests(unittest.TestCase):
             {},
             io.BytesIO(b'{"error":"scope_required"}'),
         )
-        with mock.patch("urllib.request.urlopen", side_effect=err):
-            data, has_scope = fetch_stats("et_testtoken123", period="all")
-        self.assertIsNone(data)
-        self.assertFalse(has_scope)
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=err):
+                data, has_scope = fetch_stats("et_testtoken123", period="all")
+            self.assertIsNone(data)
+            self.assertFalse(has_scope)
+        finally:
+            err.close()
 
     def test_history_poller_demo_role_filter_and_stats_snapshot(self):
         poller = HistoryPoller(token="", limit=10, demo=True, role_filter="survivor", want_stats=True)

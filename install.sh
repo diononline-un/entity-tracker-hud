@@ -405,7 +405,7 @@ Actions=Stop;
 
 [Desktop Action Stop]
 Name=Quit Entity Tracker HUD
-Exec=pkill -f dbd_overlay
+Exec=pkill -f "python[0-9.]* -m dbd_overlay"
 EOF
     chmod 644 "$DESKTOP"
 

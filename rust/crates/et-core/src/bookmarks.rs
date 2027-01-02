@@ -96,7 +96,7 @@ pub fn build_tagged_clip_path(
             tags.push(r_slug.to_string());
         }
     }
-    if let Some(k) = kills.filter(|&k| k >= 0 && k <= 8) {
+    if let Some(k) = kills.filter(|&k| (0..=8).contains(&k)) {
         if role.map(|r| r.eq_ignore_ascii_case("killer")).unwrap_or(false) {
             tags.push(format!("{k}K"));
         }
@@ -140,7 +140,7 @@ pub fn write_sidecar_json(video_path: &Path, meta: &ClipMetadataSidecar) -> io::
         .unwrap_or_else(|| "recording".to_string());
     let sidecar_path = parent.join(format!("{stem}.meta.json"));
     let body = serde_json::to_string_pretty(meta)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     fs::write(&sidecar_path, body)?;
     Ok(sidecar_path)
 }
@@ -150,7 +150,7 @@ pub fn append_global_bookmark_log(video_dir: &Path, bm: &HighlightBookmark) -> i
     fs::create_dir_all(video_dir)?;
     let log_path = video_dir.join("entity-tracker-bookmarks.jsonl");
     let line = serde_json::to_string(bm)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let mut f = OpenOptions::new().create(true).append(true).open(&log_path)?;
     writeln!(f, "{line}")?;
     Ok(log_path)

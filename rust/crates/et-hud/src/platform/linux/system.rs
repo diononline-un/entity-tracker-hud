@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -24,12 +25,23 @@ use et_core::recorder::{default_dbd_video_dir, rms_dbfs_s16le, SteamOverlayTrack
 use crate::platform::linux::evdev_input;
 use crate::platform::{MonitorInfo, OcrCaptureResult, PlatformEvent, PlatformSystem};
 
-fn which(cmd: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {cmd} >/dev/null 2>&1")])
-        .status()
-        .map(|s| s.success())
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
         .unwrap_or(false)
+}
+
+fn which(cmd: &str) -> bool {
+    if cmd.is_empty() {
+        return false;
+    }
+    if cmd.contains('/') {
+        return is_executable_file(Path::new(cmd));
+    }
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(cmd)))
 }
 
 fn matches_dbd(s: &str) -> bool {
@@ -1597,5 +1609,13 @@ mod tests {
             {"index": 4381, "properties": {"application.name": "Dead by Daylight", "media.name": "AudioStream"}}
         ]"#;
         assert_eq!(parse_pactl_dbd_sink_inputs_json(sample), vec![4318, 4357, 4381]);
+    }
+
+    #[test]
+    fn which_resolves_executables_without_shell_injection() {
+        assert!(which("sh"));
+        assert!(!which("sh;echo_injected"));
+        assert!(!which("__nonexistent_et_hud_bin__"));
+        assert!(!which(""));
     }
 }
